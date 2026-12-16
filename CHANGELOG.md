@@ -4,6 +4,25 @@ All notable changes to this project will be documented in this file.
 
 This project aims to follow Semantic Versioning.
 
+## 0.13.0
+
+- **Bundled shell** — Both Mac architectures include [agsh 0.3.0](https://github.com/FusionbaseHQ/agsh/releases/tag/v0.3.0).
+- **Recent terminals** — Switch across projects and workspaces from the bottom bar. Tabs keep their positions. Click × or middle-click a bottom tab to remove the shortcut while keeping the terminal running. Tap Ctrl+Tab to return to the last terminal, or hold Ctrl to preview the others. Release Ctrl to switch or press Esc to cancel.
+- **Temporary terminals** — Press ⌘T to open a fresh shell in the current folder, on the current SSH host or in your local home directory. Temporary terminals stay outside projects and disappear when closed or when the app quits.
+- **Local and SSH file navigation** — Open folders from the path bar with ⌘⇧G, complete paths with Tab and jump to a parent, home or the terminal’s current directory. Local pins and recent folders stay separate from each SSH host and user. Quick Open follows the tree, and editor tabs keep their original files.
+- **Local Git worktrees** — Start a shell or agent in a new or existing linked checkout from a local project's **+** menu. The file tree, editor and Quick Open follow the checkout. Closing the tab keeps the checkout and its branch. Manage merges and removal in Git.
+- **Attention queue** — Jump between sessions waiting for input, errors and completed tasks. Alerts also arrive while the window is hidden. They keep command text, project names and terminal output inside the app.
+- **Codex chat** — Choose GPT-6.3 Atra (`gpt-6.3-atra`) in the Agent Panel. GPT-6.2 Sol remains the default. Model availability depends on your Codex setup.
+- **Agent Panel** — Scroll up to read earlier messages while a reply streams. Stopping a reply keeps the text already received. A failed follow-up now shows its error even after an earlier successful response.
+- **Google Antigravity** — Launch `agy` from the session picker and quick-start shortcuts. Agent Panel conversations retain their ID across batched replies and show failed tools.
+- **Terminal and file reliability** — Literal pasted backslashes survive terminal writes. Saving a file keeps newer edits marked as unsaved. If the connection drops during an SSH save, the original file stays intact. Local and SSH file watchers refresh the tree in the background.
+- **Restored sessions** — Long agent commands are restored exactly after a relaunch. A command you typed but never submitted no longer runs.
+- **zsh history** — zsh terminals use your own history file instead of a temporary one.
+- **Responsiveness** — Visible terminals get priority while busy background tabs share rendering time. Switching tabs on the same host reuses the system monitor. Live logs keep updating during continuous writes and avoid overlapping SSH reads.
+- **Recordings** — Starting a recording preserves existing files. A recording stops with a visible error on a write failure or when it reaches a size, event or input limit. Remove unwanted recordings manually.
+- **Saved data** — Keychain mode encrypts asset templates as well as environment values and recording inputs. Saving pauses if the stored profile cannot be read. Unlock protected items from Activity before applying them.
+- **Automation** — MCP receives live terminal output even when the Unix socket API is disabled. Stopping an Agent Panel request also cancels a pending launch.
+
 ## 0.12.1
 
 - **⌘W no longer closes the window** (macOS). It closes what has focus: the active session, or the file viewer's tab (including browser tabs) when the file viewer has focus. In a text field or with a dialog open it does nothing. Closing the window moved to **⇧⌘W**, like Terminal.app.

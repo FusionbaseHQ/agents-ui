@@ -24,9 +24,10 @@ function retryDelay(attempt: number): number {
 
 // A browser tab. The actual page is a native child WKWebView (managed in Rust);
 // this component is the chrome (URL bar + nav) plus a viewport placeholder whose
-// on-screen rect the native webview is kept aligned to. The rect is polled on a
-// rAF loop but an IPC bounds update is sent only when it actually changes, so an
-// idle browser tab costs nothing on the wire.
+// on-screen rect the native webview is kept aligned to. Geometry sync is event-
+// driven (ResizeObserver, window resize/scroll, prop/visibility changes, and
+// wake notifications) and coalesced via a single rAF so an idle tab burns zero
+// CPU/compositor frames.
 export default function BrowserView({
   label,
   initialUrl,
@@ -42,11 +43,14 @@ export default function BrowserView({
   const viewportRef = React.useRef<HTMLDivElement | null>(null);
   const [urlInput, setUrlInput] = React.useState(initialUrl);
   const [loading, setLoading] = React.useState(false);
+  const [browserError, setBrowserError] = React.useState<string | null>(null);
   const suppressedRef = React.useRef(suppressed);
   const initialUrlRef = React.useRef(initialUrl);
+  const triggerSyncRef = React.useRef<(() => void) | null>(null);
   React.useLayoutEffect(() => {
     suppressedRef.current = suppressed;
     initialUrlRef.current = initialUrl;
+    triggerSyncRef.current?.();
   }, [initialUrl, suppressed]);
   const editingRef = React.useRef(false);
   const onUrlChangeRef = React.useRef(onUrlChange);
@@ -56,6 +60,7 @@ export default function BrowserView({
     const el = viewportRef.current;
     if (!el) return;
     let raf = 0;
+    let retryTimer = 0;
     let cancelled = false;
     const owner = ++browserViewOwnerSequence;
     browserViewOwners.set(label, owner);
@@ -70,6 +75,38 @@ export default function BrowserView({
     let geometryRefreshGeneration = 0;
     let unlistenRecovery: (() => void) | undefined;
 
+    const clearScheduledTimers = () => {
+      if (raf) {
+        cancelAnimationFrame(raf);
+        raf = 0;
+      }
+      if (retryTimer) {
+        window.clearTimeout(retryTimer);
+        retryTimer = 0;
+      }
+    };
+
+    const scheduleSync = (delayMs = 0) => {
+      if (cancelled) return;
+      if (delayMs > 0) {
+        if (retryTimer || raf) return;
+        retryTimer = window.setTimeout(() => {
+          retryTimer = 0;
+          scheduleSync(0);
+        }, delayMs);
+        return;
+      }
+      if (retryTimer) {
+        window.clearTimeout(retryTimer);
+        retryTimer = 0;
+      }
+      if (raf) return;
+      raf = requestAnimationFrame(() => {
+        raf = 0;
+        syncGeometry();
+      });
+    };
+
     const resetRetry = () => {
       retryAttempt = 0;
       retryNotBefore = 0;
@@ -82,6 +119,11 @@ export default function BrowserView({
       if (retryAttempt <= NATIVE_VIEW_RETRY_DELAYS_MS.length) {
         console.warn(`[browser] Native ${operation} failed; retrying in ${delay}ms`, error);
       }
+      if (operation === "show" && retryAttempt >= NATIVE_VIEW_RETRY_DELAYS_MS.length && !cancelled) {
+        const msg = error instanceof Error ? error.message : String(error);
+        setBrowserError(`Browser view unavailable: ${msg}`);
+      }
+      scheduleSync(delay);
     };
 
     const runNativeOperation = (
@@ -111,6 +153,9 @@ export default function BrowserView({
       void result.then((executed) => {
         if (!executed) return;
         resetRetry();
+        if (operation === "open" && !cancelled) {
+          setBrowserError(null);
+        }
         if (operation === "open") {
           appliedVisible = true;
           // A wake event can arrive while this call is in flight. Its native
@@ -130,6 +175,20 @@ export default function BrowserView({
         else resetRetry();
       }).finally(() => {
         operationInFlight = false;
+        if (cancelled) return;
+        const waitMs = retryNotBefore - performance.now();
+        if (waitMs > 0) {
+          scheduleSync(waitMs);
+          return;
+        }
+        // Re-check once after completion in case geometry, suppression, or wake
+        // generation changed while this operation was in flight.
+        if (
+          (desiredVisible && (appliedVisible !== true || appliedKey !== desiredKey))
+          || (!desiredVisible && appliedVisible !== false)
+        ) {
+          scheduleSync(0);
+        }
       });
     };
 
@@ -142,6 +201,7 @@ export default function BrowserView({
       geometryRefreshGeneration += 1;
       appliedKey = "";
       resetRetry();
+      scheduleSync(0);
     }).then((unlisten) => {
       if (cancelled) unlisten();
       else unlistenRecovery = unlisten;
@@ -149,10 +209,11 @@ export default function BrowserView({
       console.warn("[browser] Failed to register display-recovery listener", error);
     });
 
-    const tick = () => {
+    const syncGeometry = () => {
       if (cancelled) return;
       if (isBrowserNativeViewClosing(label)) {
-        raf = requestAnimationFrame(tick);
+        // Low-rate recheck while a prior close settles instead of 60-120fps rAF.
+        scheduleSync(100);
         return;
       }
       const r = el.getBoundingClientRect();
@@ -173,26 +234,30 @@ export default function BrowserView({
         resetRetry();
       }
 
-      if (!operationInFlight && performance.now() >= retryNotBefore) {
-        if (wantsHidden) {
-          if (appliedVisible !== false) {
-            runNativeOperation("hide", { label });
-          }
-        } else if (appliedVisible !== true || appliedKey !== key) {
-          // browser_open creates the webview the first time and repositions +
-          // shows the same view afterwards, preserving page and form state.
-          runNativeOperation("open", {
-            label,
-            url: initialUrlRef.current,
-            x: r.left,
-            y: r.top,
-            width: r.width,
-            height: r.height,
-            yOffset,
-          }, key);
-        }
+      if (operationInFlight) return;
+      const retryWait = retryNotBefore - performance.now();
+      if (retryWait > 0) {
+        scheduleSync(retryWait);
+        return;
       }
-      raf = requestAnimationFrame(tick);
+
+      if (wantsHidden) {
+        if (appliedVisible !== false) {
+          runNativeOperation("hide", { label });
+        }
+      } else if (appliedVisible !== true || appliedKey !== key) {
+        // browser_open creates the webview the first time and repositions +
+        // shows the same view afterwards, preserving page and form state.
+        runNativeOperation("open", {
+          label,
+          url: initialUrlRef.current,
+          x: r.left,
+          y: r.top,
+          width: r.width,
+          height: r.height,
+          yOffset,
+        }, key);
+      }
     };
 
     const retryCleanupHide = (attempt: number) => {
@@ -235,10 +300,105 @@ export default function BrowserView({
       });
     };
 
-    raf = requestAnimationFrame(tick);
+    const onLayoutChange = () => scheduleSync(0);
+    triggerSyncRef.current = onLayoutChange;
+
+    const observedResizeTargets = new Set<Element>();
+    const resizeObserver = typeof ResizeObserver !== "undefined"
+      ? new ResizeObserver(onLayoutChange)
+      : null;
+
+    // Observe the viewport, its ancestor chain, and direct layout siblings
+    // (sidebar, topbar, file explorer, agent panel, etc.) so pure (x, y)
+    // position shifts that don't change our own width/height still re-align
+    // the native WKWebView immediately with zero idle rAF polling.
+    const syncLayoutObservers = () => {
+      if (!resizeObserver) return;
+      const nextTargets = new Set<Element>();
+      nextTargets.add(el);
+      if (viewRef.current) nextTargets.add(viewRef.current);
+      if (document.documentElement) nextTargets.add(document.documentElement);
+      let cur: Element | null = el;
+      while (cur && cur !== document.body) {
+        nextTargets.add(cur);
+        const parent: Element | null = cur.parentElement;
+        if (parent) {
+          for (let i = 0; i < parent.children.length; i += 1) {
+            nextTargets.add(parent.children[i]);
+          }
+        }
+        cur = parent;
+      }
+      for (const existing of observedResizeTargets) {
+        if (!nextTargets.has(existing)) {
+          resizeObserver.unobserve(existing);
+          observedResizeTargets.delete(existing);
+        }
+      }
+      for (const target of nextTargets) {
+        if (!observedResizeTargets.has(target)) {
+          resizeObserver.observe(target);
+          observedResizeTargets.add(target);
+        }
+      }
+    };
+    syncLayoutObservers();
+
+    // Watch direct childList additions/removals on ancestor layout containers
+    // (NOT subtree: true, so terminal/editor DOM mutations never fire this)
+    // so mounting/unmounting sibling panels (e.g. AgentPanel, FileExplorer,
+    // banners) immediately refreshes observers and native bounds.
+    const mutationObserver = typeof MutationObserver !== "undefined"
+      ? new MutationObserver(() => {
+          syncLayoutObservers();
+          onLayoutChange();
+        })
+      : null;
+    if (mutationObserver) {
+      let cur: Element | null = el.parentElement;
+      while (cur && cur !== document.documentElement) {
+        mutationObserver.observe(cur, { childList: true });
+        cur = cur.parentElement;
+      }
+    }
+
+    let dprMediaQuery: MediaQueryList | null = null;
+    const watchDprChange = () => {
+      if (dprMediaQuery) {
+        dprMediaQuery.removeEventListener("change", onDprChange);
+        dprMediaQuery = null;
+      }
+      if (typeof window.matchMedia !== "function") return;
+      dprMediaQuery = window.matchMedia(`(resolution: ${window.devicePixelRatio}dppx)`);
+      dprMediaQuery.addEventListener("change", onDprChange);
+    };
+    const onDprChange = () => {
+      watchDprChange();
+      onLayoutChange();
+    };
+    watchDprChange();
+
+    window.addEventListener("resize", onLayoutChange);
+    window.addEventListener("scroll", onLayoutChange, { capture: true, passive: true });
+    document.addEventListener("visibilitychange", onLayoutChange);
+
+    scheduleSync(0);
     return () => {
       cancelled = true;
-      cancelAnimationFrame(raf);
+      if (triggerSyncRef.current === onLayoutChange) {
+        triggerSyncRef.current = null;
+      }
+      clearScheduledTimers();
+      mutationObserver?.disconnect();
+      resizeObserver?.disconnect();
+      observedResizeTargets.clear();
+      if (dprMediaQuery) {
+        dprMediaQuery.removeEventListener("change", onDprChange);
+        dprMediaQuery = null;
+      }
+      window.removeEventListener("resize", onLayoutChange);
+      window.removeEventListener("scroll", onLayoutChange, true);
+      document.removeEventListener("visibilitychange", onLayoutChange);
       unlistenRecovery?.();
       // Queue the final native hide behind every prior operation for this label.
       // Owner-aware retries prevent an obsolete component from hiding a newer
@@ -274,9 +434,20 @@ export default function BrowserView({
 
   const navigate = (url: string) => {
     const trimmed = url.trim();
-    if (trimmed) void invoke("browser_navigate", { label, url: trimmed });
+    if (!trimmed) return;
+    setBrowserError(null);
+    void invoke("browser_navigate", { label, url: trimmed }).catch((err) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      setBrowserError(`Navigation failed: ${msg}`);
+    });
   };
-  const action = (a: "back" | "forward" | "reload") => void invoke("browser_action", { label, action: a });
+  const action = (a: "back" | "forward" | "reload") => {
+    setBrowserError(null);
+    void invoke("browser_action", { label, action: a }).catch((err) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      setBrowserError(`Browser ${a} failed: ${msg}`);
+    });
+  };
 
   return (
     <div className="browserView" ref={viewRef}>
@@ -330,6 +501,33 @@ export default function BrowserView({
         />
         {loading ? <span className="browserSpinner" aria-label="Loading" /> : null}
       </div>
+      {browserError ? (
+        <div
+          className="codeEditorSaveError"
+          role="alert"
+          style={{
+            position: "static",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 8,
+            padding: "6px 10px",
+            fontSize: 12,
+          }}
+        >
+          <span>{browserError}</span>
+          <button
+            type="button"
+            className="btnSmall"
+            onClick={() => {
+              setBrowserError(null);
+              triggerSyncRef.current?.();
+            }}
+          >
+            Retry
+          </button>
+        </div>
+      ) : null}
       <div className="browserViewport" ref={viewportRef} />
     </div>
   );

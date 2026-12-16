@@ -7,13 +7,51 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
-use tauri::{Listener, Manager};
+use tauri::Manager;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
 use tokio::sync::{broadcast, mpsc, watch, Mutex};
 
 const MAX_CONNECTIONS: usize = 10;
 const MAX_SUBSCRIPTIONS_PER_CONN: usize = 20;
+const MAX_API_LINE_BYTES: usize = 1024 * 1024; // 1 MiB per JSON-RPC request line
+
+/// Read one newline-delimited UTF-8 line up to `max_bytes`, avoiding unbounded
+/// memory allocation on unauthenticated connections.
+async fn read_bounded_line<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max_bytes: usize,
+) -> Result<Option<String>, &'static str> {
+    let mut buf = Vec::new();
+    loop {
+        let available = reader.fill_buf().await.map_err(|_| "io error")?;
+        if available.is_empty() {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(nl) = available.iter().position(|&b| b == b'\n') {
+            let take = nl + 1;
+            if buf.len().saturating_add(take) > max_bytes {
+                return Err("line exceeds maximum length");
+            }
+            buf.extend_from_slice(&available[..take]);
+            reader.consume(take);
+            break;
+        }
+        let take = available.len();
+        if buf.len().saturating_add(take) > max_bytes {
+            return Err("line exceeds maximum length");
+        }
+        buf.extend_from_slice(available);
+        reader.consume(take);
+    }
+    while matches!(buf.last(), Some(b'\n' | b'\r')) {
+        buf.pop();
+    }
+    String::from_utf8(buf).map(Some).map_err(|_| "invalid utf-8")
+}
 
 // Rate limit buckets
 const READ_RATE: u64 = 100;
@@ -92,8 +130,8 @@ static ACTIVE_CONNECTIONS: AtomicU64 = AtomicU64::new(0);
 
 #[allow(dead_code)]
 pub async fn start_api_server(app_handle: tauri::AppHandle) {
-    // Legacy entry point — no shutdown control
-    let (_, rx) = watch::channel(false);
+    // Legacy entry point — keep sender alive so shutdown_rx doesn't close immediately
+    let (_tx, rx) = watch::channel(false);
     let sc = app_handle.clone().try_state::<Arc<ServerControl>>().map(|s| s.inner().clone());
     start_api_server_inner(app_handle, rx, sc).await;
 }
@@ -116,6 +154,10 @@ async fn start_api_server_inner(
     // Clean up stale socket/discovery from a previous crashed instance BEFORE writing ours
     let _ = api_discovery::cleanup_stale_socket();
 
+    if let Err(e) = api_discovery::ensure_private_agents_ui_dir() {
+        eprintln!("[api] private directory error: {e}");
+        return;
+    }
     let sock_path = match api_discovery::socket_path() {
         Ok(p) => p,
         Err(e) => {
@@ -135,7 +177,7 @@ async fn start_api_server_inner(
     }
 
     if let Some(ref sc) = sc {
-        sc.api_running.store(true, Ordering::Relaxed);
+        sc.api_running.store(true, Ordering::Release);
     }
 
     if let Err(e) = run_server(app_handle, token, sock_path, shutdown_rx).await {
@@ -143,7 +185,7 @@ async fn start_api_server_inner(
     }
 
     if let Some(ref sc) = sc {
-        sc.api_running.store(false, Ordering::Relaxed);
+        sc.mark_api_stopped();
     }
 }
 
@@ -168,58 +210,9 @@ async fn run_server(
     let token = Arc::new(token);
     let ctx = Arc::new(HandlerContext::new(app_handle.clone()));
 
-    // Event bus: subscribe to pty-output and pty-exit Tauri events and forward them
+    // The PTY publishes to this bus independently of either API server.
     let event_bus = app_handle.state::<ApiEventBus>().inner().clone();
     let event_sender = event_bus.sender().clone();
-
-    // Typed payloads for the pty-output / pty-exit events. Avoids allocating a
-    // dynamic serde_json::Value tree per batch on the output path; the extraction
-    // is byte-for-byte equivalent to the previous .get()/unwrap_or("") logic
-    // (serde(default) reproduces the empty-string / null fallbacks).
-    #[derive(serde::Deserialize)]
-    struct PtyOutputEvent {
-        #[serde(default)]
-        id: String,
-        #[serde(default)]
-        data: String,
-    }
-    #[derive(serde::Deserialize)]
-    struct PtyExitEvent {
-        #[serde(default)]
-        id: String,
-        #[serde(default)]
-        exit_code: Option<u32>,
-    }
-
-    // Forward pty-output events to the event bus
-    let sender_clone = event_sender.clone();
-    app_handle.listen("pty-output", move |event| {
-        if let Ok(payload) = serde_json::from_str::<PtyOutputEvent>(event.payload()) {
-            let notification = StateChangeNotification {
-                event: "sessions.output".to_string(),
-                data: serde_json::json!({
-                    "sessionId": payload.id,
-                    "output": payload.data,
-                }),
-            };
-            let _ = sender_clone.send(notification);
-        }
-    });
-
-    // Forward pty-exit events to the event bus
-    let sender_clone = event_sender.clone();
-    app_handle.listen("pty-exit", move |event| {
-        if let Ok(payload) = serde_json::from_str::<PtyExitEvent>(event.payload()) {
-            let notification = StateChangeNotification {
-                event: "sessions.exit".to_string(),
-                data: serde_json::json!({
-                    "sessionId": payload.id,
-                    "exitCode": payload.exit_code,
-                }),
-            };
-            let _ = sender_clone.send(notification);
-        }
-    });
 
     loop {
         tokio::select! {
@@ -242,8 +235,8 @@ async fn run_server(
                     ACTIVE_CONNECTIONS.fetch_sub(1, Ordering::Relaxed);
                 });
             }
-            _ = shutdown_rx.changed() => {
-                if *shutdown_rx.borrow() {
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
                     eprintln!("[api] shutdown signal received");
                     // Clean up socket and discovery file
                     let _ = std::fs::remove_file(&sock_path);
@@ -264,7 +257,7 @@ async fn handle_connection(
 ) {
     let _conn_id = CONN_COUNTER.fetch_add(1, Ordering::Relaxed);
     let (reader, writer) = stream.into_split();
-    let reader = BufReader::new(reader);
+    let mut reader = BufReader::new(reader);
     let writer = Arc::new(Mutex::new(writer));
 
     let state = Arc::new(Mutex::new(ConnectionState::new()));
@@ -351,13 +344,16 @@ async fn handle_connection(
         }
     });
 
-    // Read loop: process JSON-RPC requests line by line
-    let mut lines = reader.lines();
+    // Read loop: process JSON-RPC requests line by line (bounded per line to prevent OOM)
     loop {
-        let line = match lines.next_line().await {
+        let line = match read_bounded_line(&mut reader, MAX_API_LINE_BYTES).await {
             Ok(Some(line)) => line,
             Ok(None) => break,
-            Err(_) => break,
+            Err(msg) => {
+                let resp = JsonRpcResponse::error(None, INVALID_REQUEST, msg);
+                send_response(&out_tx, &resp).await;
+                break;
+            }
         };
 
         let line = line.trim().to_string();
@@ -478,7 +474,7 @@ async fn handle_auth(
 
     let mut s = state.lock().await;
 
-    if params.token != token {
+    if !crate::mcp_server::constant_time_token_eq(&params.token, token) {
         s.auth_failures += 1;
         return JsonRpcResponse::error(
             request.id.clone(),
@@ -585,4 +581,28 @@ fn rand_id() -> String {
     let mut bytes = [0u8; 8];
     OsRng.fill_bytes(&mut bytes);
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn read_bounded_line_reads_normal_and_rejects_oversized() {
+        let input = b"{\"jsonrpc\":\"2.0\"}\nsecond\r\n";
+        let mut reader = BufReader::new(&input[..]);
+        assert_eq!(
+            read_bounded_line(&mut reader, 1024).await.unwrap(),
+            Some("{\"jsonrpc\":\"2.0\"}".to_string())
+        );
+        assert_eq!(
+            read_bounded_line(&mut reader, 1024).await.unwrap(),
+            Some("second".to_string())
+        );
+        assert_eq!(read_bounded_line(&mut reader, 1024).await.unwrap(), None);
+
+        let huge = vec![b'a'; 128];
+        let mut reader2 = BufReader::new(&huge[..]);
+        assert!(read_bounded_line(&mut reader2, 64).await.is_err());
+    }
 }

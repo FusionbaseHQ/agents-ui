@@ -44,6 +44,15 @@ pub async fn dispatch(
 
 // ── Direct backend handlers ──
 
+async fn run_blocking_handler<F>(f: F) -> Result<Value, JsonRpcError>
+where
+    F: FnOnce() -> Result<Value, JsonRpcError> + Send + 'static,
+{
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| internal(&format!("handler task failed: {e}")))?
+}
+
 async fn dispatch_direct(
     ctx: &HandlerContext,
     method: &str,
@@ -51,31 +60,60 @@ async fn dispatch_direct(
 ) -> Result<Value, JsonRpcError> {
     match method {
         // sessions
-        "sessions.write" => handle_sessions_write(ctx, params),
-        "sessions.resize" => handle_sessions_resize(ctx, params),
-        "sessions.detach" => handle_sessions_detach(ctx, params),
+        "sessions.write" => {
+            let app = ctx.app_handle.clone();
+            run_blocking_handler(move || handle_sessions_write(&app, params)).await
+        }
+        "sessions.resize" => {
+            let app = ctx.app_handle.clone();
+            run_blocking_handler(move || handle_sessions_resize(&app, params)).await
+        }
+        "sessions.detach" => {
+            let app = ctx.app_handle.clone();
+            run_blocking_handler(move || handle_sessions_detach(&app, params)).await
+        }
 
         // persistent_sessions
-        "persistent_sessions.list" => handle_persistent_sessions_list(ctx),
-        "persistent_sessions.kill" => handle_persistent_sessions_kill(ctx, params),
+        "persistent_sessions.list" => {
+            let app = ctx.app_handle.clone();
+            run_blocking_handler(move || handle_persistent_sessions_list(&app)).await
+        }
+        "persistent_sessions.kill" => {
+            let app = ctx.app_handle.clone();
+            run_blocking_handler(move || handle_persistent_sessions_kill(&app, params)).await
+        }
 
         // recordings
-        "recordings.list" => handle_recordings_list(ctx),
-        "recordings.get" => handle_recordings_get(ctx, params),
-        "recordings.load" => handle_recordings_load(ctx, params),
-        "recordings.delete" => handle_recordings_delete(ctx, params),
+        "recordings.list" => {
+            let app = ctx.app_handle.clone();
+            run_blocking_handler(move || handle_recordings_list(&app)).await
+        }
+        "recordings.get" => {
+            let app = ctx.app_handle.clone();
+            run_blocking_handler(move || handle_recordings_get(&app, params)).await
+        }
+        "recordings.load" => {
+            let app = ctx.app_handle.clone();
+            run_blocking_handler(move || handle_recordings_load(&app, params)).await
+        }
+        "recordings.delete" => {
+            let app = ctx.app_handle.clone();
+            run_blocking_handler(move || handle_recordings_delete(&app, params)).await
+        }
 
         // ssh
-        "ssh.list_hosts" => handle_ssh_list_hosts(),
+        "ssh.list_hosts" => run_blocking_handler(handle_ssh_list_hosts).await,
 
         // files
-        "files.list" => handle_files_list(params),
-        "files.read" => handle_files_read(params),
-        "files.write" => handle_files_write(params),
-        "files.create" => handle_files_create(params),
-        "files.rename" => handle_files_rename(params),
-        "files.delete" => handle_files_delete(params),
-        "files.open_in_finder" => handle_files_open_in_finder(params),
+        "files.list" => run_blocking_handler(move || handle_files_list(params)).await,
+        "files.read" => run_blocking_handler(move || handle_files_read(params)).await,
+        "files.write" => run_blocking_handler(move || handle_files_write(params)).await,
+        "files.create" => run_blocking_handler(move || handle_files_create(params)).await,
+        "files.rename" => run_blocking_handler(move || handle_files_rename(params)).await,
+        "files.delete" => run_blocking_handler(move || handle_files_delete(params)).await,
+        "files.open_in_finder" => {
+            run_blocking_handler(move || handle_files_open_in_finder(params)).await
+        }
 
         // ssh_files
         "ssh_files.default_root" => handle_ssh_files_default_root(params).await,
@@ -120,7 +158,7 @@ async fn dispatch_bridge(
         params,
     };
 
-    if let Err(e) = ctx.app_handle.emit("api-command", &bridge_cmd) {
+    if let Err(e) = ctx.app_handle.emit_to("main", "api-command", &bridge_cmd) {
         ctx.pending.cancel(&request_id);
         return Err(JsonRpcError {
             code: INTERNAL_ERROR,
@@ -171,77 +209,77 @@ async fn dispatch_bridge(
 
 // ── Session handlers (direct) ──
 
-fn handle_sessions_write(ctx: &HandlerContext, params: Value) -> Result<Value, JsonRpcError> {
+fn handle_sessions_write(app: &tauri::AppHandle, params: Value) -> Result<Value, JsonRpcError> {
     let id = require_str(&params, "id")?;
     let data = require_str(&params, "data")?;
     let source = params.get("source").and_then(|v| v.as_str()).map(String::from);
 
-    crate::pty::write_to_session(ctx.app_handle.state(), id, data, source)
+    let state = app.state::<crate::pty::AppState>();
+    crate::pty::write_to_session_sync(app, state.inner(), id, data, source)
         .map(|_| Value::Null)
         .map_err(|e| op_failed(&e))
 }
 
-fn handle_sessions_resize(ctx: &HandlerContext, params: Value) -> Result<Value, JsonRpcError> {
+fn handle_sessions_resize(app: &tauri::AppHandle, params: Value) -> Result<Value, JsonRpcError> {
     let id = require_str(&params, "id")?;
     let cols = require_u16(&params, "cols")?;
     let rows = require_u16(&params, "rows")?;
 
-    crate::pty::resize_session(ctx.app_handle.state(), id, cols, rows)
+    crate::pty::resize_session(app.state(), id, cols, rows)
         .map(|_| Value::Null)
         .map_err(|e| op_failed(&e))
 }
 
-fn handle_sessions_detach(ctx: &HandlerContext, params: Value) -> Result<Value, JsonRpcError> {
+fn handle_sessions_detach(app: &tauri::AppHandle, params: Value) -> Result<Value, JsonRpcError> {
     let id = require_str(&params, "id")?;
 
-    crate::pty::detach_session(ctx.app_handle.state(), id)
+    crate::pty::detach_session(app.state(), id)
         .map(|_| Value::Null)
         .map_err(|e| op_failed(&e))
 }
 
 // ── Persistent sessions ──
 
-fn handle_persistent_sessions_list(ctx: &HandlerContext) -> Result<Value, JsonRpcError> {
-    let result = crate::pty::list_persistent_sessions(ctx.app_handle.clone())
+fn handle_persistent_sessions_list(app: &tauri::AppHandle) -> Result<Value, JsonRpcError> {
+    let result = crate::pty::list_persistent_sessions_sync(app.clone())
         .map_err(|e| op_failed(&e))?;
     serde_json::to_value(result).map_err(|e| internal(&e.to_string()))
 }
 
-fn handle_persistent_sessions_kill(ctx: &HandlerContext, params: Value) -> Result<Value, JsonRpcError> {
+fn handle_persistent_sessions_kill(app: &tauri::AppHandle, params: Value) -> Result<Value, JsonRpcError> {
     let persist_id = require_str(&params, "persistId")?;
-    crate::pty::kill_persistent_session(ctx.app_handle.clone(), persist_id)
+    crate::pty::kill_persistent_session_sync(app.clone(), persist_id)
         .map(|_| Value::Null)
         .map_err(|e| op_failed(&e))
 }
 
 // ── Recordings ──
 
-fn handle_recordings_list(ctx: &HandlerContext) -> Result<Value, JsonRpcError> {
-    let result = crate::recording::list_recordings(ctx.app_handle.clone())
+fn handle_recordings_list(app: &tauri::AppHandle) -> Result<Value, JsonRpcError> {
+    let result = crate::recording::list_recordings_sync(app)
         .map_err(|e| op_failed(&e))?;
     serde_json::to_value(result).map_err(|e| internal(&e.to_string()))
 }
 
-fn handle_recordings_get(ctx: &HandlerContext, params: Value) -> Result<Value, JsonRpcError> {
+fn handle_recordings_get(app: &tauri::AppHandle, params: Value) -> Result<Value, JsonRpcError> {
     let id = require_str(&params, "id")?;
-    let all = crate::recording::list_recordings(ctx.app_handle.clone())
-        .map_err(|e| op_failed(&e))?;
-    let entry = all.into_iter().find(|r| r.recording_id == id)
+    let entry = crate::recording::get_recording_sync(app, &id)
+        .map_err(|e| op_failed(&e))?
         .ok_or_else(|| not_found("recording"))?;
     serde_json::to_value(entry).map_err(|e| internal(&e.to_string()))
 }
 
-fn handle_recordings_load(ctx: &HandlerContext, params: Value) -> Result<Value, JsonRpcError> {
+fn handle_recordings_load(app: &tauri::AppHandle, params: Value) -> Result<Value, JsonRpcError> {
     let id = require_str(&params, "id")?;
     let decrypt = params.get("decrypt").and_then(|v| v.as_bool());
-    let result = crate::recording::load_recording(ctx.app_handle.clone(), id, decrypt)
+    let result = crate::recording::load_recording_sync(app, id, decrypt)
         .map_err(|e| op_failed(&e))?;
     serde_json::to_value(result).map_err(|e| internal(&e.to_string()))
 }
 
-fn handle_recordings_delete(ctx: &HandlerContext, params: Value) -> Result<Value, JsonRpcError> {
+fn handle_recordings_delete(app: &tauri::AppHandle, params: Value) -> Result<Value, JsonRpcError> {
     let id = require_str(&params, "id")?;
-    crate::recording::delete_recording(ctx.app_handle.clone(), id)
+    crate::recording::delete_recording_sync(app, id)
         .map(|_| Value::Null)
         .map_err(|e| op_failed(&e))
 }
@@ -249,47 +287,103 @@ fn handle_recordings_delete(ctx: &HandlerContext, params: Value) -> Result<Value
 // ── SSH ──
 
 fn handle_ssh_list_hosts() -> Result<Value, JsonRpcError> {
-    let result = crate::ssh::list_ssh_hosts()
+    let result = crate::ssh::list_ssh_hosts_sync()
         .map_err(|e| op_failed(&e))?;
     serde_json::to_value(result).map_err(|e| internal(&e.to_string()))
 }
 
 // ── Files ──
 
+/// Reject filesystem root (`/`, `C:\`) and sensitive user credential directories
+/// (`~/.ssh`, `~/.gnupg`, `~/.aws`) as API/MCP file roots.
+fn validate_api_fs_root(root: &str) -> Result<(), JsonRpcError> {
+    let trimmed = root.trim();
+    if trimmed.is_empty() {
+        return Err(validation("root must not be empty"));
+    }
+    let path = std::path::Path::new(trimmed);
+    let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if canon.parent().is_none() {
+        return Err(validation("refusing filesystem root as API file root"));
+    }
+    if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
+        let home_canon = std::fs::canonicalize(&home).unwrap_or_else(|_| std::path::PathBuf::from(home));
+        for sensitive in [".ssh", ".gnupg", ".aws", ".agents-ui"] {
+            let blocked = home_canon.join(sensitive);
+            if canon == blocked || canon.starts_with(&blocked) {
+                return Err(validation("refusing sensitive directory as API file root"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Reject downloading over an existing file/symlink or into sensitive dotfiles via API.
+fn validate_api_download_target(local_path: &str) -> Result<(), JsonRpcError> {
+    let trimmed = local_path.trim();
+    if trimmed.is_empty() {
+        return Err(validation("localPath must not be empty"));
+    }
+    let p = std::path::Path::new(trimmed);
+    if !p.is_absolute() {
+        return Err(validation("localPath must be an absolute path"));
+    }
+    if std::fs::symlink_metadata(p).is_ok() {
+        return Err(validation("refusing to overwrite existing local path via API"));
+    }
+    if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
+        let home_canon = std::fs::canonicalize(&home).unwrap_or_else(|_| std::path::PathBuf::from(home));
+        if let Some(parent) = p.parent() {
+            let parent_canon = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+            for sensitive in [".ssh", ".gnupg", ".aws", ".agents-ui"] {
+                let blocked = home_canon.join(sensitive);
+                if parent_canon == blocked || parent_canon.starts_with(&blocked) {
+                    return Err(validation("refusing to download into sensitive directory"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn handle_files_list(params: Value) -> Result<Value, JsonRpcError> {
     let root = require_str(&params, "root")?;
+    validate_api_fs_root(&root)?;
     let path = require_str(&params, "path")?;
-    let result = crate::files::list_fs_entries(root, path)
+    let result = crate::files::list_fs_entries_sync(root, path)
         .map_err(|e| op_failed(&e))?;
     serde_json::to_value(result).map_err(|e| internal(&e.to_string()))
 }
 
 fn handle_files_read(params: Value) -> Result<Value, JsonRpcError> {
     let root = require_str(&params, "root")?;
+    validate_api_fs_root(&root)?;
     let path = require_str(&params, "path")?;
-    let content = crate::files::read_text_file(root, path)
+    let content = crate::files::read_text_file_sync(root, path)
         .map_err(|e| op_failed(&e))?;
     Ok(json!({ "content": content }))
 }
 
 fn handle_files_write(params: Value) -> Result<Value, JsonRpcError> {
     let root = require_str(&params, "root")?;
+    validate_api_fs_root(&root)?;
     let path = require_str(&params, "path")?;
     let content = require_str(&params, "content")?;
-    crate::files::write_text_file(root, path, content)
+    crate::files::write_text_file_sync(root, path, content)
         .map(|_| Value::Null)
         .map_err(|e| op_failed(&e))
 }
 
 fn handle_files_create(params: Value) -> Result<Value, JsonRpcError> {
     let root = require_str(&params, "root")?;
+    validate_api_fs_root(&root)?;
     let path = require_str(&params, "path")?;
     let file_type = require_str(&params, "type")?;
     match file_type.as_str() {
-        "file" => crate::files::create_file(root, path)
+        "file" => crate::files::create_file_sync(root, path)
             .map(|_| Value::Null)
             .map_err(|e| op_failed(&e)),
-        "directory" => crate::files::create_directory(root, path)
+        "directory" => crate::files::create_directory_sync(root, path)
             .map(|_| Value::Null)
             .map_err(|e| op_failed(&e)),
         _ => Err(validation("type must be 'file' or 'directory'")),
@@ -298,17 +392,19 @@ fn handle_files_create(params: Value) -> Result<Value, JsonRpcError> {
 
 fn handle_files_rename(params: Value) -> Result<Value, JsonRpcError> {
     let root = require_str(&params, "root")?;
+    validate_api_fs_root(&root)?;
     let path = require_str(&params, "path")?;
     let new_name = require_str(&params, "newName")?;
-    let new_path = crate::files::rename_fs_entry(root, path, new_name)
+    let new_path = crate::files::rename_fs_entry_sync(root, path, new_name)
         .map_err(|e| op_failed(&e))?;
     Ok(json!({ "newPath": new_path }))
 }
 
 fn handle_files_delete(params: Value) -> Result<Value, JsonRpcError> {
     let root = require_str(&params, "root")?;
+    validate_api_fs_root(&root)?;
     let path = require_str(&params, "path")?;
-    crate::files::delete_fs_entry(root, path)
+    crate::files::delete_fs_entry_sync(root, path)
         .map(|_| Value::Null)
         .map_err(|e| op_failed(&e))
 }
@@ -397,6 +493,7 @@ async fn handle_ssh_files_download(params: Value) -> Result<Value, JsonRpcError>
     let root = require_str(&params, "root")?;
     let remote_path = require_str(&params, "remotePath")?;
     let local_path = require_str(&params, "localPath")?;
+    validate_api_download_target(&local_path)?;
     crate::ssh_fs::ssh_download_file(host, root, remote_path, local_path).await
         .map(|_| Value::Null)
         .map_err(|e| op_failed(&e))

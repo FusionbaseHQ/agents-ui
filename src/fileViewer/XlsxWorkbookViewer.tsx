@@ -11,7 +11,6 @@ const ROW_HEIGHT = 24;
 const ROW_OVERSCAN = 8;
 
 type WorkbookPreview = {
-  bytes: Uint8Array;
   sheetNames: string[];
 };
 
@@ -30,7 +29,7 @@ type SheetPreview = {
 
 type XlsxWorkerRequest =
   | { type: "sheetNames"; bytes: Uint8Array }
-  | { type: "sheet"; bytes: Uint8Array; name: string };
+  | { type: "sheet"; bytes?: Uint8Array; name: string };
 
 type XlsxWorkerResponse =
   | { id: number; ok: true; sheetNames: string[] }
@@ -43,7 +42,12 @@ function createXlsxWorker(): Worker {
   return new Worker(new URL("./xlsxWorker.ts", import.meta.url), { type: "module" });
 }
 
-function callXlsxWorker<T>(worker: Worker, request: XlsxWorkerRequest): Promise<T> {
+function callXlsxWorker<T>(
+  worker: Worker,
+  request: XlsxWorkerRequest,
+  onFatalError?: () => void,
+  transfer?: Transferable[],
+): Promise<T> {
   const id = ++xlsxWorkerMessageId;
   return new Promise((resolve, reject) => {
     function cleanup() {
@@ -62,14 +66,20 @@ function callXlsxWorker<T>(worker: Worker, request: XlsxWorkerRequest): Promise<
     }
     function onError(event: ErrorEvent) {
       cleanup();
+      onFatalError?.();
       reject(new Error(event.message || "XLSX worker failed"));
     }
     worker.addEventListener("message", onMessage);
     worker.addEventListener("error", onError);
     try {
-      worker.postMessage({ id, ...request });
+      if (transfer && transfer.length > 0) {
+        worker.postMessage({ id, ...request }, transfer);
+      } else {
+        worker.postMessage({ id, ...request });
+      }
     } catch (err) {
       cleanup();
+      onFatalError?.();
       reject(err);
     }
   });
@@ -326,6 +336,13 @@ export default function XlsxWorkbookViewer({
   const [sheetError, setSheetError] = React.useState<string | null>(null);
   const workerRef = React.useRef<Worker | null>(null);
 
+  const resetWorker = React.useCallback(() => {
+    if (workerRef.current) {
+      workerRef.current.terminate();
+      workerRef.current = null;
+    }
+  }, []);
+
   const getWorker = React.useCallback(() => {
     if (!workerRef.current) {
       workerRef.current = createXlsxWorker();
@@ -335,10 +352,9 @@ export default function XlsxWorkbookViewer({
 
   React.useEffect(() => {
     return () => {
-      workerRef.current?.terminate();
-      workerRef.current = null;
+      resetWorker();
     };
-  }, []);
+  }, [resetWorker]);
 
   React.useEffect(() => {
     let cancelled = false;
@@ -355,9 +371,20 @@ export default function XlsxWorkbookViewer({
       try {
         const bytes = await readAllBytes(readRange, path, size, () => cancelled);
         if (cancelled) return;
-        const sheetNames = await callXlsxWorker<string[]>(getWorker(), { type: "sheetNames", bytes });
+        // Transfer bytes zero-copy into the worker once so subsequent sheet
+        // switches never structured-clone up to 32 MiB across threads.
+        const transfer =
+          bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
+            ? [bytes.buffer]
+            : undefined;
+        const sheetNames = await callXlsxWorker<string[]>(
+          getWorker(),
+          { type: "sheetNames", bytes },
+          resetWorker,
+          transfer,
+        );
         if (cancelled) return;
-        setSource({ bytes, sheetNames });
+        setSource({ sheetNames });
       } catch (err) {
         if (!cancelled) setLoadError(err instanceof Error ? err.message : String(err));
       }
@@ -365,7 +392,7 @@ export default function XlsxWorkbookViewer({
     return () => {
       cancelled = true;
     };
-  }, [getWorker, path, readRange, size]);
+  }, [getWorker, path, readRange, resetWorker, size]);
 
   const activeIndex = source ? Math.min(activeSheet, Math.max(0, source.sheetNames.length - 1)) : 0;
 
@@ -382,7 +409,11 @@ export default function XlsxWorkbookViewer({
     setSheetError(null);
     void (async () => {
       try {
-        const parsed = await callXlsxWorker<SheetPreview>(getWorker(), { type: "sheet", bytes: source.bytes, name: sheetName });
+        const parsed = await callXlsxWorker<SheetPreview>(
+          getWorker(),
+          { type: "sheet", name: sheetName },
+          resetWorker,
+        );
         if (!cancelled) setSheet(parsed);
       } catch (err) {
         if (!cancelled) setSheetError(err instanceof Error ? err.message : String(err));
@@ -392,7 +423,7 @@ export default function XlsxWorkbookViewer({
     return () => {
       cancelled = true;
     };
-  }, [activeIndex, getWorker, source]);
+  }, [activeIndex, getWorker, resetWorker, source]);
 
   if (loadError) return errorView("Could not render workbook", loadError, onOpenBytes);
   if (!source) return loadingView("Loading workbook...");

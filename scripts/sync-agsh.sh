@@ -12,16 +12,30 @@ set -euo pipefail
 #                         failures abort the bundle (a release must not ship
 #                         silently-stale sidecars).
 #
-# Machines without an agsh checkout (CI, other contributors) skip silently and
-# use the committed binaries. Cargo's incremental build makes the up-to-date
-# case cost ~a second.
+# Only a source-only desktop checkout without a sibling agsh uses the
+# committed binaries for packaging. Never hide a broken checkout or override.
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 bin_dir="$repo_root/src-tauri/bin"
 agsh_dir="${AGSH_DIR:-$repo_root/../agsh}"
 mode="${1:-dev}"
 
+# Discard desktop-only remaps when called from build-macos.sh. Preserve the
+# user's own Cargo flags so the sidecars match a standalone agsh build.
+if [[ -n "${AGENTS_UI_ORIGINAL_ENCODED_FLAGS+x}" ]]; then
+  if [[ -n "$AGENTS_UI_ORIGINAL_ENCODED_FLAGS" ]]; then
+    export CARGO_ENCODED_RUSTFLAGS="$AGENTS_UI_ORIGINAL_ENCODED_FLAGS"
+  else
+    unset CARGO_ENCODED_RUSTFLAGS
+  fi
+  unset AGENTS_UI_ORIGINAL_ENCODED_FLAGS
+fi
+
 if [[ ! -f "$agsh_dir/Cargo.toml" ]]; then
+  if [[ "$mode" == "build" && ( -n "${AGSH_DIR:-}" || -e "$agsh_dir" || -L "$agsh_dir" ) ]]; then
+    echo "sync-agsh: invalid local agsh checkout at $agsh_dir. Refusing to package stale binaries." >&2
+    exit 1
+  fi
   echo "sync-agsh: no agsh checkout at $agsh_dir — using committed sidecars"
   exit 0
 fi
@@ -29,6 +43,11 @@ agsh_dir="$(cd "$agsh_dir" && pwd -P)"
 
 if [[ "$mode" == "build" ]]; then
   echo "sync-agsh: full sidecar rebuild from $agsh_dir"
+  # Git is informational only. Build the working tree, including uncommitted
+  # edits, on any branch or detached HEAD. Source archives work as well.
+  if [[ -e "$agsh_dir/.git" ]]; then
+    git -C "$agsh_dir" log -1 --format='sync-agsh: %h %D' || true
+  fi
   exec "$repo_root/scripts/build-agsh-macos.sh" "$agsh_dir"
 fi
 

@@ -1,4 +1,4 @@
-import React, { useEffect, useRef } from "react";
+import React, { useEffect, useId, useRef } from "react";
 
 type ModalProps = {
   /** Uppercase header rendered as .modalTitle; omit for headerless dialogs. */
@@ -23,16 +23,23 @@ type ModalProps = {
 export function Modal(props: ModalProps) {
   const { title, onClose, top, className, actions, children } = props;
   const panelRef = useRef<HTMLDivElement>(null);
+  const titleId = useId();
 
   useEffect(() => {
+    const previouslyFocused =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const panel = panelRef.current;
-    if (!panel) return;
     // Focus the panel unless something inside (e.g. an autofocused input)
     // already took focus.
     const t = window.setTimeout(() => {
       if (panel && !panel.contains(document.activeElement)) panel.focus();
     }, 0);
-    return () => window.clearTimeout(t);
+    return () => {
+      window.clearTimeout(t);
+      if (previouslyFocused && previouslyFocused.isConnected) {
+        previouslyFocused.focus();
+      }
+    };
   }, []);
 
   const onKeyDown = (e: React.KeyboardEvent) => {
@@ -71,12 +78,13 @@ export function Modal(props: ModalProps) {
         className={`modal${className ? ` ${className}` : ""}`}
         role="dialog"
         aria-modal="true"
+        aria-labelledby={title !== undefined ? titleId : undefined}
         tabIndex={-1}
         ref={panelRef}
         onClick={(e) => e.stopPropagation()}
         onKeyDown={onKeyDown}
       >
-        {title !== undefined ? <h3 className="modalTitle">{title}</h3> : null}
+        {title !== undefined ? <h3 id={titleId} className="modalTitle">{title}</h3> : null}
         {children}
         {actions !== undefined ? <div className="modalActions">{actions}</div> : null}
       </div>

@@ -1989,6 +1989,16 @@ tauri::Builder::default()
 
     listeners.unlisten_js(event, id);
 
+    // Queue JS-side cleanup behind any in-flight `listen_js` eval so an early
+    // `unlisten()` (e.g. React StrictMode double-mount) doesn't leak its callback.
+    if let Ok(event_json) = serde_json::to_string(event.as_str()) {
+      let _ = self.eval(crate::event::unlisten_js_script(
+        listeners.listeners_object_name(),
+        &event_json,
+        &id.to_string(),
+      ));
+    }
+
     Ok(())
   }
 

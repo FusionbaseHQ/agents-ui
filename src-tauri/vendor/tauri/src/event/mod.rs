@@ -213,8 +213,10 @@ pub(crate) fn unlisten_js_script(
   format!(
     "(function () {{
         const listeners = (window['{listeners_object_name}'] || {{}})[{event_arg}]
-        if (listeners) {{
-          window.__TAURI_INTERNALS__.unregisterCallback(listeners[{event_id_arg}].handlerId)
+        const listener = listeners && listeners[{event_id_arg}]
+        if (listener) {{
+          window.__TAURI_INTERNALS__.unregisterCallback(listener.handlerId)
+          delete listeners[{event_id_arg}]
         }}
       }})()
     ",
@@ -248,5 +250,13 @@ mod tests {
       .unwrap_err()
       .to_string();
     assert_eq!("only alphanumeric, '-', '/', ':', '_' permitted for event names: \"some\\r illegal event name\"", s);
+  }
+
+  #[test]
+  fn test_unlisten_js_script_guards_missing_listener_entry() {
+    let script = unlisten_js_script("__TAURI_EVENT_LISTENERS__", "event", "eventId");
+    assert!(script.contains("const listener = listeners && listeners[eventId]"));
+    assert!(script.contains("if (listener)"));
+    assert!(script.contains("delete listeners[eventId]"));
   }
 }

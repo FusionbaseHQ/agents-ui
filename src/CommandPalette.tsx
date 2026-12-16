@@ -1,3 +1,4 @@
+import { temporaryPath, type TemporaryTerminal } from "./utils/temporaryTerminals";
 import React, { useState, useRef, useEffect, useLayoutEffect, useMemo, useCallback } from "react";
 import { Icon } from "./components/Icon";
 
@@ -27,6 +28,8 @@ type RecordingIndexEntry = {
 };
 
 type Session = {
+  temporary?: TemporaryTerminal;
+  sshReportedCwd?: string | null;
   id: string;
   name: string;
   command: string;
@@ -189,6 +192,10 @@ export function CommandPalette({
   const [selectedIndex, setSelectedIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
+  // Cache translated terminal scrollback per session for the lifetime of an
+  // open palette so typing/filtering or background App re-renders don't re-scan
+  // every terminal buffer synchronously on every keystroke.
+  const terminalTextCacheRef = useRef<Map<string, { text: string; lower: string }>>(new Map());
 
   // Build unified command items
   const allItems = useMemo<CommandItem[]>(() => {
@@ -260,7 +267,7 @@ export function CommandPalette({
         id: `session-${s.id}`,
         type: "session",
         title: s.name,
-        subtitle: [proj?.title, s.cwd || s.command].filter(Boolean).join(" • ") || undefined,
+        subtitle: s.temporary ? `Temporary · ${temporaryPath(s)}` : [proj?.title, s.cwd || s.command].filter(Boolean).join(" • ") || undefined,
         icon: s.id === activeSessionId ? "active" : "session",
         data: s,
       });
@@ -303,7 +310,7 @@ export function CommandPalette({
       icon: "plus",
     });
 
-    items.push({
+    if (!sessions.find((s) => s.id === activeSessionId)?.temporary) items.push({
       id: isRecording ? "action-stop-recording" : "action-start-recording",
       type: "action",
       title: isRecording ? "Stop Recording" : "Start Recording",
@@ -370,20 +377,25 @@ export function CommandPalette({
         const subtitleResult = item.subtitle ? fuzzyMatch(item.subtitle, q) : { match: false, score: 0 };
         let best = titleResult.score >= subtitleResult.score ? titleResult : subtitleResult;
 
-        // For session items, also search terminal content
+        // For session items, also search terminal content (cached per palette open)
         let terminalSnippet: string | undefined;
-        if (item.type === "session" && getTerminalText && q.length >= 2) {
+        if (isOpen && item.type === "session" && getTerminalText && q.length >= 2) {
           const session = item.data as Session;
-          const text = getTerminalText(session.id);
-          if (text) {
-            const idx = text.toLowerCase().lastIndexOf(qLower);
+          let cached = terminalTextCacheRef.current.get(session.id);
+          if (!cached) {
+            const raw = getTerminalText(session.id) || "";
+            cached = { text: raw, lower: raw.toLowerCase() };
+            terminalTextCacheRef.current.set(session.id, cached);
+          }
+          if (cached.text) {
+            const idx = cached.lower.lastIndexOf(qLower);
             if (idx >= 0) {
               // Extract a context snippet around the match
               const start = Math.max(0, idx - 30);
-              const end = Math.min(text.length, idx + q.length + 30);
-              let snippet = text.slice(start, end).replace(/\s+/g, " ").trim();
+              const end = Math.min(cached.text.length, idx + q.length + 30);
+              let snippet = cached.text.slice(start, end).replace(/\s+/g, " ").trim();
               if (start > 0) snippet = "…" + snippet;
-              if (end < text.length) snippet = snippet + "…";
+              if (end < cached.text.length) snippet = snippet + "…";
               terminalSnippet = snippet;
               // Terminal content match: score 55 (below "contains" 70, above fuzzy 30-50)
               if (!best.match || best.score < 55) {
@@ -398,7 +410,7 @@ export function CommandPalette({
       .filter(r => r.match)
       .sort((a, b) => b.score - a.score)
       .map(r => r.item);
-  }, [allItems, query, getTerminalText]);
+  }, [allItems, query, getTerminalText, isOpen]);
 
   // Group items by type
   const groupedItems = useMemo(() => {
@@ -423,13 +435,22 @@ export function CommandPalette({
 
   const displayedItems = useMemo(() => groupedItems.flatMap((g) => g.items), [groupedItems]);
 
-  // Reset selection when items change
+  // Reset selection when query changes; clamp without jumping to 0 when
+  // background updates change item list length.
   useEffect(() => {
     setSelectedIndex(0);
-  }, [displayedItems]);
+  }, [query]);
 
-  // Focus input on open
+  useEffect(() => {
+    setSelectedIndex((prev) => {
+      if (displayedItems.length === 0) return 0;
+      return prev >= displayedItems.length ? displayedItems.length - 1 : prev;
+    });
+  }, [displayedItems.length]);
+
+  // Focus input on open and refresh per-open terminal text cache
   useLayoutEffect(() => {
+    terminalTextCacheRef.current.clear();
     if (isOpen) {
       setQuery("");
       setSelectedIndex(0);
@@ -561,6 +582,8 @@ export function CommandPalette({
       case "recording": return <Icon name="record" />;
       case "plus": return <Icon name="plus" />;
       case "panel": return <Icon name="panel" />;
+      case "activity": return <Icon name="activity" />;
+      case "inbox": return <Icon name="inbox" />;
       case "settings": return <Icon name="settings" />;
       case "folder": return <Icon name="folder" />;
       case "active": return "\u25CF";

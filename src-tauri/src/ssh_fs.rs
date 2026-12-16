@@ -4,13 +4,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering},
-    Arc, Mutex, OnceLock,
+    Arc, Condvar, Mutex, OnceLock,
 };
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use rand_core::{OsRng, RngCore};
-use tauri::ipc::Channel;
+use tauri::{ipc::Channel, AppHandle, Emitter, State};
 
 use crate::files::{
     probe_from_sample, rename_no_replace, FileProbe, FsEntry, MAX_RANGE_READ_BYTES, PROBE_BYTES,
@@ -33,7 +33,7 @@ const SSH_FOREGROUND_PERMIT_WAIT: Duration = Duration::from_secs(20);
 /// decides whether a failing master must be recycled.
 const SSH_MASTER_PROBE_LIMIT: Duration = Duration::from_secs(8);
 const MAX_DEFERRED_SSH_CHILDREN: usize = 8;
-const SSH_COMMAND_STDOUT_LIMIT: usize = 16 * 1024 * 1024;
+pub(crate) const SSH_COMMAND_STDOUT_LIMIT: usize = 16 * 1024 * 1024;
 const SFTP_LIST_STDOUT_LIMIT: usize = 8 * 1024 * 1024;
 const SSH_COMMAND_RUNTIME_LIMIT: Duration = Duration::from_secs(120);
 const SSH_FS_QUERY_RUNTIME_LIMIT: Duration = Duration::from_secs(30);
@@ -313,25 +313,34 @@ fn control_path() -> Result<String, String> {
     let base = {
         // Keep this short to avoid Unix socket path length limits for ssh ControlPath.
         // Avoid using std::env::temp_dir() on macOS, which can be very long (e.g. /var/folders/...).
-        static CONTROL_BASE: OnceLock<Result<PathBuf, String>> = OnceLock::new();
+        // Use a recoverable cache so transient init failures or OS /tmp cleanup recover cleanly.
+        static CONTROL_BASE: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
         static NEXT_CONTROL_FALLBACK: AtomicU64 = AtomicU64::new(1);
         let effective_uid = effective_user_id();
-        let base = CONTROL_BASE
-            .get_or_init(|| {
-                prepare_control_base_with_ids(Path::new("/tmp"), effective_uid, || {
+        let cache = CONTROL_BASE.get_or_init(|| Mutex::new(None));
+        let mut guard = cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let base = match guard.as_ref() {
+            Some(existing) if secure_owned_private_directory(existing, effective_uid).is_ok() => {
+                existing.clone()
+            }
+            _ => {
+                let fresh = prepare_control_base_with_ids(Path::new("/tmp"), effective_uid, || {
                     NEXT_CONTROL_FALLBACK.fetch_add(1, Ordering::Relaxed)
-                })
-            })
-            .as_ref()
-            .map_err(Clone::clone)?;
-        secure_owned_private_directory(base, effective_uid)?;
+                })?;
+                secure_owned_private_directory(&fresh, effective_uid)?;
+                *guard = Some(fresh.clone());
+                fresh
+            }
+        };
 
         use std::os::unix::ffi::OsStrExt;
         const MAX_SAFE_CONTROL_BASE_BYTES: usize = 48;
         if base.as_os_str().as_bytes().len() > MAX_SAFE_CONTROL_BASE_BYTES {
             return Err("SSH control directory path is too long for a Unix socket".to_string());
         }
-        base.clone()
+        base
     };
 
     #[cfg(not(target_family = "unix"))]
@@ -441,7 +450,7 @@ fn ssh_transfer_args() -> Vec<String> {
     out
 }
 
-fn output_to_error(prefix: &str, output: &Output) -> String {
+pub(crate) fn output_to_error(prefix: &str, output: &Output) -> String {
     let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
     if !stderr.is_empty() {
@@ -491,7 +500,7 @@ fn shell_escape_posix(value: &str) -> String {
     out
 }
 
-fn build_sh_c_command(script: &str, argv0: Option<&str>, args: &[String]) -> String {
+pub(crate) fn build_sh_c_command(script: &str, argv0: Option<&str>, args: &[String]) -> String {
     let mut out = String::new();
     out.push_str("sh -c ");
     out.push_str(&shell_escape_posix(script));
@@ -506,9 +515,78 @@ fn build_sh_c_command(script: &str, argv0: Option<&str>, args: &[String]) -> Str
     out
 }
 
+fn known_master_targets() -> &'static Mutex<std::collections::HashSet<String>> {
+    static TARGETS: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+    TARGETS.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+}
+
+fn record_master_target(target: &str) {
+    if let Ok(mut set) = known_master_targets().lock() {
+        set.insert(target.to_string());
+    }
+}
+
+/// Gracefully terminate all warm SSH ControlMaster processes created by this
+/// app instance so `ControlPersist=300` daemons are not orphaned after quit.
+pub fn shutdown_ssh_control_masters() {
+    let targets: Vec<String> = known_master_targets()
+        .lock()
+        .map(|mut set| set.drain().collect())
+        .unwrap_or_default();
+    if targets.is_empty() {
+        return;
+    }
+    std::thread::scope(|scope| {
+        for target in targets {
+            scope.spawn(move || {
+                invalidate_master_verified(&target);
+                close_master(&target, None);
+            });
+        }
+    });
+}
+
+fn temp_download_dirs() -> &'static Mutex<Vec<(PathBuf, Instant)>> {
+    static DIRS: OnceLock<Mutex<Vec<(PathBuf, Instant)>>> = OnceLock::new();
+    DIRS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+const TEMP_DOWNLOAD_TTL: Duration = Duration::from_secs(3600);
+
+fn register_temp_download_dir(dir: PathBuf) {
+    let mut expired: Vec<PathBuf> = Vec::new();
+    if let Ok(mut list) = temp_download_dirs().lock() {
+        let now = Instant::now();
+        list.retain(|(p, created)| {
+            if now.saturating_duration_since(*created) > TEMP_DOWNLOAD_TTL {
+                expired.push(p.clone());
+                false
+            } else {
+                true
+            }
+        });
+        list.push((dir, now));
+    }
+    for dir in expired {
+        let _ = remove_owned_stage(&dir);
+    }
+}
+
+/// Remove all temporary drag-out download directories created during this app run.
+pub fn cleanup_ssh_temp_downloads() {
+    let dirs: Vec<PathBuf> = temp_download_dirs()
+        .lock()
+        .map(|mut list| list.drain(..).map(|(p, _)| p).collect())
+        .unwrap_or_default();
+    for dir in dirs {
+        let _ = remove_owned_stage(&dir);
+    }
+}
+
 /// Per-target lock guarding control-master creation, so concurrent file ops
 /// don't each open their own connection when the master is down.
 fn ssh_master_lock(target: &str) -> Arc<Mutex<()>> {
+    record_master_target(target);
     static LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
     let registry = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
     let mut map = registry.lock().unwrap_or_else(|e| e.into_inner());
@@ -730,6 +808,70 @@ impl Drop for SshShortOpPermit {
         let mut count = active.lock().unwrap_or_else(|e| e.into_inner());
         *count = count.saturating_sub(1);
         available.notify_all();
+    }
+}
+
+const MAX_ACTIVE_SSH_OPS_PER_TARGET: usize = 6;
+const SSH_CONNECT_RUNTIME_LIMIT: Duration = Duration::from_secs(20);
+
+struct SshTargetPermit {
+    target: String,
+}
+
+impl Drop for SshTargetPermit {
+    fn drop(&mut self) {
+        let (counts, available) = ssh_target_op_slots();
+        let mut map = counts.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = map.get_mut(&self.target) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                map.remove(&self.target);
+            }
+        }
+        available.notify_all();
+    }
+}
+
+fn ssh_target_op_slots() -> &'static (Mutex<HashMap<String, usize>>, std::sync::Condvar) {
+    static SLOTS: OnceLock<(Mutex<HashMap<String, usize>>, std::sync::Condvar)> = OnceLock::new();
+    SLOTS.get_or_init(|| (Mutex::new(HashMap::new()), std::sync::Condvar::new()))
+}
+
+fn acquire_ssh_target_permit(target: &str, priority: SshOpPriority) -> Result<SshTargetPermit, String> {
+    let limit = match priority {
+        SshOpPriority::Foreground => MAX_ACTIVE_SSH_OPS_PER_TARGET,
+        SshOpPriority::Background => MAX_ACTIVE_SSH_OPS_PER_TARGET.saturating_sub(2).max(1),
+    };
+    let wait = match priority {
+        SshOpPriority::Foreground => SSH_FOREGROUND_PERMIT_WAIT,
+        SshOpPriority::Background => Duration::ZERO,
+    };
+    let (counts, available) = ssh_target_op_slots();
+    let deadline = Instant::now() + wait;
+    let mut map = counts.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        let active = map.get(target).copied().unwrap_or(0);
+        if active < limit {
+            map.insert(target.to_string(), active + 1);
+            return Ok(SshTargetPermit {
+                target: target.to_string(),
+            });
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(match priority {
+                SshOpPriority::Foreground => {
+                    format!("SSH host {target} is busy; too many pending operations for this host")
+                }
+                SshOpPriority::Background => {
+                    format!("SSH background refresh skipped because host {target} is busy")
+                }
+            });
+        }
+        let (next, _) = available
+            .wait_timeout(map, deadline.saturating_duration_since(now))
+            .unwrap_or_else(|e| e.into_inner());
+        map = next;
     }
 }
 
@@ -1092,7 +1234,7 @@ fn ensure_master(target: &str, renderer_generation: Option<u64>) -> Result<(), S
             None,
             SCP_DIAGNOSTIC_TAIL_BYTES,
             renderer_generation,
-            Some(SSH_COMMAND_RUNTIME_LIMIT),
+            Some(SSH_CONNECT_RUNTIME_LIMIT),
             "ssh connect",
         ) {
             Ok(output) => output,
@@ -1168,7 +1310,23 @@ fn execute_single_mutation_attempt(
     classify_single_mutation_attempt(attempt(), label)
 }
 
-fn run_ssh_mutation(
+#[cfg(test)]
+pub(crate) fn run_ssh_mutation_script(
+    target: &str,
+    script: &str,
+    args: &[String],
+    label: &str,
+) -> Result<Output, String> {
+    let mut command = String::from("sh -s --");
+    for arg in args {
+        command.push(' ');
+        command.push_str(&shell_escape_posix(arg));
+    }
+    let wrapped = stdin_script(script);
+    run_ssh_mutation(target, &[command], Some(wrapped.as_bytes()), None, label)
+}
+
+pub(crate) fn run_ssh_mutation(
     target: &str,
     remote_args: &[String],
     stdin: Option<&[u8]>,
@@ -1176,6 +1334,7 @@ fn run_ssh_mutation(
     label: &str,
 ) -> Result<Output, String> {
     let target = validate_ssh_target(target)?;
+    let _target_permit = acquire_ssh_target_permit(target, SshOpPriority::Foreground)?;
     let _permit = acquire_ssh_short_op_permit(SshOpPriority::Foreground)?;
     ensure_master(target, renderer_generation)?;
     let result = execute_single_mutation_attempt(label, || {
@@ -1321,6 +1480,7 @@ fn run_ssh_read_only_with_stdin(
     label: &str,
 ) -> Result<Output, String> {
     let target = validate_ssh_target(target)?;
+    let _target_permit = acquire_ssh_target_permit(target, priority)?;
     let _permit = acquire_ssh_short_op_permit(priority)?;
     let observed_epoch = std::cell::Cell::new(master_epoch(target));
     let result = run_retry_safe_query_attempts(
@@ -1356,7 +1516,7 @@ fn run_ssh_read_only_with_stdin(
 /// The script is wrapped in a brace group reading from /dev/null: `sh` parses
 /// the whole group before running it, so no command inside can consume the
 /// rest of the script from stdin.
-fn run_ssh_read_only_script(
+pub(crate) fn run_ssh_read_only_script(
     target: &str,
     script: &str,
     args: &[String],
@@ -1395,7 +1555,7 @@ fn decode_remote_path_output<'a>(bytes: &'a [u8], operation: &str) -> Result<&'a
     })
 }
 
-fn remote_frame_tokens(kind: &str) -> Result<(String, String), String> {
+pub(crate) fn remote_frame_tokens(kind: &str) -> Result<(String, String), String> {
     let mut nonce = [0u8; 16];
     OsRng
         .try_fill_bytes(&mut nonce)
@@ -1666,7 +1826,7 @@ pub async fn ssh_effective_user(target: String) -> Result<String, String> {
 /// banners) lands before the start marker and is discarded; a missing trailer
 /// means the stream was cut short and is an error rather than a silently
 /// truncated result (a short range read would otherwise look like EOF).
-fn extract_framed_payload<'a>(
+pub(crate) fn extract_framed_payload<'a>(
     stdout: &'a [u8],
     magic: &str,
     trailer: &str,
@@ -1862,7 +2022,7 @@ fn ssh_list_fs_entries_sync(
 /// explicit, user-facing reasons ("Permission denied: …", "No such directory:
 /// …") as the last stderr line; anything a login-shell rc file printed before
 /// that is noise. Transport errors keep the whole stderr.
-fn remote_script_error(prefix: &str, output: &Output) -> String {
+pub(crate) fn remote_script_error(prefix: &str, output: &Output) -> String {
     const EXPLICIT_PREFIXES: [&str; 5] = [
         "Permission denied: ",
         "No such directory: ",
@@ -2397,6 +2557,13 @@ pub async fn ssh_write_text_file(
     .map_err(|e| format!("ssh task join failed: {e:?}"))?
 }
 
+/// Verify canonical parent confinement against canonical root so a remote
+/// symlink inside `root` cannot redirect the write outside `root`, refuse
+/// writing directly through a symlink, and use noclobber (`set -C`) if
+/// `mktemp` is unavailable. A dropped connection looks like a normal end of
+/// input, so compare the byte count before replacing the original.
+const SSH_WRITE_TEXT_FILE_SCRIPT: &str = r#"set -e; root="$1"; file="$2"; size="$3"; [ ! -L "$file" ] || { echo "refusing to write symlink" >&2; exit 1; }; [ -f "$file" ] || { echo "not a file" >&2; exit 1; }; dir=${file%/*}; [ -n "$dir" ] || dir=/; root_real="$(cd -P -- "$root" 2>/dev/null && pwd -P)" || { echo "invalid root" >&2; exit 1; }; dir_real="$(cd -P -- "$dir" 2>/dev/null && pwd -P)" || { echo "invalid directory" >&2; exit 1; }; if [ "$root_real" != "/" ]; then case "$dir_real" in "$root_real"|"$root_real"/*) ;; *) echo "path escapes root via symlink" >&2; exit 1 ;; esac; fi; tmp=""; if command -v mktemp >/dev/null 2>&1; then tmp="$(mktemp "$dir/.agents-ui-tmp.XXXXXXXX" 2>/dev/null || true)"; fi; if [ -z "$tmp" ]; then tmp="$dir/.agents-ui-tmp.$$.$(date +%s 2>/dev/null || echo 0)"; trap 'rm -f -- "$tmp"' EXIT; (set -C; cat > "$tmp"); else trap 'rm -f -- "$tmp"' EXIT; cat > "$tmp"; fi; got="$(wc -c < "$tmp")"; [ $got -eq "$size" ] || { echo "connection interrupted; the original file was kept" >&2; exit 1; }; perms="$(stat -c %a "$file" 2>/dev/null || stat -f %Lp "$file" 2>/dev/null || echo '')"; if [ -n "$perms" ]; then chmod "$perms" "$tmp" 2>/dev/null || true; fi; mv -- "$tmp" "$file""#;
+
 fn ssh_write_text_file_sync(
     target: String,
     root: String,
@@ -2410,13 +2577,8 @@ fn ssh_write_text_file_sync(
     let (root, path) = ensure_within_root(&root, &path)?;
     ensure_not_root(&root, &path, "write")?;
 
-    // Note: The editor uses a separate "dirty" flag, so avoid appending extra newlines here.
-    // The EXIT trap removes the temp file on any failure (after a successful mv
-    // it no longer exists, so the rm is a no-op). Permissions are copied from
-    // the original before the rename, since mktemp creates 0600.
-    let script = r#"set -e; file="$1"; [ -f "$file" ] || { echo "not a file" >&2; exit 1; }; dir=${file%/*}; [ -n "$dir" ] || dir=/; tmp=""; if command -v mktemp >/dev/null 2>&1; then tmp="$(mktemp "$dir/.agents-ui-tmp.XXXXXXXX" 2>/dev/null || true)"; fi; if [ -z "$tmp" ]; then tmp="$dir/.agents-ui-tmp.$$"; rm -f "$tmp"; fi; trap 'rm -f "$tmp"' EXIT; cat > "$tmp"; perms="$(stat -c %a "$file" 2>/dev/null || stat -f %Lp "$file" 2>/dev/null || echo '')"; if [ -n "$perms" ]; then chmod "$perms" "$tmp" 2>/dev/null || true; fi; mv "$tmp" "$file""#;
-
-    let command = build_sh_c_command(script, Some("--"), &[path]);
+    let size = content.len().to_string();
+    let command = build_sh_c_command(SSH_WRITE_TEXT_FILE_SCRIPT, Some("--"), &[root, path, size]);
     let args = vec![command];
     let output = run_ssh_mutation(
         target,
@@ -2678,8 +2840,10 @@ fn ssh_delete_fs_entry_sync(target: String, root: String, path: String) -> Resul
     let (root, path) = ensure_within_root(&root, &path)?;
     ensure_not_root(&root, &path, "delete")?;
 
-    let script = r#"set -e; path="$1"; rm -rf "$path""#;
-    let command = build_sh_c_command(script, Some("--"), &[path]);
+    // Verify the target's parent directory canonically resolves inside `root`
+    // so a symlinked directory cannot redirect `rm -rf` outside the workspace.
+    let script = r#"set -e; root="$1"; path="$2"; parent=${path%/*}; [ -n "$parent" ] || parent=/; root_real="$(cd -P -- "$root" 2>/dev/null && pwd -P)" || { echo "invalid root" >&2; exit 1; }; parent_real="$(cd -P -- "$parent" 2>/dev/null && pwd -P)" || { echo "invalid parent" >&2; exit 1; }; if [ "$root_real" != "/" ]; then case "$parent_real" in "$root_real"|"$root_real"/*) ;; *) echo "path escapes root via symlink" >&2; exit 1 ;; esac; fi; rm -rf -- "$path""#;
+    let command = build_sh_c_command(script, Some("--"), &[root, path]);
     let args = vec![command];
     let output = run_ssh_mutation(target, &args, None, None, "ssh delete")?;
     if !output.status.success() {
@@ -2830,12 +2994,22 @@ fn acquire_scp_permit() -> Result<ScpPermit, String> {
     }
 }
 
-fn validate_ssh_target(target: &str) -> Result<&str, String> {
+pub(crate) fn validate_ssh_target(target: &str) -> Result<&str, String> {
     let target = target.trim();
     if target.is_empty() {
         return Err("missing ssh target".to_string());
     }
-    if target.starts_with('-') || target.chars().any(char::is_control) {
+    if target.starts_with('-')
+        || target.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err("invalid ssh target".to_string());
+    }
+    let is_ssh_uri = target
+        .get(..6)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("ssh://"));
+    if is_ssh_uri {
+        let _ = split_ssh_uri_target(target)?;
+    } else if target.contains('/') {
         return Err("invalid ssh target".to_string());
     }
     Ok(target)
@@ -2914,7 +3088,10 @@ fn split_ssh_uri_target(target: &str) -> Result<(String, Option<u16>), String> {
             None => (host_port, None),
         }
     };
-    if host.is_empty() || user.is_some_and(str::is_empty) {
+    if host.is_empty()
+        || host.starts_with('-')
+        || user.is_some_and(|u| u.is_empty() || u.starts_with('-'))
+    {
         return Err("invalid ssh:// target".to_string());
     }
     let port = port
@@ -2979,6 +3156,24 @@ fn configure_pipe_nonblocking<T>(_pipe: &T) -> std::io::Result<()> {
     Ok(())
 }
 
+#[cfg(target_family = "unix")]
+fn wait_pipe_readable<T: std::os::unix::io::AsRawFd>(pipe: &T, timeout_ms: i32) {
+    let mut pfd = libc::pollfd {
+        fd: pipe.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: `pfd` is a valid stack-allocated `pollfd` for the duration of the syscall.
+    unsafe {
+        let _ = libc::poll(&mut pfd as *mut libc::pollfd, 1, timeout_ms);
+    }
+}
+
+#[cfg(not(target_family = "unix"))]
+fn wait_pipe_readable<T>(_pipe: &T, timeout_ms: i32) {
+    std::thread::sleep(Duration::from_millis(timeout_ms.max(1) as u64));
+}
+
 fn read_bounded_prefix(
     mut reader: std::process::ChildStdout,
     limit: usize,
@@ -3003,7 +3198,7 @@ fn read_bounded_prefix(
                 if stop.load(Ordering::Acquire) {
                     break;
                 }
-                std::thread::sleep(Duration::from_millis(10));
+                wait_pipe_readable(&reader, 50);
             }
             Err(_) => break,
         }
@@ -3027,7 +3222,7 @@ fn read_scp_stderr_tail(
                 if stop.load(Ordering::Acquire) {
                     break;
                 }
-                std::thread::sleep(Duration::from_millis(10));
+                wait_pipe_readable(&reader, 50);
             }
             Err(_) => break,
         }
@@ -3291,13 +3486,16 @@ fn deferred_ssh_child_sender() -> Result<std::sync::mpsc::Sender<std::process::C
         .spawn(move || {
             let mut pending = Vec::<std::process::Child>::new();
             loop {
-                match receiver.recv_timeout(Duration::from_millis(250)) {
-                    Ok(child) => pending.push(child),
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                        if pending.is_empty() {
-                            break;
-                        }
+                if pending.is_empty() {
+                    match receiver.recv() {
+                        Ok(child) => pending.push(child),
+                        Err(_) => break,
+                    }
+                } else {
+                    match receiver.recv_timeout(Duration::from_millis(250)) {
+                        Ok(child) => pending.push(child),
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {}
                     }
                 }
                 while let Ok(child) = receiver.try_recv() {
@@ -4543,6 +4741,11 @@ fn ssh_download_file_sync(
     let escaped_remote_path = scp_escape_remote_path(&remote_path)?;
 
     let local = validate_local_path_input(&local_path, "missing local path")?;
+    if let Ok(meta) = std::fs::symlink_metadata(local) {
+        if meta.file_type().is_symlink() {
+            return Err("refusing to download onto an existing symlink".to_string());
+        }
+    }
 
     let transfer_id = next_internal_transfer_id();
     let (_guard, cancelled, _phase, _process_group) =
@@ -4595,10 +4798,7 @@ fn ssh_upload_file_sync(
     local_path: String,
     remote_path: String,
 ) -> Result<(), String> {
-    let target = target.trim();
-    if target.is_empty() {
-        return Err("missing ssh target".to_string());
-    }
+    let target = validate_ssh_target(&target)?;
     let (_root, remote_path) = ensure_within_root(&root, &remote_path)?;
     let remote_destination = scp_remote_destination(&remote_path)?;
 
@@ -4782,10 +4982,7 @@ fn ssh_download_to_temp_sync(
     if renderer_generation != current_ssh_transfer_generation() {
         return Err("download belonged to a terminated renderer".to_string());
     }
-    let target = target.trim();
-    if target.is_empty() {
-        return Err("missing ssh target".to_string());
-    }
+    let target = validate_ssh_target(&target)?;
     let (_root, remote_path) = ensure_within_root(&root, &remote_path)?;
     let escaped_remote_path = scp_escape_remote_path(&remote_path)?;
 
@@ -4843,7 +5040,692 @@ fn ssh_download_to_temp_sync(
     };
     debug_assert!(output.status.success());
 
+    register_temp_download_dir(unique_dir);
     Ok(local_path_str)
+}
+
+// ---------------------------------------------------------------------------
+// Dedicated background-thread SSH filesystem watcher
+// ---------------------------------------------------------------------------
+
+const MAX_SSH_WATCH_DIRS: usize = 64;
+const SSH_WATCHER_DEBOUNCE_QUIET: Duration = Duration::from_millis(75);
+const SSH_WATCHER_MAX_DEBOUNCE_WAIT: Duration = Duration::from_millis(300);
+const SSH_WATCHER_PATH_UPDATE_COALESCE: Duration = Duration::from_millis(150);
+const SSH_WATCHER_MAX_LINE_BYTES: usize = 16 * 1024;
+
+/// Remote POSIX watch script executed inside a single persistent SSH channel
+/// on a dedicated background thread (independent of foreground SSH slots).
+///
+/// - On Linux hosts with `inotifywait`, uses kernel-push events (`W <dir>`).
+/// - On macOS / BSD / minimal Linux without `inotifywait`, runs an in-session
+///   500ms directory-listing checksum loop (`I <idx>`) with zero new SSH
+///   handshakes or local process spawns.
+///
+/// sshd does not signal a command without a TTY when its channel closes, and a
+/// watch over quiet folders never writes, so it would run on the host forever.
+/// Fd 3 is the SSH channel's stdin (see `watch_stdin_script`). It reaches EOF
+/// when the client stops, the app dies or the connection drops.
+const REMOTE_SSH_FS_WATCH_SCRIPT: &str = r#"events=
+guard=
+cleanup() {
+  [ -z "$events" ] || kill "$events" 2>/dev/null
+  [ -z "$guard" ] || kill "$guard" 2>/dev/null
+}
+trap cleanup EXIT
+trap 'exit 0' INT TERM HUP PIPE
+if [ "$#" -eq 0 ]; then
+  exit 0
+fi
+( cat <&3; kill -TERM "$$" ) >/dev/null 2>&1 &
+guard=$!
+if command -v inotifywait >/dev/null 2>&1; then
+  printf 'R\n' || exit 0
+  inotifywait -m -q \
+    -e create -e delete -e moved_to -e moved_from -e close_write -e delete_self -e move_self \
+    --format 'W %w' -- "$@" 2>/dev/null 3<&- &
+  events=$!
+  # A signal interrupts `wait`, but not a foreground command.
+  wait "$events"
+  rc=$?
+  events=
+  if [ "$rc" -eq 0 ]; then
+    exit 0
+  fi
+fi
+if sleep 0.05 2>/dev/null; then
+  SLEEP_INTERVAL=0.5
+else
+  SLEEP_INTERVAL=1
+fi
+sig_of() {
+  d=$1
+  if [ ! -d "$d" ]; then
+    printf 'MISSING'
+    return
+  fi
+  ls -1a -- "$d" 2>/dev/null | cksum 2>/dev/null || printf 'ERR'
+}
+init=1
+while :; do
+  idx=0
+  for d in "$@"; do
+    cur=$(sig_of "$d")
+    eval "prev=\"\${__s_${idx}:-}\""
+    if [ "$init" -eq 0 ] && [ "$cur" != "$prev" ]; then
+      printf 'I %s\n' "$idx" || exit 0
+    fi
+    eval "__s_${idx}=\"\$cur\""
+    idx=$((idx + 1))
+  done
+  if [ "$init" -eq 1 ]; then
+    init=0
+    printf 'R\n' || exit 0
+  fi
+  sleep "$SLEEP_INTERVAL" || exit 0
+done
+"#;
+
+fn watch_stdin_script() -> String {
+    format!("{{\n{REMOTE_SSH_FS_WATCH_SCRIPT}\n}} 3<&0 </dev/null\n")
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct SshFsChangeEvent {
+    path: String,
+    watcher_id: String,
+}
+
+struct SshWatchControl {
+    paths: Vec<String>,
+    generation: u64,
+    stopped: bool,
+}
+
+struct SshWatcherSession {
+    root: String,
+    control: Arc<(Mutex<SshWatchControl>, Condvar)>,
+    #[cfg(target_family = "unix")]
+    wake_write_fd: Arc<Mutex<Option<i32>>>,
+}
+
+impl SshWatcherSession {
+    fn signal_wake(&self) {
+        let (_, cv) = &*self.control;
+        cv.notify_all();
+        #[cfg(target_family = "unix")]
+        {
+            if let Ok(guard) = self.wake_write_fd.lock() {
+                if let Some(fd) = *guard {
+                    let byte: [u8; 1] = [1];
+                    unsafe {
+                        let _ = libc::write(fd, byte.as_ptr().cast(), 1);
+                    }
+                }
+            }
+        }
+    }
+
+    fn stop(&self) {
+        {
+            let (lock, _) = &*self.control;
+            let mut ctrl = lock.lock().unwrap_or_else(|e| e.into_inner());
+            ctrl.stopped = true;
+            ctrl.generation = ctrl.generation.wrapping_add(1);
+        }
+        self.signal_wake();
+    }
+}
+
+impl Drop for SshWatcherSession {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+pub struct SshFsWatcherState {
+    inner: Arc<Mutex<HashMap<String, SshWatcherSession>>>,
+}
+
+impl Default for SshFsWatcherState {
+    fn default() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+}
+
+fn normalize_ssh_watch_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed == "/" {
+        return "/".to_string();
+    }
+    trimmed.trim_end_matches('/').to_string()
+}
+
+fn sanitize_ssh_watch_paths(root: &str, paths: Vec<String>) -> Result<Vec<String>, String> {
+    let (normalized_root, _) = ensure_within_root(root, root)?;
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+
+    for raw in paths {
+        if out.len() >= MAX_SSH_WATCH_DIRS {
+            break;
+        }
+        if raw.contains('\0') || raw.contains('\n') || raw.contains('\r') {
+            continue;
+        }
+        if let Ok((_r, validated)) = ensure_within_root(&normalized_root, &raw) {
+            let norm = normalize_ssh_watch_path(&validated);
+            if seen.insert(norm.clone()) {
+                out.push(norm);
+            }
+        }
+    }
+    if out.is_empty() {
+        let norm_root = normalize_ssh_watch_path(&normalized_root);
+        if !norm_root.contains('\0') && !norm_root.contains('\n') && !norm_root.contains('\r') {
+            out.push(norm_root);
+        }
+    }
+    Ok(out)
+}
+
+fn parse_ssh_watch_line(
+    line: &str,
+    watched_paths: &[String],
+    normalized_lookup: &HashMap<String, String>,
+) -> Option<String> {
+    let trimmed = line.trim_end_matches(['\r', '\n']);
+    if let Some(rest) = trimmed.strip_prefix("I ") {
+        let idx = rest.trim().parse::<usize>().ok()?;
+        return watched_paths.get(idx).cloned();
+    }
+    if let Some(rest) = trimmed.strip_prefix("W ") {
+        let norm = normalize_ssh_watch_path(rest);
+        return normalized_lookup.get(&norm).cloned();
+    }
+    None
+}
+
+fn spawn_ssh_watch_child(
+    target: &str,
+    watched_paths: &[String],
+) -> Result<(std::process::Child, std::process::ChildStdout), String> {
+    let target = validate_ssh_target(target)?;
+    let ssh = program_path("ssh")?;
+    let common = ssh_common_args()?;
+
+    let mut remote_cmd = String::from("sh -s --");
+    for path in watched_paths {
+        remote_cmd.push(' ');
+        remote_cmd.push_str(&shell_escape_posix(path));
+    }
+
+    let mut command = Command::new(&ssh);
+    command
+        .args(&common)
+        .arg("-o")
+        .arg("ClearAllForwardings=yes")
+        .arg("-o")
+        .arg("ConnectTimeout=5")
+        .arg(target)
+        .arg(&remote_cmd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+
+    #[cfg(target_family = "unix")]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+
+    let mut child = command
+        .spawn()
+        .map_err(|e| format!("failed to spawn ssh fs watcher: {e}"))?;
+
+    // Keep stdin open after sending the script. Closing it, or losing this
+    // process, tells the remote watch to exit.
+    if let Some(stdin) = child.stdin.as_mut() {
+        if let Err(err) = stdin.write_all(watch_stdin_script().as_bytes()) {
+            terminate_owned_scp_process(child);
+            return Err(format!("failed to write ssh fs watch script: {err}"));
+        }
+    }
+
+    let Some(stdout) = child.stdout.take() else {
+        terminate_owned_scp_process(child);
+        return Err("ssh fs watcher missing stdout pipe".to_string());
+    };
+
+    Ok((child, stdout))
+}
+
+#[cfg(target_family = "unix")]
+struct SelfPipe {
+    read_fd: i32,
+    write_fd: Arc<Mutex<Option<i32>>>,
+}
+
+#[cfg(target_family = "unix")]
+impl SelfPipe {
+    fn new() -> Result<Self, String> {
+        let mut fds = [-1i32; 2];
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            return Err(format!(
+                "failed to create wake pipe: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        unsafe {
+            for fd in fds {
+                let flags = libc::fcntl(fd, libc::F_GETFL);
+                if flags >= 0 {
+                    let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+                }
+                let fd_flags = libc::fcntl(fd, libc::F_GETFD);
+                if fd_flags >= 0 {
+                    let _ = libc::fcntl(fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC);
+                }
+            }
+        }
+        Ok(Self {
+            read_fd: fds[0],
+            write_fd: Arc::new(Mutex::new(Some(fds[1]))),
+        })
+    }
+
+    fn drain(&self) {
+        let mut buf = [0u8; 64];
+        loop {
+            let n = unsafe { libc::read(self.read_fd, buf.as_mut_ptr().cast(), buf.len()) };
+            if n <= 0 {
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(target_family = "unix")]
+impl Drop for SelfPipe {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = libc::close(self.read_fd);
+        }
+        if let Ok(mut guard) = self.write_fd.lock() {
+            if let Some(wfd) = guard.take() {
+                unsafe {
+                    let _ = libc::close(wfd);
+                }
+            }
+        }
+    }
+}
+
+fn emit_ssh_changed_paths(app: &AppHandle, watcher_id: &str, pending: &mut HashSet<String>) {
+    for path in pending.drain() {
+        let _ = app.emit(
+            "fs-changed",
+            SshFsChangeEvent {
+                path,
+                watcher_id: watcher_id.to_string(),
+            },
+        );
+    }
+}
+
+#[cfg(target_family = "unix")]
+fn run_ssh_watcher_loop(
+    app: AppHandle,
+    watcher_id: String,
+    target: String,
+    control: Arc<(Mutex<SshWatchControl>, Condvar)>,
+    wake_pipe: SelfPipe,
+) {
+    use std::os::unix::io::AsRawFd;
+
+    let mut backoff_ms: u64 = 1_000;
+
+    loop {
+        wake_pipe.drain();
+        let (watched_paths, active_gen) = {
+            let (lock, _) = &*control;
+            let ctrl = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if ctrl.stopped {
+                return;
+            }
+            (ctrl.paths.clone(), ctrl.generation)
+        };
+
+        if watched_paths.is_empty() {
+            let (lock, cv) = &*control;
+            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.stopped {
+                return;
+            }
+            drop(cv.wait_while(guard, |c| !c.stopped && c.generation == active_gen));
+            continue;
+        }
+
+        // Do NOT call ensure_master() here: acquiring ssh_master_lock(target)
+        // on the background watcher thread could delay foreground user clicks
+        // or ssh_revalidate_connection when a host is unreachable. Instead, let
+        // ssh passively attach to any warm ControlMaster via ControlMaster=auto
+        // with a short ConnectTimeout=5.
+        let (child, mut stdout) = match spawn_ssh_watch_child(&target, &watched_paths) {
+            Ok(pair) => pair,
+            Err(_) => {
+                let (lock, cv) = &*control;
+                let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = cv.wait_timeout_while(
+                    guard,
+                    Duration::from_millis(backoff_ms),
+                    |c| !c.stopped && c.generation == active_gen,
+                );
+                backoff_ms = (backoff_ms * 2).min(10_000);
+                continue;
+            }
+        };
+
+        let started_at = Instant::now();
+        let normalized_lookup: HashMap<String, String> = watched_paths
+            .iter()
+            .map(|p| (normalize_ssh_watch_path(p), p.clone()))
+            .collect();
+
+        // Set stdout non-blocking so each readable wake drains all available
+        // events without blocking before debouncing.
+        let stdout_fd = stdout.as_raw_fd();
+        unsafe {
+            let flags = libc::fcntl(stdout_fd, libc::F_GETFL);
+            if flags >= 0 {
+                let _ = libc::fcntl(stdout_fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+            }
+        }
+
+        let mut line_buf = Vec::<u8>::with_capacity(256);
+        let mut read_buf = [0u8; 4096];
+        let mut pending = HashSet::<String>::new();
+        let mut first_pending_at: Option<Instant> = None;
+        let mut eof = false;
+
+        while !eof {
+            let mut pfds = [
+                libc::pollfd {
+                    fd: stdout_fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: wake_pipe.read_fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+
+            let timeout_ms: i32 = if pending.is_empty() {
+                -1 // Zero idle wakeups: sleep until remote change or stop/path-update!
+            } else {
+                let started = first_pending_at.get_or_insert_with(Instant::now);
+                let max_deadline = *started + SSH_WATCHER_MAX_DEBOUNCE_WAIT;
+                let now = Instant::now();
+                if now >= max_deadline {
+                    emit_ssh_changed_paths(&app, &watcher_id, &mut pending);
+                    first_pending_at = None;
+                    continue;
+                }
+                let wait = SSH_WATCHER_DEBOUNCE_QUIET
+                    .min(max_deadline.saturating_duration_since(now));
+                wait.as_millis().clamp(1, i32::MAX as u128) as i32
+            };
+
+            let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, timeout_ms) };
+            if rc < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+            if rc == 0 {
+                if !pending.is_empty() {
+                    emit_ssh_changed_paths(&app, &watcher_id, &mut pending);
+                    first_pending_at = None;
+                }
+                continue;
+            }
+
+            if (pfds[1].revents & libc::POLLIN) != 0 {
+                wake_pipe.drain();
+                let (stopped, gen_changed) = {
+                    let (lock, _) = &*control;
+                    let ctrl = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    (ctrl.stopped, ctrl.generation != active_gen)
+                };
+                if stopped {
+                    drop(stdout);
+                    terminate_owned_scp_process(child);
+                    return;
+                }
+                if gen_changed {
+                    break;
+                }
+            }
+
+            if (pfds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+                loop {
+                    match stdout.read(&mut read_buf) {
+                        Ok(0) => {
+                            eof = true;
+                            break;
+                        }
+                        Ok(n) => {
+                            for &b in &read_buf[..n] {
+                                if b == b'\n' {
+                                    if let Ok(line) = std::str::from_utf8(&line_buf) {
+                                        if let Some(dir) = parse_ssh_watch_line(
+                                            line,
+                                            &watched_paths,
+                                            &normalized_lookup,
+                                        ) {
+                                            if pending.is_empty() {
+                                                first_pending_at = Some(Instant::now());
+                                            }
+                                            pending.insert(dir);
+                                        }
+                                    }
+                                    line_buf.clear();
+                                } else if line_buf.len() < SSH_WATCHER_MAX_LINE_BYTES {
+                                    line_buf.push(b);
+                                }
+                            }
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => {
+                            eof = true;
+                            break;
+                        }
+                    }
+                }
+                if !pending.is_empty() {
+                    if let Some(started) = first_pending_at {
+                        if Instant::now() >= started + SSH_WATCHER_MAX_DEBOUNCE_WAIT {
+                            emit_ssh_changed_paths(&app, &watcher_id, &mut pending);
+                            first_pending_at = None;
+                        }
+                    }
+                }
+            }
+        }
+
+        if !pending.is_empty() {
+            emit_ssh_changed_paths(&app, &watcher_id, &mut pending);
+        }
+
+        drop(stdout);
+        terminate_owned_scp_process(child);
+
+        // If the watcher stayed connected for at least 5 seconds, reset backoff.
+        if started_at.elapsed() >= Duration::from_secs(5) {
+            backoff_ms = 1_000;
+        }
+
+        let (stopped, gen_changed) = {
+            let (lock, _) = &*control;
+            let ctrl = lock.lock().unwrap_or_else(|e| e.into_inner());
+            (ctrl.stopped, ctrl.generation != active_gen)
+        };
+        if stopped {
+            return;
+        }
+        if gen_changed {
+            // Coalesce rapid folder expand/collapse bursts before respawning.
+            let (lock, cv) = &*control;
+            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = cv.wait_timeout_while(guard, SSH_WATCHER_PATH_UPDATE_COALESCE, |c| !c.stopped);
+            backoff_ms = 1_000;
+            continue;
+        }
+
+        // Unexpected remote disconnect: wait with exponential backoff (waking
+        // immediately on stop or watched-path update).
+        let (lock, cv) = &*control;
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = cv.wait_timeout_while(
+            guard,
+            Duration::from_millis(backoff_ms),
+            |c| !c.stopped && c.generation == active_gen,
+        );
+        backoff_ms = (backoff_ms * 2).min(10_000);
+    }
+}
+
+#[tauri::command]
+pub async fn start_ssh_fs_watcher(
+    app: AppHandle,
+    state: State<'_, SshFsWatcherState>,
+    watcher_id: String,
+    target: String,
+    root: String,
+    paths: Vec<String>,
+) -> Result<(), String> {
+    let inner = state.inner.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(not(target_family = "unix"))]
+        {
+            let _ = (app, inner, watcher_id, target, root, paths);
+            return Ok(());
+        }
+
+        #[cfg(target_family = "unix")]
+        {
+            let validated_target = validate_ssh_target(&target)?.to_string();
+            let sanitized_paths = sanitize_ssh_watch_paths(&root, paths)?;
+            let wake_pipe = SelfPipe::new()?;
+            let wake_write_fd = wake_pipe.write_fd.clone();
+            let control = Arc::new((
+                Mutex::new(SshWatchControl {
+                    paths: sanitized_paths,
+                    generation: 1,
+                    stopped: false,
+                }),
+                Condvar::new(),
+            ));
+
+            let session = SshWatcherSession {
+                root,
+                control: control.clone(),
+                wake_write_fd,
+            };
+
+            {
+                let mut map = inner.lock().unwrap_or_else(|e| e.into_inner());
+                // Replace any existing watcher with the same ID (dropping it stops it).
+                map.insert(watcher_id.clone(), session);
+            }
+
+            let watcher_id_for_thread = watcher_id.clone();
+            std::thread::Builder::new()
+                .name("ssh-fs-watcher".to_string())
+                .spawn(move || {
+                    run_ssh_watcher_loop(
+                        app,
+                        watcher_id_for_thread,
+                        validated_target,
+                        control,
+                        wake_pipe,
+                    );
+                })
+                .map_err(|e| format!("failed to spawn ssh fs watcher thread: {e}"))?;
+
+            Ok(())
+        }
+    })
+    .await
+    .map_err(|e| format!("start_ssh_fs_watcher task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn update_ssh_fs_watcher_paths(
+    state: State<'_, SshFsWatcherState>,
+    watcher_id: String,
+    paths: Vec<String>,
+) -> Result<(), String> {
+    let inner = state.inner.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let map = inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(session) = map.get(&watcher_id) else {
+            return Ok(());
+        };
+        let sanitized = sanitize_ssh_watch_paths(&session.root, paths)?;
+        let changed = {
+            let (lock, _) = &*session.control;
+            let mut ctrl = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if ctrl.paths == sanitized {
+                false
+            } else {
+                ctrl.paths = sanitized;
+                ctrl.generation = ctrl.generation.wrapping_add(1);
+                true
+            }
+        };
+        if changed {
+            session.signal_wake();
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("update_ssh_fs_watcher_paths task failed: {e}"))?
+}
+
+#[tauri::command]
+pub async fn stop_ssh_fs_watcher(
+    state: State<'_, SshFsWatcherState>,
+    watcher_id: String,
+) -> Result<(), String> {
+    let inner = state.inner.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut map = inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(session) = map.remove(&watcher_id) {
+            session.stop();
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("stop_ssh_fs_watcher task failed: {e}"))?
+}
+
+pub fn shutdown_all_ssh_watchers(state: &SshFsWatcherState) {
+    let sessions: Vec<SshWatcherSession> = {
+        let mut map = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+        map.drain().map(|(_, s)| s).collect()
+    };
+    for session in sessions {
+        session.stop();
+    }
 }
 
 #[cfg(test)]
@@ -6260,6 +7142,98 @@ mod download_safety_tests {
 
     #[cfg(target_family = "unix")]
     #[test]
+    fn remote_watch_exits_when_its_ssh_channel_closes() {
+        use std::io::{BufRead, BufReader};
+
+        // `inotifywait` blocks without output until something changes, so the
+        // stand-in does too. Without it, the script polls listings.
+        let bin = unique_test_path("fake-inotify");
+        std::fs::create_dir_all(&bin).unwrap();
+        let pid_file = bin.join("pid");
+        let fake = write_test_program(
+            "inotifywait",
+            &format!("#!/bin/sh\necho $$ > '{}'\nexec sleep 60\n", pid_file.display()),
+        );
+        std::fs::rename(&fake, bin.join("inotifywait")).unwrap();
+
+        for path in [format!("{}:/usr/bin:/bin", bin.display()), "/usr/bin:/bin".to_string()] {
+            let mut child = Command::new("/bin/sh")
+                .args(["-s", "--", "/tmp"])
+                .env("PATH", &path)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let mut stdin = child.stdin.take().unwrap();
+            stdin.write_all(watch_stdin_script().as_bytes()).unwrap();
+            let mut stdout = BufReader::new(child.stdout.take().unwrap());
+            let mut ready = String::new();
+            stdout.read_line(&mut ready).unwrap();
+            assert_eq!(ready, "R\n");
+            std::thread::sleep(Duration::from_millis(700));
+            assert!(child.try_wait().unwrap().is_none(), "must keep watching: {path}");
+
+            drop(stdin);
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while child.try_wait().unwrap().is_none() {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    panic!("the watch outlived its channel: {path}");
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+        let pid: i32 = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while unsafe { libc::kill(pid, 0) } == 0 {
+            assert!(Instant::now() < deadline, "inotifywait outlived the watch");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let _ = std::fs::remove_dir_all(bin);
+    }
+
+    #[cfg(target_family = "unix")]
+    #[test]
+    fn an_interrupted_remote_save_keeps_the_original_file() {
+        let dir = unique_test_path("interrupted-save");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("it's a file.txt");
+        let original = "original ".repeat(100);
+        std::fs::write(&file, &original).unwrap();
+        let save = |sent: &str, size: usize| {
+            let command = build_sh_c_command(
+                SSH_WRITE_TEXT_FILE_SCRIPT,
+                Some("--"),
+                &[dir.display().to_string(), file.display().to_string(), size.to_string()],
+            );
+            let mut child = Command::new("/bin/sh")
+                .args(["-c", &command])
+                .stdin(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(sent.as_bytes()).unwrap();
+            child.wait_with_output().unwrap()
+        };
+
+        let full = "new 🚀 text\n";
+        let cut = save("new", full.len());
+        assert!(!cut.status.success());
+        assert!(String::from_utf8_lossy(&cut.stderr).contains("original file was kept"));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temporary file is left");
+
+        for content in [full, ""] {
+            let saved = save(content, content.len());
+            assert!(saved.status.success(), "{}", String::from_utf8_lossy(&saved.stderr));
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), content);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(target_family = "unix")]
+    #[test]
     fn deferred_reaper_owns_and_reaps_child_handles() {
         let _test_guard = registry_test_lock().lock().unwrap();
         poll_deferred_ssh_fallback();
@@ -6908,6 +7882,29 @@ mod download_safety_tests {
         }
         let _ = std::fs::remove_dir_all(drop_dir);
 
+        // Restarting a watch must not leave the old one running on the host.
+        let running = || {
+            let out = Command::new("docker")
+                .args(["exec", "agentsui-sshd", "sh", "-c", "ps -eo args | grep -c '^sh -s --'"])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().parse::<usize>().unwrap()
+        };
+        let folder = vec!["/home/quietuser/proj".to_string()];
+        for _ in 0..3 {
+            let (child, stdout) = spawn_ssh_watch_child(&quiet, &folder).expect("start watch");
+            let mut ready = String::new();
+            std::io::BufRead::read_line(&mut std::io::BufReader::new(stdout), &mut ready).unwrap();
+            assert_eq!(ready, "R\n");
+            assert!(running() >= 1, "the watch must be running before it is stopped");
+            terminate_owned_scp_process(child);
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while running() > 0 {
+            assert!(Instant::now() < deadline, "{} watches still run on the host", running());
+            std::thread::sleep(Duration::from_millis(100));
+        }
+
         // A healthy master survives a recovery check; a wedged one is recycled
         // quickly and the next operation succeeds on a fresh connection.
         let target = "ssh://bashuser@127.0.0.1:2222";
@@ -7001,5 +7998,105 @@ mod download_safety_tests {
         assert_eq!(openssh_major_version("OpenSSH_8.6p1, LibreSSL 3.3.6"), Some(8));
         assert_eq!(openssh_major_version("OpenSSH_for_Windows_9.5p1"), None);
         assert_eq!(openssh_major_version("garbage"), None);
+    }
+
+    #[test]
+    fn parse_ssh_watch_line_handles_indexed_and_inotify_formats() {
+        let watched = vec!["/srv/app".to_string(), "/srv/app/src".to_string()];
+        let lookup: HashMap<String, String> = watched
+            .iter()
+            .map(|p| (normalize_ssh_watch_path(p), p.clone()))
+            .collect();
+
+        assert_eq!(
+            parse_ssh_watch_line("I 0", &watched, &lookup),
+            Some("/srv/app".to_string())
+        );
+        assert_eq!(
+            parse_ssh_watch_line("I 1\r", &watched, &lookup),
+            Some("/srv/app/src".to_string())
+        );
+        assert_eq!(parse_ssh_watch_line("I 99", &watched, &lookup), None);
+        assert_eq!(
+            parse_ssh_watch_line("W /srv/app/src/", &watched, &lookup),
+            Some("/srv/app/src".to_string())
+        );
+        assert_eq!(
+            parse_ssh_watch_line("W /etc/passwd", &watched, &lookup),
+            None
+        );
+        assert_eq!(parse_ssh_watch_line("noise", &watched, &lookup), None);
+    }
+
+    #[cfg(target_family = "unix")]
+    #[test]
+    fn remote_ssh_watch_script_detects_new_file_and_new_folder() {
+        use std::io::BufRead;
+
+        let dir = std::env::temp_dir().join(format!(
+            "agents-ui-ssh-watch-script-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let dir_str = dir.to_str().expect("utf8 path").to_string();
+
+        let mut child = Command::new("/bin/sh")
+            .arg("-s")
+            .arg("--")
+            .arg(&dir_str)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sh watch script");
+
+        child
+            .stdin
+            .as_mut()
+            .expect("stdin")
+            .write_all(watch_stdin_script().as_bytes())
+            .expect("write script");
+        let stdout = child.stdout.take().expect("stdout");
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        let reader_handle = std::thread::spawn(move || {
+            let mut reader = std::io::BufReader::new(stdout);
+            let mut line = String::new();
+            while let Ok(n) = reader.read_line(&mut line) {
+                if n == 0 {
+                    break;
+                }
+                let _ = tx.send(line.trim().to_string());
+                line.clear();
+            }
+        });
+
+        // Wait for the script's ready marker after baseline capture, then create a file and folder.
+        let ready = rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("expected ready marker from ssh watch script");
+        assert_eq!(ready, "R");
+
+        std::fs::write(dir.join("created.txt"), b"hi").expect("create file");
+        let first_event = rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("expected change event after file creation");
+        assert!(
+            first_event == "I 0" || first_event.starts_with("W "),
+            "unexpected event: {first_event}"
+        );
+
+        std::fs::create_dir(dir.join("created-folder")).expect("create folder");
+        let second_event = rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("expected change event after folder creation");
+        assert!(
+            second_event == "I 0" || second_event.starts_with("W "),
+            "unexpected event: {second_event}"
+        );
+
+        terminate_owned_scp_process(child);
+        let _ = reader_handle.join();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

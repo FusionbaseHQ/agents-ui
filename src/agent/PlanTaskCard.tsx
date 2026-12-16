@@ -26,7 +26,9 @@ function formatTimeAgo(ts: number): string {
 }
 
 function assigneeLabel(assignee: string): string {
-  return assignee === "codex" ? "Codex" : "Claude";
+  if (assignee === "codex") return "Codex";
+  if (assignee === "agy") return "AGY";
+  return "Claude";
 }
 
 export function PlanTaskCard({ task, onViewTerminal, onRetry, onCancel }: Props) {

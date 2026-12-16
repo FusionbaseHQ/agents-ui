@@ -3,17 +3,31 @@ use crate::api_handlers::HandlerContext;
 use crate::api_types::StateChangeNotification;
 use crate::mcp_tools::{self, CommandCompletion, CommandCompletionBuffers, IdleNotifications, OutputBuffer, OutputBuffers, SessionNotifications};
 use crate::server_control::ServerControl;
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, HeaderValue};
 use axum::{extract::State, http::StatusCode, response::IntoResponse, routing::post, Router};
 use rand_core::{OsRng, RngCore};
 use serde_json::{json, Value};
-use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tauri::Manager;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
 const MCP_PORT: u16 = 45557;
+const MAX_MCP_BATCH_SIZE: usize = 20;
+const AUTH_FAILURE_WINDOW: Duration = Duration::from_secs(60);
+const MAX_AUTH_FAILURES_PER_WINDOW: usize = 20;
+
+/// Currently bound MCP port (`0` when stopped). Used by manual CLI
+/// re-registration so ephemeral fallback ports are registered accurately.
+static CURRENT_PORT: AtomicU16 = AtomicU16::new(0);
+
+pub fn current_port() -> Option<u16> {
+    let p = CURRENT_PORT.load(Ordering::Acquire);
+    if p == 0 { None } else { Some(p) }
+}
 
 /// Name of the environment variable carrying the MCP bearer token. Injected
 /// into PTY sessions and agent processes the app spawns, so CLIs registered
@@ -43,6 +57,7 @@ struct McpState {
     session_id: String,
     app_version: String,
     auth_token: String,
+    auth_failures: Mutex<VecDeque<Instant>>,
 }
 
 #[allow(dead_code)]
@@ -100,6 +115,7 @@ async fn start_mcp_server_inner(
         session_id,
         app_version,
         auth_token: auth_token.clone(),
+        auth_failures: Mutex::new(VecDeque::new()),
     });
 
     // Spawn output buffer background task
@@ -112,7 +128,14 @@ async fn start_mcp_server_inner(
     let event_bus = app_handle.state::<ApiEventBus>().inner().clone();
     let mut event_rx = event_bus.sender().subscribe();
 
-    tokio::spawn(async move {
+    struct AbortOnDrop(tokio::task::JoinHandle<()>);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+
+    let _event_task_guard = AbortOnDrop(tokio::spawn(async move {
         loop {
             match event_rx.recv().await {
                 Ok(notification) => {
@@ -134,7 +157,7 @@ async fn start_mcp_server_inner(
                 }
             }
         }
-    });
+    }));
 
     // Bind to fixed port, fall back to dynamic
     let listener = match TcpListener::bind(format!("127.0.0.1:{MCP_PORT}")).await {
@@ -158,6 +181,7 @@ async fn start_mcp_server_inner(
             return;
         }
     };
+    CURRENT_PORT.store(port, Ordering::Release);
 
     // Update discovery file with MCP URL (retry — api_server may not have written it yet)
     for i in 0..20 {
@@ -201,10 +225,19 @@ async fn start_mcp_server_inner(
                 eprintln!("[mcp-reg] Codex: {e}");
             }
         }
+        if result.agy.success {
+            eprintln!("[mcp-reg] Antigravity (AGY): registered");
+        } else if let Some(ref e) = result.agy.error {
+            if e == "not installed" {
+                eprintln!("[mcp-reg] Antigravity (AGY): not installed (skipped)");
+            } else {
+                eprintln!("[mcp-reg] Antigravity (AGY): {e}");
+            }
+        }
     });
 
     if let Some(ref sc) = sc {
-        sc.mcp_running.store(true, Ordering::Relaxed);
+        sc.mcp_running.store(true, Ordering::Release);
     }
 
     let app = Router::new()
@@ -228,8 +261,9 @@ async fn start_mcp_server_inner(
         eprintln!("[mcp] server error: {e}");
     }
 
+    CURRENT_PORT.store(0, Ordering::Release);
     if let Some(ref sc) = sc {
-        sc.mcp_running.store(false, Ordering::Relaxed);
+        sc.mark_mcp_stopped();
     }
 
     // Remove mcp_url from discovery file
@@ -244,7 +278,7 @@ async fn start_mcp_server_inner(
                     file.mcp_url = None;
                     file.mcp_token = None;
                     if let Ok(json) = serde_json::to_string_pretty(&file) {
-                        let _ = std::fs::write(&disc_path, &json);
+                        let _ = crate::api_discovery::write_private_json(&disc_path, &json);
                     }
                 }
             }
@@ -320,7 +354,7 @@ async fn handle_event_notification(
 }
 
 /// Compare tokens without early exit, so timing doesn't leak prefix matches.
-fn constant_time_token_eq(a: &str, b: &str) -> bool {
+pub(crate) fn constant_time_token_eq(a: &str, b: &str) -> bool {
     let a = a.as_bytes();
     let b = b.as_bytes();
     if a.len() != b.len() {
@@ -333,28 +367,118 @@ fn constant_time_token_eq(a: &str, b: &str) -> bool {
     diff == 0
 }
 
+/// Validate the `Host` header against loopback addresses to block DNS rebinding.
+fn is_valid_loopback_host(host: &str) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    if h.is_empty() {
+        return false;
+    }
+    if let Some(rest) = h.strip_prefix("[::1]") {
+        return rest.is_empty()
+            || rest.strip_prefix(':').is_some_and(|p| p.parse::<u16>().is_ok());
+    }
+    let (hostname, port_opt) = match h.split_once(':') {
+        Some((name, port)) => (name, Some(port)),
+        None => (h.as_str(), None),
+    };
+    if !matches!(hostname, "127.0.0.1" | "localhost") {
+        return false;
+    }
+    match port_opt {
+        Some(p) => p.parse::<u16>().is_ok(),
+        None => true,
+    }
+}
+
+fn check_host_and_origin(headers: &HeaderMap) -> Result<(), &'static str> {
+    if let Some(host_val) = headers.get("host") {
+        let host = host_val.to_str().map_err(|_| "invalid Host header")?;
+        if !is_valid_loopback_host(host) {
+            return Err("forbidden: non-loopback Host header");
+        }
+    }
+    // Reject browser cross-origin requests; CLI MCP clients do not send Origin.
+    if headers.contains_key("origin") {
+        return Err("forbidden: browser Origin header is not permitted on /mcp");
+    }
+    Ok(())
+}
+
+fn record_auth_failure(
+    failures: &Mutex<VecDeque<Instant>>,
+    now: Instant,
+) -> bool {
+    let mut guard = failures.lock().unwrap_or_else(|e| e.into_inner());
+    while let Some(&front) = guard.front() {
+        if now.saturating_duration_since(front) >= AUTH_FAILURE_WINDOW {
+            guard.pop_front();
+        } else {
+            break;
+        }
+    }
+    if guard.len() >= MAX_AUTH_FAILURES_PER_WINDOW {
+        return false;
+    }
+    guard.push_back(now);
+    true
+}
+
+/// Check the token first. Only failed attempts count towards the limit, so a
+/// local process sending bad tokens cannot lock out valid clients.
+fn authorize(
+    headers: &HeaderMap,
+    token: &str,
+    failures: &Mutex<VecDeque<Instant>>,
+    now: Instant,
+) -> Result<(), StatusCode> {
+    let authorized = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .is_some_and(|t| constant_time_token_eq(t, token));
+    if authorized {
+        Ok(())
+    } else if record_auth_failure(failures, now) {
+        Err(StatusCode::UNAUTHORIZED)
+    } else {
+        Err(StatusCode::TOO_MANY_REQUESTS)
+    }
+}
+
 async fn handle_mcp_request(
     State(state): State<Arc<McpState>>,
     request_headers: HeaderMap,
     body: String,
 ) -> impl IntoResponse {
     let mut headers = HeaderMap::new();
-    headers.insert("content-type", "application/json".parse().unwrap());
+    headers.insert("content-type", HeaderValue::from_static("application/json"));
 
-    let authorized = request_headers
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .map(|t| constant_time_token_eq(t, &state.auth_token))
-        .unwrap_or(false);
-    if !authorized {
+    if let Err(msg) = check_host_and_origin(&request_headers) {
         let body = json!({
             "jsonrpc": "2.0",
             "id": null,
-            "error": { "code": -32001, "message": "Unauthorized: missing or invalid bearer token" }
+            "error": { "code": -32003, "message": msg }
         })
         .to_string();
-        return (StatusCode::UNAUTHORIZED, headers, body);
+        return (StatusCode::FORBIDDEN, headers, body);
+    }
+
+    let now = Instant::now();
+    if let Err(status) =
+        authorize(&request_headers, &state.auth_token, &state.auth_failures, now)
+    {
+        let (code, message) = if status == StatusCode::TOO_MANY_REQUESTS {
+            (-32002, "Too many failed authentication attempts")
+        } else {
+            (-32001, "Unauthorized: missing or invalid bearer token")
+        };
+        let body = json!({
+            "jsonrpc": "2.0",
+            "id": null,
+            "error": { "code": code, "message": message }
+        })
+        .to_string();
+        return (status, headers, body);
     }
 
     // Try parsing as a single JSON-RPC message
@@ -370,13 +494,27 @@ async fn handle_mcp_request(
         }
     };
 
-    // Handle batch array
+    // Handle batch array (bounded to prevent DoS)
     if let Some(arr) = parsed.as_array() {
+        if arr.len() > MAX_MCP_BATCH_SIZE {
+            let body = json!({
+                "jsonrpc": "2.0",
+                "id": null,
+                "error": {
+                    "code": -32600,
+                    "message": format!("Batch exceeds maximum size of {MAX_MCP_BATCH_SIZE}")
+                }
+            })
+            .to_string();
+            return (StatusCode::BAD_REQUEST, headers, body);
+        }
         let mut results = Vec::new();
         for item in arr {
             let (resp, is_init) = process_mcp_message(&state, item).await;
             if is_init {
-                headers.insert("mcp-session-id", state.session_id.parse().unwrap());
+                if let Ok(val) = HeaderValue::from_str(&state.session_id) {
+                    headers.insert("mcp-session-id", val);
+                }
             }
             if let Some(r) = resp {
                 results.push(r);
@@ -389,7 +527,9 @@ async fn handle_mcp_request(
     // Single message
     let (resp, is_init) = process_mcp_message(&state, &parsed).await;
     if is_init {
-        headers.insert("mcp-session-id", state.session_id.parse().unwrap());
+        if let Ok(val) = HeaderValue::from_str(&state.session_id) {
+            headers.insert("mcp-session-id", val);
+        }
     }
     match resp {
         Some(r) => (StatusCode::OK, headers, r.to_string()),
@@ -466,4 +606,60 @@ async fn process_mcp_message(state: &McpState, msg: &Value) -> (Option<Value>, b
         "id": id,
         "result": result
     })), is_init)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loopback_host_validation_blocks_dns_rebinding() {
+        assert!(is_valid_loopback_host("127.0.0.1:45557"));
+        assert!(is_valid_loopback_host("127.0.0.1"));
+        assert!(is_valid_loopback_host("localhost:45557"));
+        assert!(is_valid_loopback_host("LOCALHOST"));
+        assert!(is_valid_loopback_host("[::1]:45557"));
+        assert!(!is_valid_loopback_host("evil.com"));
+        assert!(!is_valid_loopback_host("127.0.0.1.evil.com:45557"));
+        assert!(!is_valid_loopback_host("127.0.0.1:notaport"));
+        assert!(!is_valid_loopback_host(""));
+    }
+
+    #[test]
+    fn host_and_origin_rejects_browser_origin_header() {
+        let mut h = HeaderMap::new();
+        h.insert("host", HeaderValue::from_static("127.0.0.1:45557"));
+        assert!(check_host_and_origin(&h).is_ok());
+
+        h.insert("origin", HeaderValue::from_static("https://evil.example"));
+        assert!(check_host_and_origin(&h).is_err());
+    }
+
+    #[test]
+    fn failed_logins_are_limited_without_locking_out_valid_clients() {
+        let failures = Mutex::new(VecDeque::new());
+        let now = Instant::now();
+        let with = |token: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
+            headers
+        };
+        let check = |headers: &HeaderMap, at| authorize(headers, "right", &failures, at);
+        for _ in 0..MAX_AUTH_FAILURES_PER_WINDOW {
+            assert_eq!(check(&with("wrong"), now), Err(StatusCode::UNAUTHORIZED));
+        }
+        assert_eq!(check(&with("wrong"), now), Err(StatusCode::TOO_MANY_REQUESTS));
+        assert_eq!(check(&HeaderMap::new(), now), Err(StatusCode::TOO_MANY_REQUESTS));
+        assert_eq!(check(&with("right"), now), Ok(()));
+        // After the window elapses, a bad token gets the ordinary error again.
+        let later = now + AUTH_FAILURE_WINDOW + Duration::from_secs(1);
+        assert_eq!(check(&with("wrong"), later), Err(StatusCode::UNAUTHORIZED));
+    }
+
+    #[test]
+    fn constant_time_token_eq_checks_exact_match() {
+        assert!(constant_time_token_eq("abc123", "abc123"));
+        assert!(!constant_time_token_eq("abc123", "abc124"));
+        assert!(!constant_time_token_eq("abc123", "abc12"));
+    }
 }

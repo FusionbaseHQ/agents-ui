@@ -45,14 +45,14 @@ cargo_build_release() {
       [[ -z "$encoded" ]] || encoded+=$'\x1f'
       encoded+="$flag"
     done
-    (cd "$agsh_dir" && CARGO_ENCODED_RUSTFLAGS="$encoded" cargo build --release -p agsh --target "$triple")
+    (cd "$agsh_dir" && CARGO_ENCODED_RUSTFLAGS="$encoded" cargo build --release -p agsh --target "$triple" --target-dir "$agsh_dir/target")
   else
     local rustflags="${RUSTFLAGS:-}"
     local flag
     for flag in "${remap_flags[@]}"; do
       rustflags+="${rustflags:+ }$flag"
     done
-    (cd "$agsh_dir" && RUSTFLAGS="$rustflags" cargo build --release -p agsh --target "$triple")
+    (cd "$agsh_dir" && RUSTFLAGS="$rustflags" cargo build --release -p agsh --target "$triple" --target-dir "$agsh_dir/target")
   fi
 }
 
@@ -80,6 +80,8 @@ build_for_triple() {
   (cd "$agsh_dir" && rustup target add "$triple")
   cargo_build_release "$triple"
 
+  # The explicit --target-dir above keeps this path aligned with Cargo even
+  # when the caller uses a shared CARGO_TARGET_DIR for desktop builds.
   local built="$agsh_dir/target/$triple/release/agsh"
   if [[ ! -f "$built" ]]; then
     echo "Build succeeded but binary not found at $built"

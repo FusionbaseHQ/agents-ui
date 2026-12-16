@@ -13,6 +13,20 @@ type CommandHandler = (
 
 let handlers: Map<string, CommandHandler> = new Map();
 let unlisten: (() => void) | null = null;
+let bridgeGeneration = 0;
+let initPromise: Promise<void> | null = null;
+
+async function sendApiResponse(response: {
+  requestId: string;
+  result: unknown;
+  error: string | null;
+}) {
+  try {
+    await invoke("api_respond", { response });
+  } catch (err) {
+    console.warn("[apiBridge] api_respond failed:", err);
+  }
+}
 
 export function registerHandler(method: string, handler: CommandHandler) {
   handlers.set(method, handler);
@@ -34,46 +48,60 @@ export function notifyStateChange(event: string, data: unknown) {
 
 export async function initBridge() {
   if (unlisten) return;
+  if (initPromise) return initPromise;
 
-  unlisten = await listen<BridgeCommand>("api-command", async (event) => {
-    const { requestId, method, params } = event.payload;
-
-    const handler = handlers.get(method);
-    if (!handler) {
-      await invoke("api_respond", {
-        response: {
-          requestId,
-          result: null,
-          error: `Unknown method: ${method}`,
-        },
-      });
-      return;
-    }
-
+  const gen = ++bridgeGeneration;
+  initPromise = (async () => {
     try {
-      const result = await handler(params ?? {});
-      await invoke("api_respond", {
-        response: {
-          requestId,
-          result: result === undefined ? null : result,
-          error: null,
-        },
+      const fn = await listen<BridgeCommand>("api-command", async (event) => {
+        const { requestId, method, params } = event.payload;
+
+        const handler = handlers.get(method);
+        if (!handler) {
+          await sendApiResponse({
+            requestId,
+            result: null,
+            error: `Unknown method: ${method}`,
+          });
+          return;
+        }
+
+        try {
+          const result = await handler(params ?? {});
+          await sendApiResponse({
+            requestId,
+            result: result === undefined ? null : result,
+            error: null,
+          });
+        } catch (err: unknown) {
+          const message =
+            err instanceof Error ? err.message : String(err);
+          await sendApiResponse({
+            requestId,
+            result: null,
+            error: message,
+          });
+        }
       });
-    } catch (err: unknown) {
-      const message =
-        err instanceof Error ? err.message : String(err);
-      await invoke("api_respond", {
-        response: {
-          requestId,
-          result: null,
-          error: message,
-        },
-      });
+
+      if (gen !== bridgeGeneration) {
+        fn();
+        return;
+      }
+      unlisten = fn;
+    } finally {
+      if (gen === bridgeGeneration) {
+        initPromise = null;
+      }
     }
-  });
+  })();
+
+  return initPromise;
 }
 
 export function destroyBridge() {
+  bridgeGeneration += 1;
+  initPromise = null;
   if (unlisten) {
     unlisten();
     unlisten = null;

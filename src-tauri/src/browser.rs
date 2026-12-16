@@ -165,7 +165,7 @@ fn run_orphan_cleanup_worker(app: AppHandle) {
         let mut failed = false;
         for label in labels {
             let close_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                browser_close(app.clone(), label.clone(), u64::MAX)
+                browser_close_sync(app.clone(), label.clone(), u64::MAX)
             }))
             .unwrap_or_else(|_| Err("orphan cleanup panicked; retrying".to_string()));
             if let Err(error) = close_result {
@@ -790,7 +790,26 @@ fn emit_nav(app: &AppHandle, label: &str, url: &str, loading: bool) {
 
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
-pub fn browser_open(
+pub async fn browser_open(
+    app: AppHandle,
+    label: String,
+    url: String,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    y_offset: Option<f64>,
+    operation_id: u64,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        browser_open_sync(app, label, url, x, y, width, height, y_offset, operation_id)
+    })
+    .await
+    .map_err(|e| format!("browser_open task failed: {e}"))?
+}
+
+#[allow(clippy::too_many_arguments)]
+fn browser_open_sync(
     app: AppHandle,
     label: String,
     url: String,
@@ -944,7 +963,25 @@ pub fn browser_open(
 
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
-pub fn browser_set_bounds(
+pub async fn browser_set_bounds(
+    app: AppHandle,
+    label: String,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    y_offset: Option<f64>,
+    operation_id: u64,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        browser_set_bounds_sync(app, label, x, y, width, height, y_offset, operation_id)
+    })
+    .await
+    .map_err(|e| format!("browser_set_bounds task failed: {e}"))?
+}
+
+#[allow(clippy::too_many_arguments)]
+fn browser_set_bounds_sync(
     app: AppHandle,
     label: String,
     x: f64,
@@ -991,7 +1028,17 @@ pub fn browser_set_bounds(
 }
 
 #[tauri::command]
-pub fn browser_hide(app: AppHandle, label: String, operation_id: u64) -> Result<(), String> {
+pub async fn browser_hide(
+    app: AppHandle,
+    label: String,
+    operation_id: u64,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || browser_hide_sync(app, label, operation_id))
+        .await
+        .map_err(|e| format!("browser_hide task failed: {e}"))?
+}
+
+fn browser_hide_sync(app: AppHandle, label: String, operation_id: u64) -> Result<(), String> {
     let operation_state = browser_operation_state(&label);
     let creation_reservation = browser_creation_reservation(&label);
     let creation_guard = creation_reservation
@@ -1094,6 +1141,25 @@ pub fn handle_main_web_content_terminated(webview: &tauri::Webview) {
     }
     drop(orphaned);
     ensure_orphan_cleanup_worker(webview.app_handle());
+}
+
+/// Close all managed embedded browser child webviews cleanly on app exit.
+pub fn close_all_browsers(app: &tauri::AppHandle) {
+    let labels = MANAGED_BROWSERS
+        .get_or_init(|| Mutex::new(HashSet::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .drain()
+        .collect::<Vec<_>>();
+    for label in labels {
+        if label == "main" {
+            continue;
+        }
+        set_browser_visible(&label, false);
+        if let Some(wv) = app.get_webview(&label) {
+            let _ = wv.close();
+        }
+    }
 }
 
 pub(crate) fn mark_main_renderer_ready(app: &AppHandle) {
@@ -1576,7 +1642,17 @@ pub fn open_screen_recording_settings() -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn browser_close(app: AppHandle, label: String, operation_id: u64) -> Result<(), String> {
+pub async fn browser_close(
+    app: AppHandle,
+    label: String,
+    operation_id: u64,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || browser_close_sync(app, label, operation_id))
+        .await
+        .map_err(|e| format!("browser_close task failed: {e}"))?
+}
+
+fn browser_close_sync(app: AppHandle, label: String, operation_id: u64) -> Result<(), String> {
     let operation_state = browser_operation_state(&label);
     let creation_reservation = browser_creation_reservation(&label);
     let _creation_guard = creation_reservation

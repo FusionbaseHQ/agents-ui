@@ -13,6 +13,7 @@ export type KeyBindingId =
   | "session.close"
   | "session.next"
   | "session.prev"
+  | "attention.next"
   | "panel.prompts"
   | "panel.recordings"
   | "panel.assets"
@@ -48,8 +49,9 @@ export const KEY_BINDINGS: KeyBinding[] = [
   { id: "shortcuts.show", title: "Show keyboard shortcuts", section: "General", mac: "mod+/", other: "mod+/" },
   { id: "session.new", title: "New terminal", section: "Sessions", mac: "mod+t", other: "ctrl+shift+t" },
   { id: "session.close", title: "Close tab or session", section: "Sessions", mac: "mod+w", other: "ctrl+shift+w" },
-  { id: "session.next", title: "Next session", section: "Sessions", mac: "ctrl+tab", other: "ctrl+tab" },
-  { id: "session.prev", title: "Previous session", section: "Sessions", mac: "ctrl+shift+tab", other: "ctrl+shift+tab" },
+  { id: "session.next", title: "Switch to last terminal / cycle recents", section: "Sessions", mac: "ctrl+tab", other: "ctrl+tab" },
+  { id: "session.prev", title: "Cycle recent terminals backwards", section: "Sessions", mac: "ctrl+shift+tab", other: "ctrl+shift+tab" },
+  { id: "attention.next", title: "Jump to next agent needing attention", section: "Sessions", mac: "mod+shift+j", other: "mod+shift+j" },
   { id: "panel.prompts", title: "Toggle Prompts panel", section: "Panels", mac: "mod+shift+p", other: "mod+shift+p" },
   { id: "panel.recordings", title: "Toggle Recordings panel", section: "Panels", mac: "mod+shift+r", other: "mod+shift+r" },
   { id: "panel.assets", title: "Toggle Assets panel", section: "Panels", mac: "mod+shift+a", other: "mod+shift+a" },

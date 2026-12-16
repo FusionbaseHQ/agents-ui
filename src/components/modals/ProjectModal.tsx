@@ -1,6 +1,8 @@
 import React, { useState, useRef, useEffect, useMemo, useImperativeHandle, forwardRef } from "react";
 import { Modal } from "../../ui";
 import type { ShellChoice, ShellInfo } from "../../shells";
+import { shellChoiceLabel } from "../../shells";
+import { useShellsStore } from "../../stores/shells";
 import {
   FILESYSTEM_TEXT_INPUT_PROPS,
   armImeSubmitSuppression,
@@ -13,10 +15,14 @@ function normalizeSmartQuotes(input: string): string {
   return input.replace(/[""„‟«»]/g, '"').replace(/[''‚‛‹›]/g, "'");
 }
 
-// The <select> uses string keys: the bundled kind ("bundled-agsh"/"bundled-nu")
-// for a bundled shell, else the shell path.
+const APP_DEFAULT_SHELL_KEY = "__app_default__";
+
+// The <select> uses string keys: "__app_default__" (saved as null, inheriting
+// the app-global default shell), the bundled kind ("bundled-agsh"/"bundled-nu")
+// for an explicit bundled override, or the system shell path.
 function choiceToKey(choice: ShellChoice | null | undefined): string {
-  if (!choice || choice.kind === "bundled-agsh") return "bundled-agsh";
+  if (!choice) return APP_DEFAULT_SHELL_KEY;
+  if (choice.kind === "bundled-agsh") return "bundled-agsh";
   if (choice.kind === "bundled-nu") return "bundled-nu";
   return choice.path;
 }
@@ -26,7 +32,8 @@ function keyToChoice(
   shells: ShellInfo[],
   fallback: ShellChoice | null,
 ): ShellChoice | null {
-  if (key === "bundled-agsh") return null; // null ⇒ bundled default (agsh)
+  if (key === APP_DEFAULT_SHELL_KEY) return null; // null ⇒ inherit app default
+  if (key === "bundled-agsh") return { kind: "bundled-agsh" };
   if (key === "bundled-nu") return { kind: "bundled-nu" };
   const match = shells.find((s) => s.kind === "system" && s.path === key);
   if (match) return { kind: "system", path: match.path, family: match.family };
@@ -128,6 +135,11 @@ export const ProjectModal = forwardRef<ProjectModalHandle, ProjectModalProps>(
     const [projectType, setProjectType] = useState<"local" | "ssh">(initialSshTarget ? "ssh" : "local");
     const [sshTarget, setSshTarget] = useState(initialSshTarget);
     const [sshRemotePath, setSshRemotePath] = useState(initialSshRemotePath);
+    const { appDefaultShell } = useShellsStore();
+    const appDefaultLabel = useMemo(
+      () => shellChoiceLabel(appDefaultShell, shells),
+      [appDefaultShell, shells],
+    );
     const [defaultShellKey, setDefaultShellKey] = useState(choiceToKey(initialDefaultShell));
     const [previewUrl, setPreviewUrl] = useState(initialPreviewUrl);
     const [previewUrlError, setPreviewUrlError] = useState<string | null>(null);
@@ -427,12 +439,16 @@ export const ProjectModal = forwardRef<ProjectModalHandle, ProjectModalProps>(
               <div className="label">Default shell</div>
               <select
                 className="input"
+                aria-label="Default shell"
                 value={defaultShellKey}
                 onChange={(e) => setDefaultShellKey(e.target.value)}
               >
+                <option value={APP_DEFAULT_SHELL_KEY}>
+                  Use app default ({appDefaultLabel})
+                </option>
                 <optgroup label="Bundled with the app">
-                  <option value="bundled-agsh">agsh (default)</option>
-                  <option value="bundled-nu">Nushell</option>
+                  <option value="bundled-agsh">Bundled agsh</option>
+                  <option value="bundled-nu">Bundled Nushell</option>
                 </optgroup>
                 {shellOptions.length > 0 && (
                   <optgroup label="Installed shells">

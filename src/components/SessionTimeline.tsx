@@ -111,8 +111,16 @@ export function SessionTimeline(props: SessionTimelineProps) {
       {rows.map((r) => (
         <div
           key={r.block.id}
+          role="button"
+          tabIndex={0}
           className={`timelineRow${r.running ? " running" : r.exitCode === 0 ? " ok" : " failed"}`}
           onClick={() => shellInt.navigateToBlock(term, r.block)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              shellInt.navigateToBlock(term, r.block);
+            }
+          }}
           title="Scroll terminal to this command"
         >
           <span className="timelineStatus" aria-hidden="true" />

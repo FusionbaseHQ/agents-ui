@@ -24,10 +24,18 @@ export type IconName =
   | "chevron-left"
   | "chevron-right"
   | "chevron-down"
+  | "chevron-up"
+  | "temporary"
+  | "laptop"
+  | "server"
+  | "home"
   | "download"
   | "upload"
   | "history"
   | "activity"
+  | "inbox"
+  | "alert-circle"
+  | "check"
   | "globe"
   | "terminal"
   | "git-branch"
@@ -57,6 +65,35 @@ export const Icon = React.memo(function Icon({ name, size = 16, className }: Ico
   };
 
   switch (name) {
+    case "chevron-up":
+      return <svg {...common}><path d="m6 15 6-6 6 6" /></svg>;
+    case "temporary":
+      return (
+        <svg {...common}>
+          <path d="M12 3a9 9 0 1 1-9 9M12 7v5l3 2M4.2 7.5l.15-.25M7.5 4.2l.25-.15" />
+        </svg>
+      );
+    case "server":
+      return (
+        <svg {...common}>
+          <rect x="3" y="3" width="18" height="7" rx="1.5" />
+          <rect x="3" y="14" width="18" height="7" rx="1.5" />
+          <path d="M7 6.5h.2M7 17.5h.2" />
+        </svg>
+      );
+    case "laptop":
+      return (
+        <svg {...common}>
+          <path d="M3.5 17V5h17v12M1 19h22M8 9l2 2-2 2M13 13h3" />
+        </svg>
+      );
+    case "home":
+      return (
+        <svg {...common}>
+          <path d="m3 10 9-7 9 7v10H3z" />
+          <path d="M9 20v-7h6v7" />
+        </svg>
+      );
     case "globe":
       return (
         <svg {...common}>
@@ -269,6 +306,22 @@ export const Icon = React.memo(function Icon({ name, size = 16, className }: Ico
           <path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" />
           <path d="M3 3v5h5" />
           <path d="M12 7v5l4 2" />
+        </svg>
+      );
+    case "alert-circle":
+      return (
+        <svg {...common}>
+          <circle cx="12" cy="12" r="9" />
+          <path d="M12 7.5v5M12 16.5h.01" />
+        </svg>
+      );
+    case "check":
+      return <svg {...common}><path d="m4.5 12.5 5 5 10-11" /></svg>;
+    case "inbox":
+      return (
+        <svg {...common}>
+          <path d="M7 4h10M5 8h14" className="inboxStack" />
+          <path d="M2.5 12h6l1.5 3h4l1.5-3h6v6a2 2 0 0 1-2 2h-15a2 2 0 0 1-2-2z" />
         </svg>
       );
     case "activity":

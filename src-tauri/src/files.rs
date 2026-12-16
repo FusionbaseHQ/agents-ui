@@ -47,9 +47,17 @@ pub struct FsEntry {
     pub size: u64,
 }
 
+#[derive(Serialize)]
+pub struct LocalFolder {
+    pub path: String,
+    pub entries: Vec<FsEntry>,
+}
+
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct FileProbe {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_root: Option<String>,
     pub size: u64,
     pub mtime_ms: Option<u64>,
     pub kind: String,
@@ -203,6 +211,7 @@ pub(crate) fn probe_from_sample(
         }
     };
     FileProbe {
+        file_root: None,
         size,
         mtime_ms,
         kind: kind.to_string(),
@@ -394,6 +403,10 @@ fn ensure_root_dir(root: &Path) -> Result<PathBuf, String> {
 }
 
 fn ensure_within_root(root: &Path, path: &Path) -> Result<PathBuf, String> {
+    resolve_root_and_path(root, path).map(|(_, file)| file)
+}
+
+fn resolve_root_and_path(root: &Path, path: &Path) -> Result<(PathBuf, PathBuf), String> {
     let root = ensure_root_dir(root)?;
     if !path.is_absolute() {
         return Err("path must be absolute".to_string());
@@ -402,11 +415,46 @@ fn ensure_within_root(root: &Path, path: &Path) -> Result<PathBuf, String> {
     if !canon.starts_with(&root) {
         return Err("path is outside root".to_string());
     }
-    Ok(canon)
+    Ok((root, canon))
+}
+
+// Return the resolved root alongside its first listing, even for an empty
+// directory. On macOS, for example, /tmp and its children use /private/tmp.
+#[tauri::command]
+pub async fn open_local_folder(path: String) -> Result<LocalFolder, String> {
+    let permit = crate::persist::acquire_directory_listing_permit()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let _permit = permit;
+        open_local_folder_sync(&path)
+    })
+    .await
+    .map_err(|e| format!("open_local_folder task failed: {e}"))?
+}
+
+fn open_local_folder_sync(path: &str) -> Result<LocalFolder, String> {
+    let expanded = crate::persist::expand_home(path);
+    let path = Path::new(&expanded);
+    if !path.is_absolute() {
+        return Err("Enter an absolute path or a path starting with ~.".into());
+    }
+    let dir = fs::canonicalize(path).map_err(|e| format!("Cannot open folder: {e}"))?;
+    if !dir.is_dir() {
+        return Err("Choose a folder instead of a file.".into());
+    }
+    Ok(LocalFolder {
+        path: path_to_utf8(&dir)?,
+        entries: read_directory_entries(&dir)?,
+    })
 }
 
 #[tauri::command]
-pub fn list_fs_entries(root: String, path: String) -> Result<Vec<FsEntry>, String> {
+pub async fn list_fs_entries(root: String, path: String) -> Result<Vec<FsEntry>, String> {
+    tauri::async_runtime::spawn_blocking(move || list_fs_entries_sync(root, path))
+        .await
+        .map_err(|e| format!("list_fs_entries task failed: {e}"))?
+}
+
+pub(crate) fn list_fs_entries_sync(root: String, path: String) -> Result<Vec<FsEntry>, String> {
     let root = Path::new(&root);
     let path = Path::new(&path);
     let dir = ensure_within_root(root, path)?;
@@ -414,9 +462,12 @@ pub fn list_fs_entries(root: String, path: String) -> Result<Vec<FsEntry>, Strin
         return Err("not a directory".to_string());
     }
     path_to_utf8(&dir)?;
+    read_directory_entries(&dir)
+}
 
+fn read_directory_entries(dir: &Path) -> Result<Vec<FsEntry>, String> {
     let mut entries: Vec<FsEntry> = Vec::new();
-    let read_dir = fs::read_dir(&dir).map_err(|e| format!("read dir failed: {e}"))?;
+    let read_dir = fs::read_dir(dir).map_err(|e| format!("read dir failed: {e}"))?;
     for item in read_dir {
         let item = match item {
             Ok(i) => i,
@@ -476,7 +527,21 @@ fn file_search_sort_key(name: &str) -> (bool, String) {
 }
 
 #[tauri::command]
-pub fn search_fs_entries(root: String, query: String, limit: Option<usize>) -> Result<Vec<FsEntry>, String> {
+pub async fn search_fs_entries(
+    root: String,
+    query: String,
+    limit: Option<usize>,
+) -> Result<Vec<FsEntry>, String> {
+    tauri::async_runtime::spawn_blocking(move || search_fs_entries_sync(root, query, limit))
+        .await
+        .map_err(|e| format!("search_fs_entries task failed: {e}"))?
+}
+
+pub(crate) fn search_fs_entries_sync(
+    root: String,
+    query: String,
+    limit: Option<usize>,
+) -> Result<Vec<FsEntry>, String> {
     let root = ensure_root_dir(Path::new(&root))?;
     path_to_utf8(&root)?;
     let query = query.trim().to_lowercase();
@@ -500,7 +565,8 @@ pub fn search_fs_entries(root: String, query: String, limit: Option<usize>) -> R
             Err(_) => continue,
         };
         let mut dirs: Vec<(String, PathBuf)> = Vec::new();
-        let mut files: Vec<(String, PathBuf, u64)> = Vec::new();
+        // Store optional canonical target for symlinks; defer stat()/metadata() until query matches.
+        let mut files: Vec<(String, PathBuf, Option<PathBuf>)> = Vec::new();
 
         for item in read_dir.flatten() {
             let file_name = item.file_name();
@@ -517,8 +583,7 @@ pub fn search_fs_entries(root: String, query: String, limit: Option<usize>) -> R
                     Ok(target) if target.starts_with(&root) && target.is_file() => target,
                     _ => continue,
                 };
-                let size = fs::metadata(target).map(|meta| meta.len()).unwrap_or(0);
-                files.push((name, path, size));
+                files.push((name, path, Some(target)));
                 continue;
             }
             if file_type.is_dir() {
@@ -526,20 +591,21 @@ pub fn search_fs_entries(root: String, query: String, limit: Option<usize>) -> R
                     dirs.push((name, path));
                 }
             } else if file_type.is_file() {
-                let size = item.metadata().map(|meta| meta.len()).unwrap_or(0);
-                files.push((name, path, size));
+                files.push((name, path, None));
             }
         }
 
         dirs.sort_by_key(|(name, _)| file_search_sort_key(name));
-        files.sort_by_key(|(name, _path, _size)| file_search_sort_key(name));
+        files.sort_by_key(|(name, _path, _target)| file_search_sort_key(name));
 
-        for (name, path, size) in files {
+        for (name, path, symlink_target) in files {
             let rel_path = path
                 .strip_prefix(&root)
                 .map_err(|_| "file search path escaped root".to_string())?;
             let rel = path_to_utf8(rel_path)?.to_lowercase();
             if name.to_lowercase().contains(&query) || rel.contains(&query) {
+                let stat_path = symlink_target.as_deref().unwrap_or(path.as_path());
+                let size = fs::metadata(stat_path).map(|meta| meta.len()).unwrap_or(0);
                 out.push(FsEntry {
                     name,
                     path: path_to_utf8(&path)?,
@@ -561,7 +627,13 @@ pub fn search_fs_entries(root: String, query: String, limit: Option<usize>) -> R
 }
 
 #[tauri::command]
-pub fn read_text_file(root: String, path: String) -> Result<String, String> {
+pub async fn read_text_file(root: String, path: String) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || read_text_file_sync(root, path))
+        .await
+        .map_err(|e| format!("read_text_file task failed: {e}"))?
+}
+
+pub(crate) fn read_text_file_sync(root: String, path: String) -> Result<String, String> {
     let root = Path::new(&root);
     let path = Path::new(&path);
     let file = ensure_within_root(root, path)?;
@@ -589,10 +661,16 @@ pub fn read_text_file(root: String, path: String) -> Result<String, String> {
 }
 
 #[tauri::command]
-pub fn probe_file(root: String, path: String) -> Result<FileProbe, String> {
+pub async fn probe_file(root: String, path: String) -> Result<FileProbe, String> {
+    tauri::async_runtime::spawn_blocking(move || probe_file_sync(root, path))
+        .await
+        .map_err(|e| format!("probe_file task failed: {e}"))?
+}
+
+fn probe_file_sync(root: String, path: String) -> Result<FileProbe, String> {
     let root = Path::new(&root);
     let path = Path::new(&path);
-    let file = ensure_within_root(root, path)?;
+    let (root, file) = resolve_root_and_path(root, path)?;
     if !file.is_file() {
         return Err("not a file".to_string());
     }
@@ -606,16 +684,26 @@ pub fn probe_file(root: String, path: String) -> Result<FileProbe, String> {
         f.read_exact(&mut sample)
             .map_err(|e| format!("read failed: {e}"))?;
     }
-    Ok(probe_from_sample(
-        size,
-        mtime_ms(&meta),
-        &sample,
-        Some(&file),
-    ))
+    let mut probe = probe_from_sample(size, mtime_ms(&meta), &sample, Some(&file));
+    // Older projects may have a symlink as their initial root. Keep the
+    // resolved root for tabs opened before the first folder change.
+    probe.file_root = Some(path_to_utf8(&root)?);
+    Ok(probe)
 }
 
 #[tauri::command]
-pub fn read_file_range(
+pub async fn read_file_range(
+    root: String,
+    path: String,
+    offset: u64,
+    length: u64,
+) -> Result<tauri::ipc::Response, String> {
+    tauri::async_runtime::spawn_blocking(move || read_file_range_sync(root, path, offset, length))
+        .await
+        .map_err(|e| format!("read_file_range task failed: {e}"))?
+}
+
+fn read_file_range_sync(
     root: String,
     path: String,
     offset: u64,
@@ -930,7 +1018,13 @@ fn write_text_file_atomic_with_stage_ids(
 }
 
 #[tauri::command]
-pub fn write_text_file(root: String, path: String, content: String) -> Result<(), String> {
+pub async fn write_text_file(root: String, path: String, content: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || write_text_file_sync(root, path, content))
+        .await
+        .map_err(|e| format!("write_text_file task failed: {e}"))?
+}
+
+pub(crate) fn write_text_file_sync(root: String, path: String, content: String) -> Result<(), String> {
     let root = Path::new(&root);
     let path = Path::new(&path);
     let file = ensure_within_root(root, path)?;
@@ -944,7 +1038,13 @@ pub fn write_text_file(root: String, path: String, content: String) -> Result<()
 }
 
 #[tauri::command]
-pub fn create_file(root: String, path: String) -> Result<(), String> {
+pub async fn create_file(root: String, path: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || create_file_sync(root, path))
+        .await
+        .map_err(|e| format!("create_file task failed: {e}"))?
+}
+
+pub(crate) fn create_file_sync(root: String, path: String) -> Result<(), String> {
     if has_forbidden_terminal_component(&path) {
         return Err("invalid file path".to_string());
     }
@@ -968,7 +1068,13 @@ pub fn create_file(root: String, path: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn create_directory(root: String, path: String) -> Result<(), String> {
+pub async fn create_directory(root: String, path: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || create_directory_sync(root, path))
+        .await
+        .map_err(|e| format!("create_directory task failed: {e}"))?
+}
+
+pub(crate) fn create_directory_sync(root: String, path: String) -> Result<(), String> {
     if has_forbidden_terminal_component(&path) {
         return Err("invalid directory path".to_string());
     }
@@ -1008,7 +1114,21 @@ fn has_forbidden_terminal_component(raw_path: &str) -> bool {
 }
 
 #[tauri::command]
-pub fn rename_fs_entry(root: String, path: String, new_name: String) -> Result<String, String> {
+pub async fn rename_fs_entry(
+    root: String,
+    path: String,
+    new_name: String,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || rename_fs_entry_sync(root, path, new_name))
+        .await
+        .map_err(|e| format!("rename_fs_entry task failed: {e}"))?
+}
+
+pub(crate) fn rename_fs_entry_sync(
+    root: String,
+    path: String,
+    new_name: String,
+) -> Result<String, String> {
     if has_forbidden_terminal_component(&path) {
         return Err("invalid source path".to_string());
     }
@@ -1060,7 +1180,13 @@ pub fn rename_fs_entry(root: String, path: String, new_name: String) -> Result<S
 }
 
 #[tauri::command]
-pub fn delete_fs_entry(root: String, path: String) -> Result<(), String> {
+pub async fn delete_fs_entry(root: String, path: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || delete_fs_entry_sync(root, path))
+        .await
+        .map_err(|e| format!("delete_fs_entry task failed: {e}"))?
+}
+
+pub(crate) fn delete_fs_entry_sync(root: String, path: String) -> Result<(), String> {
     if has_forbidden_terminal_component(&path) {
         return Err("invalid target path".to_string());
     }
@@ -1095,15 +1221,48 @@ pub fn delete_fs_entry(root: String, path: String) -> Result<(), String> {
     Ok(())
 }
 
-fn copy_dir_recursive(src: &Path, dest: &Path) -> io::Result<()> {
+const MAX_COPY_DEPTH: usize = 64;
+const MAX_COPY_ENTRIES: usize = 50_000;
+
+fn copy_dir_recursive(
+    src: &Path,
+    dest: &Path,
+    depth: usize,
+    copied_entries: &mut usize,
+) -> io::Result<()> {
+    if depth > MAX_COPY_DEPTH {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "directory nesting exceeds copy depth limit",
+        ));
+    }
     fs::create_dir_all(dest)?;
     for entry in fs::read_dir(src)? {
         let entry = entry?;
+        *copied_entries += 1;
+        if *copied_entries > MAX_COPY_ENTRIES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "directory exceeds maximum copy entry limit",
+            ));
+        }
         let src_path = entry.path();
         let dest_path = dest.join(entry.file_name());
-        if src_path.is_dir() {
-            copy_dir_recursive(&src_path, &dest_path)?;
-        } else {
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            #[cfg(unix)]
+            {
+                let link_target = fs::read_link(&src_path)?;
+                std::os::unix::fs::symlink(&link_target, &dest_path)?;
+            }
+            #[cfg(not(unix))]
+            {
+                // Skip symlinks on platforms without portable symlink creation to avoid cycles.
+                continue;
+            }
+        } else if file_type.is_dir() {
+            copy_dir_recursive(&src_path, &dest_path, depth + 1, copied_entries)?;
+        } else if file_type.is_file() {
             fs::copy(&src_path, &dest_path)?;
         }
     }
@@ -1111,7 +1270,21 @@ fn copy_dir_recursive(src: &Path, dest: &Path) -> io::Result<()> {
 }
 
 #[tauri::command]
-pub fn copy_fs_entry(root: String, source_path: String, dest_path: String) -> Result<(), String> {
+pub async fn copy_fs_entry(
+    root: String,
+    source_path: String,
+    dest_path: String,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || copy_fs_entry_sync(root, source_path, dest_path))
+        .await
+        .map_err(|e| format!("copy_fs_entry task failed: {e}"))?
+}
+
+pub(crate) fn copy_fs_entry_sync(
+    root: String,
+    source_path: String,
+    dest_path: String,
+) -> Result<(), String> {
     let root = Path::new(&root);
     let source = Path::new(&source_path);
     let dest = Path::new(&dest_path);
@@ -1123,6 +1296,9 @@ pub fn copy_fs_entry(root: String, source_path: String, dest_path: String) -> Re
     if !dest.is_absolute() {
         return Err("destination path must be absolute".to_string());
     }
+    let dest_name = dest
+        .file_name()
+        .ok_or_else(|| "missing destination file name".to_string())?;
     let dest_parent = dest.parent().ok_or_else(|| "missing destination parent".to_string())?;
     let canon_dest_parent = canonicalize_existing(dest_parent)?;
     if !canon_dest_parent.starts_with(&canon_root) {
@@ -1133,19 +1309,35 @@ pub fn copy_fs_entry(root: String, source_path: String, dest_path: String) -> Re
     if !source.is_absolute() {
         return Err("source path must be absolute".to_string());
     }
-    if !source.exists() {
-        return Err("source does not exist".to_string());
-    }
+    let src_sym_meta = fs::symlink_metadata(source)
+        .map_err(|_| "source does not exist".to_string())?;
 
-    // Check if destination already exists
-    if dest.exists() {
+    // Check if destination already exists (without following symlinks)
+    if fs::symlink_metadata(dest).is_ok() {
         return Err("destination already exists".to_string());
     }
 
     // Perform the copy
-    let meta = fs::metadata(source).map_err(|e| format!("metadata failed: {e}"))?;
-    if meta.is_dir() {
-        copy_dir_recursive(source, dest).map_err(|e| format!("copy failed: {e}"))?;
+    if src_sym_meta.file_type().is_symlink() {
+        #[cfg(unix)]
+        {
+            let link_target = fs::read_link(source).map_err(|e| format!("copy failed: {e}"))?;
+            std::os::unix::fs::symlink(&link_target, dest)
+                .map_err(|e| format!("copy failed: {e}"))?;
+        }
+        #[cfg(not(unix))]
+        {
+            return Err("copying symbolic links is not supported on this platform".to_string());
+        }
+    } else if src_sym_meta.is_dir() {
+        let canon_source = canonicalize_existing(source)?;
+        let canon_dest = canon_dest_parent.join(dest_name);
+        if canon_dest == canon_source || canon_dest.starts_with(&canon_source) {
+            return Err("cannot copy a directory into itself".to_string());
+        }
+        let mut copied_entries = 0usize;
+        copy_dir_recursive(source, dest, 0, &mut copied_entries)
+            .map_err(|e| format!("copy failed: {e}"))?;
     } else {
         fs::copy(source, dest).map_err(|e| format!("copy failed: {e}"))?;
     }
@@ -1155,7 +1347,14 @@ pub fn copy_fs_entry(root: String, source_path: String, dest_path: String) -> Re
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        copy_fs_entry_sync as copy_fs_entry, create_directory_sync as create_directory,
+        create_file_sync as create_file, delete_fs_entry_sync as delete_fs_entry,
+        list_fs_entries_sync as list_fs_entries, probe_from_sample,
+        read_text_file_sync as read_text_file, rename_fs_entry_sync as rename_fs_entry,
+        search_fs_entries_sync as search_fs_entries, write_text_file_atomic_with_stage_ids,
+        write_text_file_sync as write_text_file, *,
+    };
     use std::{
         path::Path,
         sync::atomic::{AtomicU64, Ordering},
@@ -1194,6 +1393,31 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn local_navigation_resolves_empty_and_populated_symlink_roots() {
+        let temp = TestDir::new("navigate");
+        let dir = temp.path().join("team data ");
+        fs::create_dir(&dir).unwrap();
+        let alias = temp.path().join("alias");
+        std::os::unix::fs::symlink(&dir, &alias).unwrap();
+        let path = alias.to_str().unwrap();
+        let empty = open_local_folder_sync(path).unwrap();
+        assert_eq!(Path::new(&empty.path), fs::canonicalize(&dir).unwrap());
+        assert!(empty.entries.is_empty());
+        let file = dir.join("notes.txt");
+        fs::write(&file, "draft").unwrap();
+        let folder = open_local_folder_sync(path).unwrap();
+        assert_eq!(folder.path, empty.path);
+        assert_eq!(folder.entries.len(), 1);
+        assert_eq!(folder.entries[0].path, format!("{}/notes.txt", folder.path));
+        let probe = probe_file_sync(path.into(), folder.entries[0].path.clone()).unwrap();
+        assert_eq!(probe.file_root.as_deref(), Some(folder.path.as_str()));
+        assert!(open_local_folder_sync(file.to_str().unwrap()).is_err());
+        assert!(open_local_folder_sync("relative").is_err());
+        assert!(open_local_folder_sync(dir.join("missing").to_str().unwrap()).is_err());
     }
 
     fn result_error<T>(result: Result<T, String>) -> String {
@@ -1746,5 +1970,46 @@ mod tests {
             result_error(search_fs_entries(dir.utf8_path(), "bad".to_string(), Some(10))),
             NON_UTF8_FILESYSTEM_PATH_ERROR
         );
+    }
+
+    #[test]
+    fn copy_fs_entry_rejects_copying_directory_into_itself() {
+        let root = TestDir::new("copy-self");
+        let src = root.path().join("folder");
+        fs::create_dir(&src).expect("create source folder");
+        fs::write(src.join("a.txt"), b"hello").expect("write file");
+
+        let nested_dest = src.join("subcopy");
+        let err = result_error(copy_fs_entry(
+            root.utf8_path(),
+            src.to_string_lossy().to_string(),
+            nested_dest.to_string_lossy().to_string(),
+        ));
+        assert!(err.contains("into itself"), "unexpected error: {err}");
+        assert!(!nested_dest.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_fs_entry_preserves_cyclic_symlink_without_recursing() {
+        use std::os::unix::fs::symlink;
+
+        let root = TestDir::new("copy-symlink-cycle");
+        let src = root.path().join("src");
+        fs::create_dir(&src).expect("create src");
+        fs::write(src.join("file.txt"), b"ok").expect("write file");
+        symlink(&src, src.join("loop")).expect("create cyclic symlink");
+
+        let dest = root.path().join("dest");
+        copy_fs_entry(
+            root.utf8_path(),
+            src.to_string_lossy().to_string(),
+            dest.to_string_lossy().to_string(),
+        )
+        .expect("copy should preserve symlink instead of recursing");
+
+        assert_eq!(fs::read(dest.join("file.txt")).unwrap(), b"ok");
+        let meta = fs::symlink_metadata(dest.join("loop")).expect("copied symlink exists");
+        assert!(meta.file_type().is_symlink());
     }
 }

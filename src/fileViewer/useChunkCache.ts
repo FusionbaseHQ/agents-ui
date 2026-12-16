@@ -21,21 +21,24 @@ export function useChunkCache(maxBytes = 8 * 1024 * 1024) {
   return React.useCallback(
     (readRange: ReadRangeFn, path: string, offset: number, length: number, cacheGeneration = 0): Promise<RangeChunk> => {
       const need = Math.max(0, length); // requested span
-      const cacheKey = `${cacheGeneration}:${offset}`;
+      const cacheKey = `${cacheGeneration}:${path}:${offset}`;
       const hit = cacheRef.current.get(cacheKey);
       if (hit && (hit.chunk.eof || hit.chunk.bytes.length >= need)) {
         hit.touched = ++clockRef.current;
         return Promise.resolve(hit.chunk);
       }
-      const pending = inflightRef.current.get(cacheKey);
+      const inflightKey = `${cacheKey}:${need}`;
+      const pending = inflightRef.current.get(inflightKey);
       if (pending) return pending;
       const p = (async () => {
         const bytes = await readRange(path, offset, length);
         const chunk: RangeChunk = { bytes, eof: bytes.length < length };
         const prev = cacheRef.current.get(cacheKey);
-        if (prev) bytesRef.current -= prev.chunk.bytes.length;
-        cacheRef.current.set(cacheKey, { chunk, touched: ++clockRef.current });
-        bytesRef.current += chunk.bytes.length;
+        if (!prev || chunk.bytes.length >= prev.chunk.bytes.length || chunk.eof) {
+          if (prev) bytesRef.current -= prev.chunk.bytes.length;
+          cacheRef.current.set(cacheKey, { chunk, touched: ++clockRef.current });
+          bytesRef.current += chunk.bytes.length;
+        }
         while (bytesRef.current > maxBytes && cacheRef.current.size > 1) {
           let oldestKey: string | null = null;
           let oldest = Number.POSITIVE_INFINITY;
@@ -50,8 +53,8 @@ export function useChunkCache(maxBytes = 8 * 1024 * 1024) {
           cacheRef.current.delete(oldestKey);
         }
         return chunk;
-      })().finally(() => inflightRef.current.delete(cacheKey));
-      inflightRef.current.set(cacheKey, p);
+      })().finally(() => inflightRef.current.delete(inflightKey));
+      inflightRef.current.set(inflightKey, p);
       return p;
     },
     [maxBytes],

@@ -105,87 +105,114 @@ fn contains_glob(s: &str) -> bool {
     s.chars().any(|c| matches!(c, '*' | '?' | '['))
 }
 
-fn matches_glob(pattern: &str, text: &str) -> bool {
-    fn inner(pat: &[char], txt: &[char], pi: usize, ti: usize) -> bool {
-        if pi >= pat.len() {
-            return ti >= txt.len();
-        }
+const MAX_SSH_INCLUDE_FILES: usize = 256;
 
+fn matches_glob(pattern: &str, text: &str) -> bool {
+    // Parse pattern into tokens so matching runs in O(P * T) without exponential backtracking.
+    enum GlobToken {
+        Star,
+        Any,
+        Literal(char),
+        Class { negate: bool, ranges: Vec<(char, char)> },
+    }
+
+    let pat: Vec<char> = pattern.chars().collect();
+    let txt: Vec<char> = text.chars().collect();
+    let mut tokens: Vec<GlobToken> = Vec::with_capacity(pat.len());
+    let mut pi = 0usize;
+    while pi < pat.len() {
         match pat[pi] {
             '*' => {
-                for next_ti in ti..=txt.len() {
-                    if inner(pat, txt, pi + 1, next_ti) {
-                        return true;
-                    }
+                if !matches!(tokens.last(), Some(GlobToken::Star)) {
+                    tokens.push(GlobToken::Star);
                 }
-                false
+                pi += 1;
             }
             '?' => {
-                if ti >= txt.len() {
-                    return false;
-                }
-                inner(pat, txt, pi + 1, ti + 1)
+                tokens.push(GlobToken::Any);
+                pi += 1;
             }
             '[' => {
-                if ti >= txt.len() {
-                    return false;
-                }
-
                 let mut j = pi + 1;
                 let mut negate = false;
                 if j < pat.len() && pat[j] == '!' {
                     negate = true;
                     j += 1;
                 }
-
-                let mut matched = false;
+                let mut ranges = Vec::new();
                 while j < pat.len() && pat[j] != ']' {
                     if j + 2 < pat.len() && pat[j + 1] == '-' && pat[j + 2] != ']' {
-                        let start = pat[j] as u32;
-                        let end = pat[j + 2] as u32;
-                        let c = txt[ti] as u32;
-                        if start <= c && c <= end {
-                            matched = true;
-                        }
+                        ranges.push((pat[j], pat[j + 2]));
                         j += 3;
-                        continue;
+                    } else {
+                        ranges.push((pat[j], pat[j]));
+                        j += 1;
                     }
-                    if pat[j] == txt[ti] {
-                        matched = true;
-                    }
-                    j += 1;
                 }
-
-                if j >= pat.len() || pat[j] != ']' {
+                if j < pat.len() && pat[j] == ']' {
+                    tokens.push(GlobToken::Class { negate, ranges });
+                    pi = j + 1;
+                } else {
                     // Unclosed bracket expression; treat '[' literally.
-                    return pat[pi] == txt[ti] && inner(pat, txt, pi + 1, ti + 1);
+                    tokens.push(GlobToken::Literal('['));
+                    pi += 1;
                 }
-
-                if negate {
-                    matched = !matched;
-                }
-
-                if !matched {
-                    return false;
-                }
-
-                inner(pat, txt, j + 1, ti + 1)
             }
             c => {
-                if ti >= txt.len() || txt[ti] != c {
-                    return false;
-                }
-                inner(pat, txt, pi + 1, ti + 1)
+                tokens.push(GlobToken::Literal(c));
+                pi += 1;
             }
         }
     }
 
-    inner(
-        &pattern.chars().collect::<Vec<char>>(),
-        &text.chars().collect::<Vec<char>>(),
-        0,
-        0,
-    )
+    let n = txt.len();
+    let mut prev = vec![false; n + 1];
+    let mut curr = vec![false; n + 1];
+    prev[0] = true;
+
+    for token in &tokens {
+        curr.fill(false);
+        match token {
+            GlobToken::Star => {
+                let mut seen = false;
+                for ti in 0..=n {
+                    if prev[ti] {
+                        seen = true;
+                    }
+                    curr[ti] = seen;
+                }
+            }
+            GlobToken::Any => {
+                for ti in 1..=n {
+                    curr[ti] = prev[ti - 1];
+                }
+            }
+            GlobToken::Literal(c) => {
+                for ti in 1..=n {
+                    if prev[ti - 1] && txt[ti - 1] == *c {
+                        curr[ti] = true;
+                    }
+                }
+            }
+            GlobToken::Class { negate, ranges } => {
+                for ti in 1..=n {
+                    if !prev[ti - 1] {
+                        continue;
+                    }
+                    let ch = txt[ti - 1] as u32;
+                    let in_set = ranges
+                        .iter()
+                        .any(|&(start, end)| (start as u32) <= ch && ch <= (end as u32));
+                    if if *negate { !in_set } else { in_set } {
+                        curr[ti] = true;
+                    }
+                }
+            }
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+
+    prev[n]
 }
 
 fn expand_tilde(path: &str, home: &Path) -> PathBuf {
@@ -241,6 +268,9 @@ fn glob_paths(pattern: &Path) -> Vec<PathBuf> {
             };
 
             for entry in read_dir.flatten() {
+                if next_roots.len() >= MAX_SSH_INCLUDE_FILES {
+                    break;
+                }
                 let name = entry.file_name();
                 let Some(name) = name.to_str() else {
                     // Do not invent a replacement filename that could resolve
@@ -250,6 +280,9 @@ fn glob_paths(pattern: &Path) -> Vec<PathBuf> {
                 if matches_glob(glob, name) {
                     next_roots.push(entry.path());
                 }
+            }
+            if next_roots.len() >= MAX_SSH_INCLUDE_FILES {
+                break;
             }
         }
 
@@ -391,7 +424,13 @@ fn collect_from_config(
 }
 
 #[tauri::command]
-pub fn list_ssh_hosts() -> Result<Vec<SshHostEntry>, String> {
+pub async fn list_ssh_hosts() -> Result<Vec<SshHostEntry>, String> {
+    tauri::async_runtime::spawn_blocking(list_ssh_hosts_sync)
+        .await
+        .map_err(|e| format!("list_ssh_hosts task failed: {e}"))?
+}
+
+pub(crate) fn list_ssh_hosts_sync() -> Result<Vec<SshHostEntry>, String> {
     let home = home_dir().ok_or("unable to determine home directory")?;
     let config_path = home.join(".ssh").join("config");
     if !config_path.exists() {
@@ -418,8 +457,21 @@ pub fn list_ssh_hosts() -> Result<Vec<SshHostEntry>, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{expand_tilde, glob_paths};
+    use super::{expand_tilde, glob_paths, matches_glob};
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn glob_matcher_is_linear_on_adversarial_wildcards_and_supports_classes() {
+        assert!(matches_glob("host-[0-9]?", "host-4a"));
+        assert!(!matches_glob("host-[!0-9]?", "host-4a"));
+        assert!(matches_glob("host-[!0-9]?", "host-xa"));
+        assert!(matches_glob("unclosed[a", "unclosed[a"));
+
+        // Exponential backtracking would hang for hours here; DP finishes in microseconds.
+        let text = "a".repeat(60);
+        assert!(!matches_glob("*a*a*a*a*a*a*a*a*b", &text));
+        assert!(matches_glob("*a*a*a*a*a*a*a*a*", &text));
+    }
 
     #[test]
     fn tilde_expansion_preserves_literal_whitespace() {

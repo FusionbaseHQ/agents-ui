@@ -43,7 +43,7 @@ function shellChoiceToKey(choice: ShellChoice | null): string {
  * Unified app settings, replacing the old gear dropdown + scattered surfaces.
  * Sections: Appearance (live-previewing theme grid), Terminal (app-global
  * default shell), Power (auto-caffeinate), Keyboard (cheat sheet from the
- * keymap table), Storage & updates (jump-offs to the dedicated dialogs).
+ * keymap table), and Storage & updates (links to the dedicated dialogs).
  */
 export function SettingsModal(props: SettingsModalProps) {
   const {

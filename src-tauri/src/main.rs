@@ -17,8 +17,14 @@ mod display_recovery;
 mod file_manager;
 mod files;
 mod fs_watcher;
+mod git_worktree;
+// Keep the transfer protocol tests, but do not expose private-key transfer
+// until pairing and cancellation have been verified with a real device.
+#[cfg(test)]
+mod key_transfer;
 mod mcp_server;
 mod mcp_tools;
+mod notifications;
 mod persist;
 mod power_assertion;
 mod pty;
@@ -47,9 +53,12 @@ use files::{
     read_file_range, read_text_file, rename_fs_entry, search_fs_entries, write_text_file,
 };
 use fs_watcher::{
-    start_fs_watcher, stop_fs_watcher, unwatch_directory, watch_directory, FsWatcherState,
+    shutdown_all_watchers, start_fs_watcher, stop_fs_watcher, unwatch_directory, watch_directory,
+    FsWatcherState,
 };
+use git_worktree::{git_worktree_create, git_worktree_repo_info};
 use mcp_tools::OutputBuffers;
+use notifications::{send_desktop_notification, set_dock_badge};
 use persist::{
     list_directories, load_persisted_state, load_persisted_state_meta, save_persisted_state,
     validate_directory,
@@ -58,26 +67,32 @@ use pty::{
     close_session, create_session, detach_session, detect_shells, kill_persistent_session,
     list_persistent_sessions, list_sessions, rename_session, renderer_listener_ready,
     renderer_listener_ticket, renderer_listener_unavailable, resize_session,
-    start_session_recording, stop_session_recording, write_to_session, AppState,
+    start_session_recording, stop_session_recording, temporary_foreground_job, write_to_session,
+    AppState,
 };
 use recording::{delete_recording, list_recordings, load_recording};
 use secure::{prepare_secure_storage, reset_secure_storage};
 use server_control::{get_server_status, set_api_enabled, set_mcp_enabled, ServerControl};
 use ssh::list_ssh_hosts;
 use ssh_fs::{
-    cancel_active_ssh_downloads_for_renderer_restart, default_download_directory,
-    shutdown_ssh_transfers, ssh_cancel_download, ssh_create_directory, ssh_create_file,
-    ssh_default_root, ssh_delete_fs_entry, ssh_download_file, ssh_download_file_with_progress,
-    ssh_download_to_temp, ssh_effective_user, ssh_list_fs_entries, ssh_probe_file,
-    ssh_revalidate_connection, ssh_stage_dropped_files,
-    ssh_read_file_range, ssh_read_text_file, ssh_rename_fs_entry, ssh_search_fs_entries,
-    ssh_upload_file, ssh_write_text_file,
+    cancel_active_ssh_downloads_for_renderer_restart, cleanup_ssh_temp_downloads,
+    default_download_directory, shutdown_all_ssh_watchers, shutdown_ssh_control_masters,
+    shutdown_ssh_transfers, ssh_cancel_download, ssh_create_directory,
+    ssh_create_file, ssh_default_root, ssh_delete_fs_entry, ssh_download_file,
+    ssh_download_file_with_progress, ssh_download_to_temp, ssh_effective_user,
+    ssh_list_fs_entries, ssh_probe_file, ssh_read_file_range, ssh_read_text_file,
+    ssh_rename_fs_entry, ssh_revalidate_connection, ssh_search_fs_entries,
+    ssh_stage_dropped_files, ssh_upload_file, ssh_write_text_file, start_ssh_fs_watcher,
+    stop_ssh_fs_watcher, update_ssh_fs_watcher_paths, SshFsWatcherState,
 };
 use startup::get_startup_flags;
 use std::sync::Arc;
 use system_stats::{ssh_system_health_stats, system_health_stats};
 use tauri::Manager;
-use tray::{build_status_tray, set_tray_agent_count, set_tray_recent_sessions, set_tray_status};
+use tray::{
+    build_status_tray, set_tray_agent_count, set_tray_attention_count, set_tray_recent_sessions,
+    set_tray_status,
+};
 
 /// Raise the open-file-descriptor soft limit on Unix. The macOS default is only
 /// 256, which a terminal multiplexer exhausts fast: each PTY session holds ~3
@@ -169,6 +184,7 @@ fn main() {
     let builder = tauri::Builder::default()
         .manage(AppState::default())
         .manage(FsWatcherState::default())
+        .manage(SshFsWatcherState::default())
         .manage(ApiPendingRequests::default())
         .manage(ApiEventBus::default())
         .manage(AgentState::default())
@@ -220,34 +236,43 @@ fn main() {
             // wedge that otherwise leaves the window permanently blank (macOS).
             display_recovery::start(app.handle().clone());
 
+            // Register native macOS UNUserNotificationCenter delegate before
+            // launch finishes so notifications show the Agents UI icon, present
+            // while focused on another tab, and jump to the session on click.
+            notifications::init(app.handle().clone());
+
             // Auto-caffeinate: keep the Mac awake while SSH sessions are
             // active so idle sleep doesn't drop the connections and kill
             // remote processes (macOS).
             let pty_state = app.state::<AppState>().inner().clone();
+            pty::prewarm_startup_caches(pty_state.clone());
             power_assertion::start(app.handle().clone(), pty_state);
 
             // Server control: create shutdown channels and read persisted settings
             let settings = server_control::load_settings();
-            let (sc, api_rx, mcp_rx) = ServerControl::new();
-            let sc = Arc::new(sc);
+            let sc = Arc::new(ServerControl::new());
             app.manage(sc.clone());
 
             // Start the external control API server (if enabled)
             if settings.api_enabled {
-                let handle = app.handle().clone();
-                let sc_api = sc.clone();
-                tauri::async_runtime::spawn(async move {
-                    api_server::start_api_server_with_shutdown(handle, api_rx, sc_api).await;
-                });
+                if let Some(api_rx) = sc.start_api_channel() {
+                    let handle = app.handle().clone();
+                    let sc_api = sc.clone();
+                    tauri::async_runtime::spawn(async move {
+                        api_server::start_api_server_with_shutdown(handle, api_rx, sc_api).await;
+                    });
+                }
             }
 
             // Start the MCP server (if enabled)
             if settings.mcp_enabled {
-                let handle2 = app.handle().clone();
-                let sc_mcp = sc.clone();
-                tauri::async_runtime::spawn(async move {
-                    mcp_server::start_mcp_server_with_shutdown(handle2, mcp_rx, sc_mcp).await;
-                });
+                if let Some(mcp_rx) = sc.start_mcp_channel() {
+                    let handle2 = app.handle().clone();
+                    let sc_mcp = sc.clone();
+                    tauri::async_runtime::spawn(async move {
+                        mcp_server::start_mcp_server_with_shutdown(handle2, mcp_rx, sc_mcp).await;
+                    });
+                }
             }
 
             Ok(())
@@ -261,6 +286,7 @@ fn main() {
             write_to_session,
             resize_session,
             close_session,
+            temporary_foreground_job,
             rename_session,
             detach_session,
             list_sessions,
@@ -277,6 +303,7 @@ fn main() {
             validate_directory,
             list_directories,
             list_fs_entries,
+            files::open_local_folder,
             search_fs_entries,
             read_text_file,
             probe_file,
@@ -326,6 +353,14 @@ fn main() {
             stop_fs_watcher,
             watch_directory,
             unwatch_directory,
+            start_ssh_fs_watcher,
+            update_ssh_fs_watcher_paths,
+            stop_ssh_fs_watcher,
+            git_worktree_repo_info,
+            git_worktree_create,
+            send_desktop_notification,
+            set_dock_badge,
+            set_tray_attention_count,
             api_respond,
             api_notify_state_change,
             start_agent_prompt,
@@ -354,13 +389,25 @@ fn main() {
         .run(|app, event| {
             match event {
                 tauri::RunEvent::Exit => {
-                    // Flush recording buffers and kill PTY children before the
-                    // process exits — destructors won't run for managed state.
+                    // Flush recording buffers, stop local servers/watchers/browsers,
+                    // tear down warm SSH ControlMasters and temp downloads, and
+                    // kill PTY/agent children before exit — destructors won't run
+                    // for managed state.
                     shutdown_ssh_transfers();
                     {
                         use tauri::Manager;
+                        if let Some(sc) = app.try_state::<Arc<ServerControl>>() {
+                            sc.stop_api();
+                            sc.stop_mcp();
+                        }
+                        shutdown_all_watchers(&app.state::<FsWatcherState>());
+                        shutdown_all_ssh_watchers(&app.state::<SshFsWatcherState>());
+                        browser::close_all_browsers(app);
+                        agent::shutdown_all(&app.state::<agent::AgentState>());
                         pty::shutdown_flush_all(&app.state::<pty::AppState>());
                     }
+                    shutdown_ssh_control_masters();
+                    cleanup_ssh_temp_downloads();
                     api_discovery::cleanup();
                 }
                 tauri::RunEvent::Resumed => {

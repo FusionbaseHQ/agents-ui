@@ -33,6 +33,17 @@ const TOOL_MAP: Record<string, ToolMeta> = {
 
   // Codex — command execution
   shell:        { label: "Run Command",   icon: "play",     category: "exec",   summary: (i) => truncate(str(i.command), 80) },
+
+  // Antigravity (AGY) — native tools
+  read_file:       { label: "Read File",      icon: "file",     category: "fs",     summary: (i) => filePath(i.Path || i.path || i.file_path) },
+  write_file:      { label: "Write File",     icon: "file",     category: "fs",     summary: (i) => filePath(i.Path || i.path || i.file_path) },
+  edit_file:       { label: "Edit File",      icon: "file",     category: "fs",     summary: (i) => filePath(i.Path || i.path || i.file_path) },
+  list_dir:        { label: "List Directory", icon: "folder",   category: "fs",     summary: (i) => filePath(i.DirectoryPath || i.path) },
+  run_command:     { label: "Run Command",    icon: "play",     category: "exec",   summary: (i) => truncate(str(i.CommandLine || i.command), 80) },
+  find_by_name:    { label: "Find Files",     icon: "search",   category: "search", summary: (i) => str(i.Pattern || i.pattern) },
+  grep_search:     { label: "Search Code",    icon: "search",   category: "search", summary: (i) => str(i.Query || i.query || i.pattern) },
+  search_web:      { label: "Web Search",     icon: "search",   category: "web",    summary: (i) => str(i.query || i.Query) },
+  invoke_subagent: { label: "Subagent",       icon: "brain",    category: "agent",  summary: (i) => truncate(str(i.Role || i.Prompt || i.prompt), 60) },
 };
 
 /** All recognized native tool names */

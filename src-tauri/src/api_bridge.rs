@@ -79,9 +79,13 @@ impl ApiEventBus {
 
 #[tauri::command]
 pub fn api_respond(
+    webview: tauri::Webview,
     state: tauri::State<'_, ApiPendingRequests>,
     response: BridgeResponse,
-) {
+) -> Result<(), String> {
+    if webview.label() != "main" {
+        return Err("forbidden: only the main webview may respond to API bridge requests".to_string());
+    }
     state.resolve(
         &response.request_id,
         BridgeResult {
@@ -89,12 +93,18 @@ pub fn api_respond(
             error: response.error,
         },
     );
+    Ok(())
 }
 
 #[tauri::command]
 pub fn api_notify_state_change(
+    webview: tauri::Webview,
     state: tauri::State<'_, ApiEventBus>,
     notification: StateChangeNotification,
-) {
+) -> Result<(), String> {
+    if webview.label() != "main" {
+        return Err("forbidden: only the main webview may emit API state notifications".to_string());
+    }
     let _ = state.sender().send(notification);
+    Ok(())
 }

@@ -106,30 +106,72 @@ fn read_recording_meta(path: &PathBuf) -> Result<Option<RecordingMetaV1>, String
     Ok(None)
 }
 
+pub(crate) const MAX_RECORDING_LOAD_BYTES: u64 = 32 * 1024 * 1024;
+pub(crate) const MAX_RECORDING_LOAD_EVENTS: usize = 100_000;
+/// Starting a recording must never replace a previous or still-open recording.
+/// Keep the per-recording limits, but leave retention decisions to the user.
+pub(crate) fn create_recording_file(path: &std::path::Path) -> Result<fs::File, String> {
+    let mut options = fs::OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(target_family = "unix")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path).map_err(|e| format!("Cannot create recording: {e}"))
+}
+
 #[tauri::command]
-pub fn load_recording(
+pub async fn load_recording(
     app: AppHandle,
     recording_id: String,
     decrypt: Option<bool>,
 ) -> Result<LoadedRecordingV1, String> {
+    tauri::async_runtime::spawn_blocking(move || load_recording_sync(&app, recording_id, decrypt))
+        .await
+        .map_err(|e| format!("load_recording task failed: {e}"))?
+}
+
+pub(crate) fn load_recording_sync(
+    app: &AppHandle,
+    recording_id: String,
+    decrypt: Option<bool>,
+) -> Result<LoadedRecordingV1, String> {
     let safe_id = sanitize_recording_id(&recording_id);
-    let path = recording_file_path(&app, &safe_id)?;
+    let path = recording_file_path(app, &safe_id)?;
     let file = fs::File::open(&path).map_err(|e| format!("open failed: {e}"))?;
+    let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    if file_len > MAX_RECORDING_LOAD_BYTES {
+        return Err(format!(
+            "recording too large to load ({file_len} bytes, max {MAX_RECORDING_LOAD_BYTES} bytes)"
+        ));
+    }
     let reader = BufReader::new(file);
 
     let mut meta: Option<RecordingMetaV1> = None;
     let mut events: Vec<RecordingEventV1> = Vec::new();
-    let mut key: Option<[u8; 32]> = None;
+    let mut key: Option<crate::secure::ZeroizingKey> = None;
     let decrypt_allowed = decrypt.unwrap_or(true);
 
-    for line in reader.lines() {
-        let line = line.map_err(|e| format!("read failed: {e}"))?;
+    let mut lines = reader.lines().peekable();
+    while let Some(line_res) = lines.next() {
+        let line = line_res.map_err(|e| format!("read failed: {e}"))?;
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let parsed: RecordingLineV1 =
-            serde_json::from_str(trimmed).map_err(|e| format!("parse failed: {e}"))?;
+        let parsed: RecordingLineV1 = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(e) => {
+                // Tolerate a truncated trailing JSONL line (e.g. from SIGKILL or
+                // power loss mid-write) instead of rendering the whole recording
+                // unloadable. Mid-file corruption still fails closed.
+                if lines.peek().is_none() {
+                    break;
+                }
+                return Err(format!("parse failed: {e}"));
+            }
+        };
         match parsed {
             RecordingLineV1::Meta(m) => {
                 if meta.is_none() {
@@ -137,19 +179,24 @@ pub fn load_recording(
                 }
             }
             RecordingLineV1::Input(mut ev) => {
+                if events.len() >= MAX_RECORDING_LOAD_EVENTS {
+                    return Err(format!(
+                        "recording exceeds maximum event limit ({MAX_RECORDING_LOAD_EVENTS})"
+                    ));
+                }
                 if crate::secure::is_probably_encrypted_value(&ev.data) {
                     if !decrypt_allowed {
                         return Err(
-                            "Recording is encrypted. Enable macOS Keychain encryption to replay it."
+                            "Recording is encrypted. Enable Keychain encryption to replay it."
                                 .to_string(),
                         );
                     }
                     if key.is_none() {
-                        key = Some(crate::secure::get_or_create_master_key(&app)?);
+                        key = Some(crate::secure::get_or_create_master_key(app)?);
                     }
                     if let Some(key) = key.as_ref() {
                         ev.data = crate::secure::decrypt_string_with_key(
-                            key,
+                            key.as_bytes(),
                             crate::secure::SecretContext::Recording,
                             &ev.data,
                         )?;
@@ -167,9 +214,34 @@ pub fn load_recording(
     })
 }
 
+pub(crate) fn get_recording_sync(
+    app: &AppHandle,
+    recording_id: &str,
+) -> Result<Option<RecordingIndexEntryV1>, String> {
+    let safe_id = sanitize_recording_id(recording_id);
+    if safe_id != recording_id {
+        return Ok(None);
+    }
+    let path = recording_file_path(app, &safe_id)?;
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let meta = read_recording_meta(&path).ok().flatten();
+    Ok(Some(RecordingIndexEntryV1 {
+        recording_id: safe_id,
+        meta,
+    }))
+}
+
 #[tauri::command]
-pub fn list_recordings(app: AppHandle) -> Result<Vec<RecordingIndexEntryV1>, String> {
-    let dir = recordings_dir(&app)?;
+pub async fn list_recordings(app: AppHandle) -> Result<Vec<RecordingIndexEntryV1>, String> {
+    tauri::async_runtime::spawn_blocking(move || list_recordings_sync(&app))
+        .await
+        .map_err(|e| format!("list_recordings task failed: {e}"))?
+}
+
+pub(crate) fn list_recordings_sync(app: &AppHandle) -> Result<Vec<RecordingIndexEntryV1>, String> {
+    let dir = recordings_dir(app)?;
     let read_dir = match fs::read_dir(&dir) {
         Ok(rd) => rd,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -208,12 +280,51 @@ pub fn list_recordings(app: AppHandle) -> Result<Vec<RecordingIndexEntryV1>, Str
 }
 
 #[tauri::command]
-pub fn delete_recording(app: AppHandle, recording_id: String) -> Result<(), String> {
+pub async fn delete_recording(app: AppHandle, recording_id: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || delete_recording_sync(&app, recording_id))
+        .await
+        .map_err(|e| format!("delete_recording task failed: {e}"))?
+}
+
+pub(crate) fn delete_recording_sync(app: &AppHandle, recording_id: String) -> Result<(), String> {
     let safe_id = sanitize_recording_id(&recording_id);
-    let path = recording_file_path(&app, &safe_id)?;
+    let path = recording_file_path(app, &safe_id)?;
     match fs::remove_file(&path) {
         Ok(_) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(format!("delete failed: {e}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_recording_id_strips_path_traversal() {
+        assert_eq!(sanitize_recording_id("../evil/rec"), "___evil_rec");
+        assert_eq!(sanitize_recording_id("   "), "recording");
+        assert_eq!(sanitize_recording_id("rec_123-abc"), "rec_123-abc");
+    }
+
+    #[test]
+    fn starting_recordings_preserves_history_and_open_files() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!(
+            "agents-ui-rec-retention-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let first = dir.join("first.jsonl");
+        let mut active = create_recording_file(&first).unwrap();
+        active.write_all(b"before").unwrap();
+        for i in 0..101 {
+            create_recording_file(&dir.join(format!("{i}.jsonl"))).unwrap();
+        }
+        assert!(create_recording_file(&first).is_err());
+        active.write_all(b"after").unwrap();
+        assert_eq!(fs::read(&first).unwrap(), b"beforeafter");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 102);
+        fs::remove_dir_all(dir).unwrap();
     }
 }

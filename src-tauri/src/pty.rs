@@ -111,9 +111,7 @@ static RENDERER_DELIVERY: Mutex<RendererDeliveryState> = Mutex::new(RendererDeli
 #[cfg(target_os = "macos")]
 #[derive(Default)]
 struct LoginPathCache {
-    initialized: bool,
-    shell: Option<String>,
-    path: Option<String>,
+    by_shell: HashMap<String, Option<String>>,
 }
 
 #[derive(Default)]
@@ -148,7 +146,18 @@ impl AppState {
     }
 }
 
+// Only held by a live PTY. A new WebView can reattach without writing
+// these destinations or session identifiers to the workspace on disk.
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TemporaryTerminal {
+    path: String,
+    ssh_target: Option<String>,
+    created_at: u64,
+}
+
 struct PtySession {
+    temporary: Option<TemporaryTerminal>,
     persist_id: Option<String>,
     // Runs in a zellij session that outlives the app (survives quit).
     persistent: bool,
@@ -164,10 +173,23 @@ struct PtySession {
 struct PtySessionIo {
     master: Arc<Mutex<Box<dyn MasterPty + Send>>>,
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    write_order: Arc<tokio::sync::Mutex<()>>,
     child: Arc<Mutex<Box<dyn portable_pty::Child + Send>>>,
     killer: Arc<Mutex<Box<dyn ChildKiller + Send + Sync>>>,
     recording: Arc<Mutex<Option<SessionRecording>>>,
     closing: Arc<AtomicBool>,
+    temp_zdotdir: Arc<Mutex<Option<PathBuf>>>,
+}
+
+fn cleanup_temp_zdotdir(io: &PtySessionIo) {
+    let dir = io
+        .temp_zdotdir
+        .lock()
+        .ok()
+        .and_then(|mut slot| slot.take());
+    if let Some(dir) = dir {
+        let _ = fs::remove_dir_all(dir);
+    }
 }
 
 struct SessionRecording {
@@ -176,9 +198,11 @@ struct SessionRecording {
     started_at: Instant,
     last_flush: Instant,
     unflushed_bytes: usize,
+    total_bytes: u64,
+    event_count: usize,
     input_buffer: String,
     json_buf: Vec<u8>,
-    enc_key: Option<[u8; 32]>,
+    enc_key: Option<crate::secure::ZeroizingKey>,
 }
 
 #[derive(Debug, Serialize, Clone, PartialEq, Eq)]
@@ -288,6 +312,7 @@ pub struct SessionExitTombstone {
 pub struct RendererListenerReady {
     pub renderer_id: String,
     pub sessions: Vec<SessionReplaySnapshot>,
+    pub temporary_sessions: Vec<(SessionInfo, TemporaryTerminal)>,
     pub exits: Vec<SessionExitTombstone>,
     pub exits_truncated: bool,
 }
@@ -864,6 +889,7 @@ pub fn renderer_listener_ready(
     delivery
         .validate_renderer_ticket(&renderer_id, content_generation)
         .map_err(str::to_string)?;
+    let mut temporary_sessions = Vec::new();
     let replay_sources = {
         let sessions = state
             .inner
@@ -874,6 +900,9 @@ pub fn renderer_listener_ready(
             .iter()
             .filter(|(_, session)| !session.io.closing.load(Ordering::Acquire))
             .map(|(id, session)| {
+                if let Some(location) = &session.temporary {
+                    temporary_sessions.push((session_info(id, session), location.clone()));
+                }
                 (
                     id.clone(),
                     session.persist_id.clone(),
@@ -912,6 +941,7 @@ pub fn renderer_listener_ready(
     Ok(RendererListenerReady {
         renderer_id,
         sessions: snapshots,
+        temporary_sessions,
         exits,
         exits_truncated,
     })
@@ -1443,10 +1473,68 @@ fn legacy_zellij_socket_dir() -> PathBuf {
     PathBuf::from(AGENTS_UI_ZELLIJ_LEGACY_SOCKET_BASE).join("sockets")
 }
 
+/// Verify a directory is a real (non-symlink) directory owned by the current
+/// effective UID with no group/other write permissions. Prevents local `/tmp`
+/// pre-creation / symlink hijacking on multi-user Unix systems.
+#[cfg(target_family = "unix")]
+fn is_trusted_private_dir(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return false;
+    }
+    // SAFETY: `geteuid()` has no preconditions and never fails.
+    let my_uid = unsafe { libc::geteuid() };
+    meta.uid() == my_uid && (meta.mode() & 0o022) == 0
+}
+
+/// Create a unique `0o700` temporary Zsh `ZDOTDIR` without predictable names or
+/// shared-`/tmp` race conditions. Prefers `app_data_dir()/zdotdir/` and falls
+/// back to OS `temp_dir()` with random 128-bit nonces and non-recursive create.
+#[cfg(target_family = "unix")]
+fn create_private_temp_zdotdir(app: &AppHandle) -> Option<PathBuf> {
+    use rand_core::{OsRng, RngCore};
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    let parent = match app.path().app_data_dir() {
+        Ok(app_data) => {
+            let base = app_data.join("zdotdir");
+            if fs::create_dir_all(&base).is_ok() {
+                let _ = fs::set_permissions(&base, fs::Permissions::from_mode(0o700));
+                if is_trusted_private_dir(&base) {
+                    base
+                } else {
+                    std::env::temp_dir()
+                }
+            } else {
+                std::env::temp_dir()
+            }
+        }
+        Err(_) => std::env::temp_dir(),
+    };
+
+    let pid = std::process::id();
+    for _ in 0..8 {
+        let mut nonce = [0u8; 16];
+        OsRng.fill_bytes(&mut nonce);
+        let hex: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
+        let candidate = parent.join(format!("agents-ui-zdotdir-{pid}-{hex}"));
+        let mut builder = fs::DirBuilder::new();
+        builder.mode(0o700);
+        if builder.create(&candidate).is_ok() && is_trusted_private_dir(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 #[cfg(target_family = "unix")]
 fn existing_legacy_zellij_socket_dir() -> Option<PathBuf> {
+    let socket_base = PathBuf::from(AGENTS_UI_ZELLIJ_LEGACY_SOCKET_BASE);
     let socket_dir = legacy_zellij_socket_dir();
-    if socket_dir.is_dir() {
+    if is_trusted_private_dir(&socket_base) && is_trusted_private_dir(&socket_dir) {
         Some(socket_dir)
     } else {
         None
@@ -1455,17 +1543,32 @@ fn existing_legacy_zellij_socket_dir() -> Option<PathBuf> {
 
 #[cfg(target_family = "unix")]
 fn ensure_legacy_zellij_socket_dir() -> Option<PathBuf> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     let socket_base = PathBuf::from(AGENTS_UI_ZELLIJ_LEGACY_SOCKET_BASE);
-    fs::create_dir_all(&socket_base).ok()?;
-    let socket_dir = socket_base.join("sockets");
-    fs::create_dir_all(&socket_dir).ok()?;
-
-    #[cfg(target_family = "unix")]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&socket_base, fs::Permissions::from_mode(0o700));
-        let _ = fs::set_permissions(&socket_dir, fs::Permissions::from_mode(0o700));
+    if !socket_base.exists() {
+        let mut b = fs::DirBuilder::new();
+        b.mode(0o700);
+        if b.create(&socket_base).is_err() && !socket_base.exists() {
+            return None;
+        }
     }
+    if !is_trusted_private_dir(&socket_base) {
+        return None;
+    }
+    let _ = fs::set_permissions(&socket_base, fs::Permissions::from_mode(0o700));
+
+    let socket_dir = socket_base.join("sockets");
+    if !socket_dir.exists() {
+        let mut b = fs::DirBuilder::new();
+        b.mode(0o700);
+        if b.create(&socket_dir).is_err() && !socket_dir.exists() {
+            return None;
+        }
+    }
+    if !is_trusted_private_dir(&socket_dir) {
+        return None;
+    }
+    let _ = fs::set_permissions(&socket_dir, fs::Permissions::from_mode(0o700));
 
     Some(socket_dir)
 }
@@ -1646,7 +1749,13 @@ pub struct PersistentSessionInfo {
 }
 
 #[tauri::command]
-pub fn list_persistent_sessions(app: AppHandle) -> Result<Vec<PersistentSessionInfo>, String> {
+pub async fn list_persistent_sessions(app: AppHandle) -> Result<Vec<PersistentSessionInfo>, String> {
+    tauri::async_runtime::spawn_blocking(move || list_persistent_sessions_sync(app))
+        .await
+        .map_err(|e| format!("list_persistent_sessions task failed: {e}"))?
+}
+
+pub(crate) fn list_persistent_sessions_sync(app: AppHandle) -> Result<Vec<PersistentSessionInfo>, String> {
     #[cfg(not(target_family = "unix"))]
     {
         let _ = app;
@@ -1694,7 +1803,13 @@ pub fn list_persistent_sessions(app: AppHandle) -> Result<Vec<PersistentSessionI
 }
 
 #[tauri::command]
-pub fn kill_persistent_session(app: AppHandle, persist_id: String) -> Result<(), String> {
+pub async fn kill_persistent_session(app: AppHandle, persist_id: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || kill_persistent_session_sync(app, persist_id))
+        .await
+        .map_err(|e| format!("kill_persistent_session task failed: {e}"))?
+}
+
+pub(crate) fn kill_persistent_session_sync(app: AppHandle, persist_id: String) -> Result<(), String> {
     #[cfg(not(target_family = "unix"))]
     {
         let _ = (app, persist_id);
@@ -1719,22 +1834,31 @@ pub fn kill_persistent_session(app: AppHandle, persist_id: String) -> Result<(),
         let mut last_err: Option<String> = None;
 
         for socket_dir in zellij_socket_dir_candidates(&zellij_paths.socket_dir) {
-            let out = Command::new(&zellij)
+            let mut kill_cmd = Command::new(&zellij);
+            kill_cmd
                 .args(["kill-session", &session_name])
                 .env("HOME", &zellij_paths.home_dir)
-                .env("ZELLIJ_SOCKET_DIR", &socket_dir)
-                .output()
-                .map_err(|e| format!("failed to run bundled zellij: {e}"))?;
+                .env("ZELLIJ_SOCKET_DIR", &socket_dir);
+            let out = run_command_output_with_timeout(
+                kill_cmd,
+                Duration::from_millis(5000),
+                "bundled zellij kill-session",
+            )?;
             if out.status.success() {
                 return Ok(());
             }
 
-            let fallback = Command::new(&zellij)
+            let mut delete_cmd = Command::new(&zellij);
+            delete_cmd
                 .args(["delete-session", "--force", &session_name])
                 .env("HOME", &zellij_paths.home_dir)
-                .env("ZELLIJ_SOCKET_DIR", &socket_dir)
-                .output()
-                .ok();
+                .env("ZELLIJ_SOCKET_DIR", &socket_dir);
+            let fallback = run_command_output_with_timeout(
+                delete_cmd,
+                Duration::from_millis(5000),
+                "bundled zellij delete-session",
+            )
+            .ok();
             if let Some(out) = fallback {
                 if out.status.success() {
                     return Ok(());
@@ -1756,9 +1880,12 @@ pub fn kill_persistent_session(app: AppHandle, persist_id: String) -> Result<(),
 }
 
 fn write_recording_event(rec: &mut SessionRecording, t: u64, data: &str) -> Result<(), String> {
+    if rec.event_count >= crate::recording::MAX_RECORDING_LOAD_EVENTS {
+        return Err("Recording reached the 100,000 event limit".into());
+    }
     let data = match rec.enc_key.as_ref() {
         Some(key) => crate::secure::encrypt_string_with_key(
-            key,
+            key.as_bytes(),
             crate::secure::SecretContext::Recording,
             data,
         )?,
@@ -1769,6 +1896,10 @@ fn write_recording_event(rec: &mut SessionRecording, t: u64, data: &str) -> Resu
     rec.json_buf.clear();
     serde_json::to_writer(&mut rec.json_buf, &line)
         .map_err(|e| format!("serialize failed: {e}"))?;
+    let entry_bytes = (rec.json_buf.len() + 1) as u64;
+    if rec.total_bytes.saturating_add(entry_bytes) > crate::recording::MAX_RECORDING_LOAD_BYTES {
+        return Err("Recording reached the 32 MiB limit".into());
+    }
     rec.writer
         .write_all(&rec.json_buf)
         .map_err(|e| format!("write failed: {e}"))?;
@@ -1776,6 +1907,8 @@ fn write_recording_event(rec: &mut SessionRecording, t: u64, data: &str) -> Resu
         .write_all(b"\n")
         .map_err(|e| format!("write failed: {e}"))?;
     rec.unflushed_bytes += rec.json_buf.len() + 1;
+    rec.total_bytes = rec.total_bytes.saturating_add(entry_bytes);
+    rec.event_count += 1;
     Ok(())
 }
 
@@ -1835,6 +1968,8 @@ fn skip_escape_sequence(iter: &mut std::iter::Peekable<std::str::Chars<'_>>) {
     }
 }
 
+const MAX_RECORDING_INPUT_BUFFER_BYTES: usize = 16 * 1024;
+
 fn record_user_input(rec: &mut SessionRecording, data: &str) -> Result<(), String> {
     let t = rec.started_at.elapsed().as_millis() as u64;
     let mut wrote_any = false;
@@ -1867,7 +2002,12 @@ fn record_user_input(rec: &mut SessionRecording, data: &str) -> Result<(), Strin
             '\t' => {}
             '\u{1b}' => skip_escape_sequence(&mut iter),
             c if c.is_control() => {}
-            c => rec.input_buffer.push(c),
+            c => {
+                if rec.input_buffer.len() + c.len_utf8() > MAX_RECORDING_INPUT_BUFFER_BYTES {
+                    return Err("Input exceeded 16 KiB. The incomplete command was discarded".into());
+                }
+                rec.input_buffer.push(c);
+            }
         }
     }
 
@@ -1908,36 +2048,39 @@ fn decode_utf8_stream(carry: &mut Vec<u8>, chunk: &[u8]) -> String {
     // Fast path: no leftover bytes from previous call — validate chunk directly
     // without copying into carry, avoiding re-validation of already-processed data.
     if carry.is_empty() {
-        match std::str::from_utf8(chunk) {
-            Ok(s) => return s.to_string(),
-            Err(e) => {
-                let valid = e.valid_up_to();
-                let mut out = String::with_capacity(chunk.len());
-                if valid > 0 {
-                    out.push_str(unsafe { std::str::from_utf8_unchecked(&chunk[..valid]) });
+        if let Ok(s) = std::str::from_utf8(chunk) {
+            return s.to_string();
+        }
+        let mut out = String::with_capacity(chunk.len());
+        let mut idx = 0usize;
+        while idx < chunk.len() {
+            match std::str::from_utf8(&chunk[idx..]) {
+                Ok(s) => {
+                    out.push_str(s);
+                    break;
                 }
-                match e.error_len() {
-                    None => {
-                        // Incomplete multi-byte at end — stash tail in carry
-                        carry.extend_from_slice(&chunk[valid..]);
-                        return out;
+                Err(e) => {
+                    let valid = e.valid_up_to();
+                    if valid > 0 {
+                        let end = idx + valid;
+                        out.push_str(unsafe { std::str::from_utf8_unchecked(&chunk[idx..end]) });
+                        idx = end;
                     }
-                    Some(len) => {
-                        out.push('\u{FFFD}');
-                        // Fall through to slow path for remaining bytes
-                        carry.extend_from_slice(&chunk[valid + len..]);
+                    match e.error_len() {
+                        None => {
+                            // Incomplete multi-byte at end — stash tail in carry
+                            carry.extend_from_slice(&chunk[idx..]);
+                            break;
+                        }
+                        Some(len) => {
+                            out.push('\u{FFFD}');
+                            idx = (idx + len).min(chunk.len());
+                        }
                     }
                 }
-                if carry.is_empty() {
-                    return out;
-                }
-                // Remaining bytes after the error — process via slow path
-                let rest = std::mem::take(carry);
-                let tail = decode_utf8_stream(carry, &rest);
-                out.push_str(&tail);
-                return out;
             }
         }
+        return out;
     }
 
     // Slow path: carry has leftover bytes from a previous incomplete sequence.
@@ -2033,7 +2176,13 @@ fn write_zsh_startup_files(temp_dir: &Path, orig_dir: &Path) -> Result<(), Strin
     fs::write(&zprofile, wrap_source(&orig_zprofile, true)?).map_err(|e| e.to_string())?;
     fs::write(&zlogin, wrap_source(&orig_zlogin, false)?).map_err(|e| e.to_string())?;
 
-    let mut zshrc_contents = wrap_source(&orig_zshrc, false)?;
+    // macOS /etc/zshrc runs before this file and derives HISTFILE from our
+    // wrapper directory, which is deleted with the session. Use the user's own
+    // history before their .zshrc runs, so it can still choose another file.
+    let mut zshrc_contents = format!(
+        "if [[ \"$HISTFILE\" == \"$ZDOTDIR/.zsh_history\" ]]; then HISTFILE={orig_dir_quoted}/.zsh_history; fi\n"
+    );
+    zshrc_contents.push_str(&wrap_source(&orig_zshrc, false)?);
     zshrc_contents.push_str(
         r#"
 __agents_ui_emit_cwd() {
@@ -2393,6 +2542,7 @@ fn detect_shells_uncached() -> Vec<ShellInfo> {
         });
     }
 
+    let mut candidates: Vec<(String, PathBuf, String, String)> = Vec::new();
     for cand in shell_candidate_paths() {
         if !is_executable_file(Path::new(&cand)) {
             continue;
@@ -2403,10 +2553,29 @@ fn detect_shells_uncached() -> Vec<ShellInfo> {
             continue;
         }
         seen.push(canon.clone());
-
         let fname = file_name_of(&cand);
         let family = shell_family_from_name(&fname).to_string();
-        let version = probe_shell_version(&cand, &family);
+        candidates.push((cand, canon, fname, family));
+    }
+
+    // Probe candidate shell versions concurrently (read-only `--version`
+    // subprocesses) while preserving the exact candidate ordering.
+    let versions: Vec<Option<String>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = candidates
+            .iter()
+            .map(|(cand, _canon, _fname, family)| {
+                let cand = cand.as_str();
+                let family = family.as_str();
+                scope.spawn(move || probe_shell_version(cand, family))
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().ok().flatten())
+            .collect()
+    });
+
+    for ((cand, canon, fname, family), version) in candidates.into_iter().zip(versions) {
         let is_login_default = canon == login_default_canon;
         // ShellInfo is serialized as UTF-8. If a canonical symlink target is
         // not representable, keep the exact user-visible launch path as the ID
@@ -2431,31 +2600,135 @@ fn detect_shells_uncached() -> Vec<ShellInfo> {
     shells
 }
 
+#[cfg(target_os = "macos")]
+fn macos_fallback_path_entries() -> Vec<String> {
+    let mut fallback_entries: Vec<String> = std::env::var("PATH")
+        .unwrap_or_default()
+        .split(':')
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+        .collect();
+
+    if let Ok(home) = std::env::var("HOME") {
+        for candidate in [
+            format!("{home}/.cargo/bin"),
+            format!("{home}/.local/bin"),
+            format!("{home}/bin"),
+        ] {
+            if Path::new(&candidate).is_dir() && !fallback_entries.iter().any(|p| p == &candidate) {
+                fallback_entries.insert(0, candidate);
+            }
+        }
+    }
+
+    for candidate in [
+        "/opt/homebrew/bin",
+        "/opt/homebrew/sbin",
+        "/usr/local/bin",
+        "/usr/local/sbin",
+    ] {
+        if Path::new(candidate).is_dir() && !fallback_entries.iter().any(|p| p == candidate) {
+            fallback_entries.insert(0, candidate.to_string());
+        }
+    }
+
+    for candidate in ["/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"] {
+        if Path::new(candidate).is_dir() && !fallback_entries.iter().any(|p| p == candidate) {
+            fallback_entries.push(candidate.to_string());
+        }
+    }
+
+    fallback_entries
+}
+
+#[cfg(target_os = "macos")]
+fn cached_login_shell_path(
+    inner: &AppStateInner,
+    effective_shell: &str,
+    fallback_path: &str,
+) -> Option<String> {
+    if let Ok(mut cache) = inner.login_path_cache.lock() {
+        if let Some(existing) = cache.by_shell.get(effective_shell) {
+            return existing.clone();
+        }
+        let computed = login_shell_path(effective_shell, fallback_path);
+        cache
+            .by_shell
+            .insert(effective_shell.to_string(), computed.clone());
+        computed
+    } else {
+        login_shell_path(effective_shell, fallback_path)
+    }
+}
+
+/// Pre-warm read-only startup caches (`shells_cache` and macOS `login_path_cache`)
+/// on a background thread while WKWebView finishes loading the frontend.
+/// Must only be called AFTER `fix_path_env::fix()` completes in `main()`.
+pub fn prewarm_startup_caches(state: AppState) {
+    #[cfg(not(target_family = "unix"))]
+    {
+        let _ = state;
+    }
+    #[cfg(target_family = "unix")]
+    {
+        let inner = state.inner;
+        let _ = std::thread::Builder::new()
+            .name("pty-startup-prewarm".to_string())
+            .spawn(move || {
+                std::thread::scope(|scope| {
+                    let inner_shells = inner.clone();
+                    scope.spawn(move || {
+                        let _ = detect_shells_sync(inner_shells, Some(false));
+                    });
+                    #[cfg(target_os = "macos")]
+                    {
+                        let inner_path = inner.clone();
+                        scope.spawn(move || {
+                            let shell = default_user_shell();
+                            let fallback_path = macos_fallback_path_entries().join(":");
+                            let _ = cached_login_shell_path(&inner_path, &shell, &fallback_path);
+                        });
+                    }
+                });
+            });
+    }
+}
+
 /// Enumerate installed shells for the picker. Cached; pass `refresh = true`
 /// (the "Rescan" affordance) to force a re-detect. Never errors on Unix and
 /// always includes the bundled shell, so the picker is never empty.
 #[tauri::command]
-pub fn detect_shells(
+pub async fn detect_shells(
     state: State<'_, AppState>,
+    refresh: Option<bool>,
+) -> Result<Vec<ShellInfo>, String> {
+    let inner = state.inner.clone();
+    tauri::async_runtime::spawn_blocking(move || detect_shells_sync(inner, refresh))
+        .await
+        .map_err(|e| format!("detect_shells task failed: {e}"))?
+}
+
+fn detect_shells_sync(
+    inner: Arc<AppStateInner>,
     refresh: Option<bool>,
 ) -> Result<Vec<ShellInfo>, String> {
     #[cfg(not(target_family = "unix"))]
     {
-        let _ = (state, refresh);
+        let _ = (inner, refresh);
         Ok(Vec::new())
     }
     #[cfg(target_family = "unix")]
     {
         let refresh = refresh.unwrap_or(false);
         if !refresh {
-            if let Ok(cache) = state.inner.shells_cache.lock() {
+            if let Ok(cache) = inner.shells_cache.lock() {
                 if let Some(cached) = cache.as_ref() {
                     return Ok(cached.clone());
                 }
             }
         }
         let shells = detect_shells_uncached();
-        if let Ok(mut cache) = state.inner.shells_cache.lock() {
+        if let Ok(mut cache) = inner.shells_cache.lock() {
             *cache = Some(shells.clone());
         }
         Ok(shells)
@@ -2783,7 +3056,8 @@ fn exact_existing_directory(path: String) -> Option<String> {
 }
 
 #[tauri::command]
-pub fn create_session(
+#[allow(clippy::too_many_arguments)]
+pub async fn create_session(
     app: AppHandle,
     state: State<'_, AppState>,
     name: Option<String>,
@@ -2796,8 +3070,59 @@ pub fn create_session(
     persist_id: Option<String>,
     respawn: Option<bool>,
     restore_existing: Option<bool>,
+    worktree: Option<crate::persist::PersistedWorktreeV1>,
     shell_choice: Option<ShellChoice>,
+    temporary: Option<TemporaryTerminal>,
 ) -> Result<SessionAttachResult, String> {
+    let state_clone = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        create_session_sync(
+            app,
+            state_clone,
+            name,
+            command,
+            cwd,
+            cols,
+            rows,
+            env_vars,
+            persistent,
+            persist_id,
+            respawn,
+            restore_existing,
+            worktree,
+            shell_choice,
+            temporary,
+        )
+    })
+    .await
+    .map_err(|e| format!("create_session task failed: {e}"))?
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_session_sync(
+    app: AppHandle,
+    state: AppState,
+    name: Option<String>,
+    command: Option<String>,
+    cwd: Option<String>,
+    cols: Option<u16>,
+    rows: Option<u16>,
+    env_vars: Option<HashMap<String, String>>,
+    persistent: Option<bool>,
+    persist_id: Option<String>,
+    respawn: Option<bool>,
+    restore_existing: Option<bool>,
+    worktree: Option<crate::persist::PersistedWorktreeV1>,
+    shell_choice: Option<ShellChoice>,
+    temporary: Option<TemporaryTerminal>,
+) -> Result<SessionAttachResult, String> {
+    if temporary.is_some()
+        && (persistent.unwrap_or(false)
+            || worktree.is_some()
+            || env_vars.as_ref().is_some_and(|vars| !vars.is_empty()))
+    {
+        return Err("Temporary terminals cannot inherit saved project state".to_string());
+    }
     let persist_id = persist_id
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty());
@@ -2889,20 +3214,29 @@ pub fn create_session(
         return Err("persistId is required for persistent sessions".to_string());
     }
 
-    let cwd = cwd
-        .and_then(exact_existing_directory)
-        .or_else(|| {
-            #[cfg(target_family = "unix")]
-            {
-                std::env::var("HOME").ok().filter(|s| Path::new(s).is_dir())
-            }
-            #[cfg(not(target_family = "unix"))]
-            {
-                std::env::var("USERPROFILE")
-                    .ok()
-                    .filter(|s| Path::new(s).is_dir())
-            }
-        });
+    let cwd = if let Some(worktree) = worktree {
+        Some(crate::git_worktree::checked_local_directory(&worktree, cwd.as_deref())?)
+    } else if temporary.is_some() && cwd.is_some() {
+        Some(
+            cwd.and_then(exact_existing_directory)
+                .ok_or("Temporary terminal folder no longer exists")?,
+        )
+    } else {
+        cwd
+            .and_then(exact_existing_directory)
+            .or_else(|| {
+                #[cfg(target_family = "unix")]
+                {
+                    std::env::var("HOME").ok().filter(|s| Path::new(s).is_dir())
+                }
+                #[cfg(not(target_family = "unix"))]
+                {
+                    std::env::var("USERPROFILE")
+                        .ok()
+                        .filter(|s| Path::new(s).is_dir())
+                }
+            })
+    };
 
     #[cfg(target_family = "unix")]
     let mut persistent_zellij_env: Option<(String, String)> = None;
@@ -3157,63 +3491,17 @@ pub fn create_session(
         // because CommandBuilder inherits the parent environment which may be corrupted.
         // Only skip if frontend explicitly passed PATH in env_vars.
         if !frontend_set_path {
-            let mut fallback_entries: Vec<String> = std::env::var("PATH")
-                .unwrap_or_default()
-                .split(':')
-                .filter(|s| !s.is_empty())
-                .map(|s| s.to_string())
-                .collect();
-
-            if let Ok(home) = std::env::var("HOME") {
-                for candidate in [
-                    format!("{home}/.cargo/bin"),
-                    format!("{home}/.local/bin"),
-                    format!("{home}/bin"),
-                ] {
-                    if Path::new(&candidate).is_dir()
-                        && !fallback_entries.iter().any(|p| p == &candidate)
-                    {
-                        fallback_entries.insert(0, candidate);
-                    }
-                }
-            }
-
-            for candidate in [
-                "/opt/homebrew/bin",
-                "/opt/homebrew/sbin",
-                "/usr/local/bin",
-                "/usr/local/sbin",
-            ] {
-                if Path::new(candidate).is_dir() && !fallback_entries.iter().any(|p| p == candidate)
-                {
-                    fallback_entries.insert(0, candidate.to_string());
-                }
-            }
-
-            for candidate in ["/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"] {
-                if Path::new(candidate).is_dir() && !fallback_entries.iter().any(|p| p == candidate)
-                {
-                    fallback_entries.push(candidate.to_string());
-                }
-            }
-
+            let fallback_entries = macos_fallback_path_entries();
             let fallback_path = fallback_entries.join(":");
             // Import PATH from the shell that will actually run, so a user whose
             // PATH is configured in their chosen shell's profile gets it. The
-            // cache is keyed by that shell, so different shells don't collide.
-            let imported_path = if let Ok(mut cache) = state.inner.login_path_cache.lock() {
-                if cache.initialized && cache.shell.as_deref() == Some(effective_shell.as_str()) {
-                    cache.path.clone()
-                } else {
-                    let computed = login_shell_path(&effective_shell, &fallback_path);
-                    cache.initialized = true;
-                    cache.shell = Some(effective_shell.clone());
-                    cache.path = computed.clone();
-                    computed
-                }
-            } else {
-                login_shell_path(&effective_shell, &fallback_path)
-            };
+            // cache is keyed per shell in a HashMap so different shells never
+            // collide or evict each other.
+            let imported_path = cached_login_shell_path(
+                state.inner.as_ref(),
+                &effective_shell,
+                &fallback_path,
+            );
 
             let mut path_entries: Vec<String> = Vec::new();
 
@@ -3263,6 +3551,7 @@ pub fn create_session(
         cmd.cwd(cwd);
     }
 
+    let mut temp_zdotdir: Option<PathBuf> = None;
     #[cfg(target_family = "unix")]
     {
         let shell_name = Path::new(&inner_shell)
@@ -3299,48 +3588,82 @@ pub fn create_session(
                 .or_else(|| std::env::var("HOME").ok().filter(|s| Path::new(s).is_dir()));
 
             if let Some(orig_dotdir) = orig_dotdir {
-                let dotdir = if persistent {
-                    persist_id
-                        .as_deref()
-                        .and_then(|pid| zsh_zdotdir_path(&app, pid))
+                let (dotdir, is_temp) = if persistent {
+                    (
+                        persist_id
+                            .as_deref()
+                            .and_then(|pid| zsh_zdotdir_path(&app, pid)),
+                        false,
+                    )
                 } else {
-                    Some(std::env::temp_dir().join(format!("agents-ui-zdotdir-{id}")))
+                    (create_private_temp_zdotdir(&app), true)
                 };
 
                 if let Some(dotdir) = dotdir {
-                    if fs::create_dir_all(&dotdir).is_ok()
-                        && write_zsh_startup_files(&dotdir, Path::new(&orig_dotdir)).is_ok()
+                    let dir_ready = if is_temp {
+                        true
+                    } else {
+                        let ok = fs::create_dir_all(&dotdir).is_ok();
+                        if ok {
+                            use std::os::unix::fs::PermissionsExt;
+                            let _ = fs::set_permissions(&dotdir, fs::Permissions::from_mode(0o700));
+                        }
+                        ok
+                    };
+                    if dir_ready && write_zsh_startup_files(&dotdir, Path::new(&orig_dotdir)).is_ok()
                     {
+                        if is_temp {
+                            temp_zdotdir = Some(dotdir.clone());
+                        }
                         cmd.env("ZDOTDIR", dotdir);
+                    } else if is_temp {
+                        let _ = fs::remove_dir_all(&dotdir);
                     }
                 }
             }
         }
     }
 
-    let child = pair
-        .slave
-        .spawn_command(cmd)
-        .map_err(|e| format!("spawn failed: {e}"))?;
+    let child = match pair.slave.spawn_command(cmd) {
+        Ok(child) => child,
+        Err(e) => {
+            if let Some(dir) = temp_zdotdir {
+                let _ = fs::remove_dir_all(dir);
+            }
+            return Err(format!("spawn failed: {e}"));
+        }
+    };
 
-    let mut reader = pair
-        .master
-        .try_clone_reader()
-        .map_err(|e| format!("clone reader failed: {e}"))?;
+    let mut reader = match pair.master.try_clone_reader() {
+        Ok(r) => r,
+        Err(e) => {
+            if let Some(dir) = temp_zdotdir {
+                let _ = fs::remove_dir_all(dir);
+            }
+            return Err(format!("clone reader failed: {e}"));
+        }
+    };
 
-    let writer = pair
-        .master
-        .take_writer()
-        .map_err(|e| format!("take writer failed: {e}"))?;
+    let writer = match pair.master.take_writer() {
+        Ok(w) => w,
+        Err(e) => {
+            if let Some(dir) = temp_zdotdir {
+                let _ = fs::remove_dir_all(dir);
+            }
+            return Err(format!("take writer failed: {e}"));
+        }
+    };
     let child_pid = child.process_id();
     let killer = child.clone_killer();
     let io = PtySessionIo {
         master: Arc::new(Mutex::new(pair.master)),
         writer: Arc::new(Mutex::new(writer)),
+        write_order: Arc::new(tokio::sync::Mutex::new(())),
         child: Arc::new(Mutex::new(child)),
         killer: Arc::new(Mutex::new(killer)),
         recording: Arc::new(Mutex::new(None)),
         closing: Arc::new(AtomicBool::new(false)),
+        temp_zdotdir: Arc::new(Mutex::new(temp_zdotdir)),
     };
 
     // Publish a deliberate tombstone replacement atomically with removing the
@@ -3366,6 +3689,7 @@ pub fn create_session(
     sessions.insert(
         id.clone(),
         PtySession {
+            temporary,
             persist_id: persist_id.clone(),
             persistent,
             name: final_name.clone(),
@@ -3410,7 +3734,7 @@ pub fn create_session(
     let id_for_emitter: Arc<str> = Arc::from(id.as_str());
     let persist_id_for_emitter = persist_id.as_deref().map(Arc::<str>::from);
     let replay_for_emitter = replay.clone();
-    let state_for_emitter = state.inner().clone();
+    let state_for_emitter = state.clone();
     let app_for_emitter = app.clone();
     // Bounded channel so a flooding child can't grow the queue without limit:
     // when the emitter falls behind, send() blocks the reader, the kernel PTY
@@ -3473,33 +3797,30 @@ pub fn create_session(
                 return;
             }
             let data = std::mem::take(buffer);
-            let delivery = RENDERER_DELIVERY
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let sequence = replay_for_emitter
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .append(&data);
-            match delivery.delivery_target() {
-                DeliveryTarget::RendererAndNativeApi => {
-                    // api_server's native Tauri listener forwards this same
-                    // event to ApiEventBus while the renderer is healthy.
-                    let _ = app_for_emitter.emit_to(
-                        "main",
-                        "pty-output",
-                        PtyOutput {
-                            id: id_for_emitter.clone(),
-                            persist_id: persist_id_for_emitter.clone(),
-                            sequence,
-                            data,
-                        },
-                    );
-                }
-                DeliveryTarget::NativeApiOnly => {
-                    // Never enqueue into a dead WKWebView. Native API/MCP
-                    // subscribers still receive the live stream exactly once.
-                    notify_native_api_output(&app_for_emitter, &id_for_emitter, &data);
-                }
+            let (target, sequence) = {
+                let delivery = RENDERER_DELIVERY
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let sequence = replay_for_emitter
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .append(&data);
+                (delivery.delivery_target(), sequence)
+            };
+            // MCP and the socket API consume the same native stream even if
+            // either server is disabled or the webview is recovering.
+            notify_native_api_output(&app_for_emitter, &id_for_emitter, &data);
+            if matches!(target, DeliveryTarget::RendererAndNativeApi) {
+                let _ = app_for_emitter.emit_to(
+                    "main",
+                    "pty-output",
+                    PtyOutput {
+                        id: id_for_emitter.clone(),
+                        persist_id: persist_id_for_emitter.clone(),
+                        sequence,
+                        data,
+                    },
+                );
             }
         };
 
@@ -3576,41 +3897,42 @@ pub fn create_session(
         };
 
         let exit_code = session.as_mut().and_then(|session| {
-            session
+            let code = session
                 .io
                 .child
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .wait()
                 .ok()
-                .map(|status| status.exit_code())
+                .map(|status| status.exit_code());
+            cleanup_temp_zdotdir(&session.io);
+            code
         });
 
-        let mut delivery = RENDERER_DELIVERY
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        // Update only if the placeholder still exists. Explicit respawn/close
-        // removes it and must not be undone by this late child status.
-        let retained_location = delivery.update_retained_exit_code(&id_for_reader, exit_code);
-        let renderer_recovery = matches!(
-            retained_location,
-            Some(RetainedExitLocation::RecoveryTombstone)
-        );
-        match delivery.delivery_target() {
-            DeliveryTarget::RendererAndNativeApi => {
-                let _ = app_for_emitter.emit_to(
-                    "main",
-                    "pty-exit",
-                    PtyExit {
-                        id: id_for_reader,
-                        exit_code,
-                        renderer_recovery,
-                    },
-                );
-            }
-            DeliveryTarget::NativeApiOnly => {
-                notify_native_api_exit(&app_for_emitter, &id_for_reader, exit_code);
-            }
+        let (target, renderer_recovery) = {
+            let mut delivery = RENDERER_DELIVERY
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            // Update only if the placeholder still exists. Explicit respawn/close
+            // removes it and must not be undone by this late child status.
+            let retained_location = delivery.update_retained_exit_code(&id_for_reader, exit_code);
+            let renderer_recovery = matches!(
+                retained_location,
+                Some(RetainedExitLocation::RecoveryTombstone)
+            );
+            (delivery.delivery_target(), renderer_recovery)
+        };
+        notify_native_api_exit(&app_for_emitter, &id_for_reader, exit_code);
+        if matches!(target, DeliveryTarget::RendererAndNativeApi) {
+            let _ = app_for_emitter.emit_to(
+                "main",
+                "pty-exit",
+                PtyExit {
+                    id: id_for_reader,
+                    exit_code,
+                    renderer_recovery,
+                },
+            );
         }
     });
 
@@ -3636,7 +3958,8 @@ pub fn create_session(
 }
 
 #[tauri::command]
-pub fn start_session_recording(
+#[allow(clippy::too_many_arguments)]
+pub async fn start_session_recording(
     app: AppHandle,
     state: State<'_, AppState>,
     id: String,
@@ -3649,6 +3972,49 @@ pub fn start_session_recording(
     effect_id: Option<String>,
     bootstrap_command: Option<String>,
 ) -> Result<String, String> {
+    let inner = state.inner.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        start_session_recording_sync(
+            app,
+            inner,
+            id,
+            recording_id,
+            recording_name,
+            encrypt,
+            project_id,
+            session_persist_id,
+            cwd,
+            effect_id,
+            bootstrap_command,
+        )
+    })
+    .await
+    .map_err(|e| format!("start_session_recording task failed: {e}"))?
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_session_recording_sync(
+    app: AppHandle,
+    inner: Arc<AppStateInner>,
+    id: String,
+    recording_id: String,
+    recording_name: Option<String>,
+    encrypt: Option<bool>,
+    project_id: String,
+    session_persist_id: String,
+    cwd: Option<String>,
+    effect_id: Option<String>,
+    bootstrap_command: Option<String>,
+) -> Result<String, String> {
+    if inner
+        .sessions
+        .lock()
+        .map_err(|_| "state poisoned".to_string())?
+        .get(&id)
+        .is_some_and(|session| session.temporary.is_some())
+    {
+        return Err("Temporary terminals cannot be recorded".to_string());
+    }
     let safe_id = crate::recording::sanitize_recording_id(&recording_id);
     let encrypt_enabled = encrypt.unwrap_or(true);
     let enc_key = if encrypt_enabled {
@@ -3657,7 +4023,7 @@ pub fn start_session_recording(
         None
     };
 
-    let io = session_io(state.inner.as_ref(), &id)?;
+    let io = session_io(inner.as_ref(), &id)?;
     if io.closing.load(Ordering::Acquire) {
         return Err("session is closing".to_string());
     }
@@ -3675,14 +4041,12 @@ pub fn start_session_recording(
     let path = crate::recording::recording_file_path(&app, &safe_id)?;
     let dir = path.parent().ok_or("invalid recording path")?;
     fs::create_dir_all(dir).map_err(|e| format!("create dir failed: {e}"))?;
-
-    let file = fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(&path)
-        .map_err(|e| format!("open failed: {e}"))?;
-
+    #[cfg(target_family = "unix")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    }
+    let file = crate::recording::create_recording_file(&path)?;
     let mut writer = BufWriter::new(file);
     let recording_name = recording_name
         .map(|s| s.trim().to_string())
@@ -3715,12 +4079,15 @@ pub fn start_session_recording(
         .map_err(|e| format!("write failed: {e}"))?;
     writer.flush().map_err(|e| format!("flush failed: {e}"))?;
 
+    let meta_bytes = (json.len() + 1) as u64;
     *recording = Some(SessionRecording {
         id: safe_id.clone(),
         writer,
         started_at: Instant::now(),
         last_flush: Instant::now(),
         unflushed_bytes: 0,
+        total_bytes: meta_bytes,
+        event_count: 0,
         input_buffer: String::new(),
         json_buf: Vec::with_capacity(256),
         enc_key,
@@ -3751,7 +4118,8 @@ pub fn stop_session_recording(
 }
 
 #[tauri::command]
-pub fn write_to_session(
+pub async fn write_to_session(
+    app: AppHandle,
     state: State<'_, AppState>,
     id: String,
     data: String,
@@ -3761,11 +4129,33 @@ pub fn write_to_session(
     if io.closing.load(Ordering::Acquire) {
         return Ok(());
     }
+    // Acquire the per-session FIFO mutex before spawning onto the blocking pool,
+    // so writes keep the order in which their tasks got here and write_all stays
+    // off the UI thread. Tauri runs each command as its own task, so callers must
+    // also await one write before sending the next (see OrderedInput).
+    let order_guard = io.write_order.clone().lock_owned().await;
+    let state_clone = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _order = order_guard;
+        write_to_session_sync(&app, &state_clone, id, data, source)
+    })
+    .await
+    .map_err(|e| format!("write_to_session task failed: {e}"))?
+}
 
-    // Unescape common terminal escape sequences (e.g. \r, \n, \t) that
-    // MCP tool callers send as literal backslash-letter pairs.
-    let data = unescape_terminal_sequences(&data);
+pub(crate) fn write_to_session_sync(
+    app: &AppHandle,
+    state: &AppState,
+    id: String,
+    data: String,
+    source: Option<String>,
+) -> Result<(), String> {
+    let io = session_io(state.inner.as_ref(), &id)?;
+    if io.closing.load(Ordering::Acquire) {
+        return Ok(());
+    }
 
+    // PTY input is literal. MCP control-key shorthand is decoded at its boundary.
     let mut writer = io.writer.lock().map_err(|_| "session writer poisoned")?;
     if io.closing.load(Ordering::Acquire) {
         return Ok(());
@@ -3784,54 +4174,22 @@ pub fn write_to_session(
             .recording
             .lock()
             .map_err(|_| "recording state poisoned")?;
-        let mut rec_err: Option<String> = None;
         if let Some(rec) = recording.as_mut() {
-            if let Err(e) = record_user_input(rec, &data) {
-                rec_err = Some(e);
+            if let Err(message) = record_user_input(rec, &data) {
+                let recording_id = rec.id.clone();
+                *recording = None;
+                drop(recording);
+                drop(writer);
+                // The PTY write succeeded. Retrying it could execute the command twice.
+                let _ = app.emit_to(
+                    "main",
+                    "recording-interrupted",
+                    serde_json::json!({ "id": id, "recordingId": recording_id, "message": message }),
+                );
             }
-        }
-        if let Some(err) = rec_err {
-            eprintln!("Failed to write recording event: {err}");
-            *recording = None;
         }
     }
     Ok(())
-}
-
-/// Unescape common terminal escape sequences that arrive as literal
-/// backslash-letter pairs from MCP tool callers (e.g. `\r` → CR, `\n` → LF).
-fn unescape_terminal_sequences(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            match chars.next() {
-                Some('r') => out.push('\r'),
-                Some('n') => out.push('\n'),
-                Some('t') => out.push('\t'),
-                Some('\\') => out.push('\\'),
-                Some('x') => {
-                    // Handle \x1b style hex escapes (e.g. for ESC)
-                    let h: String = chars.by_ref().take(2).collect();
-                    if let Ok(byte) = u8::from_str_radix(&h, 16) {
-                        out.push(byte as char);
-                    } else {
-                        out.push('\\');
-                        out.push('x');
-                        out.push_str(&h);
-                    }
-                }
-                Some(other) => {
-                    out.push('\\');
-                    out.push(other);
-                }
-                None => out.push('\\'),
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    out
 }
 
 #[tauri::command]
@@ -3870,6 +4228,30 @@ pub fn rename_session(state: State<'_, AppState>, id: String, name: String) -> R
     Ok(())
 }
 
+/// A shell at its prompt owns the foreground group. Avoid blocking on a
+/// concurrent resize and never classify the SSH client itself as a remote job.
+#[tauri::command]
+pub fn temporary_foreground_job(state: State<'_, AppState>, id: String) -> Option<bool> {
+    #[cfg(unix)]
+    {
+        let (master, shell) = {
+            let sessions = state.inner.sessions.lock().ok()?;
+            let session = sessions.get(&id)?;
+            if session.temporary.as_ref()?.ssh_target.is_some() {
+                return None;
+            }
+            (session.io.master.clone(), session.child_pid?)
+        };
+        let group = master.try_lock().ok()?.process_group_leader()?;
+        (group > 0).then_some(group as u32 != shell)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (state, id);
+        None
+    }
+}
+
 #[tauri::command]
 pub fn close_session(state: State<'_, AppState>, id: String) -> Result<(), String> {
     // Claim the lifecycle while the entry is still protected by the registry.
@@ -3901,6 +4283,7 @@ pub fn close_session(state: State<'_, AppState>, id: String) -> Result<(), Strin
     if let Ok(mut killer) = io.killer.lock() {
         let _ = killer.kill();
     }
+    cleanup_temp_zdotdir(&io);
     Ok(())
 }
 
@@ -3939,6 +4322,7 @@ pub fn shutdown_flush_all(state: &AppState) {
         if let Ok(mut killer) = io.killer.lock() {
             let _ = killer.kill();
         }
+        cleanup_temp_zdotdir(&io);
     }
 }
 
@@ -4000,6 +4384,40 @@ mod path_identity_tests {
         ));
         std::fs::create_dir_all(&path).expect("create pty test directory");
         TestDirectory(path)
+    }
+
+    #[test]
+    fn recording_limits_and_write_errors_stop_before_partial_commands() {
+        let dir = test_directory("record-limits");
+        let path = dir.0.join("recording.jsonl");
+        let mut rec = super::SessionRecording {
+            id: "test".into(),
+            writer: std::io::BufWriter::new(std::fs::File::create(&path).unwrap()),
+            started_at: std::time::Instant::now(),
+            last_flush: std::time::Instant::now(),
+            unflushed_bytes: 0,
+            total_bytes: 0,
+            event_count: 0,
+            input_buffer: String::new(),
+            json_buf: Vec::new(),
+            enc_key: None,
+        };
+        super::record_user_input(&mut rec, "α\\nbeta\\tvalue\r").unwrap();
+        let data = std::fs::read_to_string(&path).unwrap();
+        assert!(data.contains(r"α\\nbeta\\tvalue\r"));
+        let oversized = "a".repeat(super::MAX_RECORDING_INPUT_BUFFER_BYTES) + "界\r";
+        assert!(super::record_user_input(&mut rec, &oversized).is_err());
+        assert_eq!(rec.event_count, 1);
+        rec.input_buffer.clear();
+        rec.event_count = crate::recording::MAX_RECORDING_LOAD_EVENTS;
+        assert!(super::record_user_input(&mut rec, "too many\r").is_err());
+        rec.event_count = 1;
+        rec.total_bytes = crate::recording::MAX_RECORDING_LOAD_BYTES;
+        assert!(super::record_user_input(&mut rec, "too large\r").is_err());
+        rec.total_bytes = 0;
+        rec.writer = std::io::BufWriter::new(std::fs::File::open(&path).unwrap());
+        assert!(super::record_user_input(&mut rec, "read-only handle\r").is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), data);
     }
 
     #[test]
@@ -4104,6 +4522,36 @@ mod path_identity_tests {
             exact_existing_directory(exact_string.clone()),
             Some(exact_string)
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn zsh_history_belongs_to_the_user_not_the_temporary_wrapper() {
+        let base = std::env::temp_dir().join(format!("agents-ui-zsh-history-{}", std::process::id()));
+        let (home, wrapper) = (base.join("it's home"), base.join("wrapper"));
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&wrapper).unwrap();
+        // Runs /etc/zshrc, then the wrapper, like a real interactive session.
+        let histfile = |rc: &str| {
+            std::fs::write(home.join(".zshrc"), rc).unwrap();
+            super::write_zsh_startup_files(&wrapper, &home).unwrap();
+            let out = std::process::Command::new("/bin/zsh")
+                .args(["-i", "-c", "print -r -- \"HIST=$HISTFILE\""])
+                .env_clear()
+                .envs([("HOME", &home), ("ZDOTDIR", &wrapper)])
+                .env("PATH", "/usr/bin:/bin")
+                .env("TERM", "xterm-256color")
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout).to_string();
+            text.rsplit("HIST=").next().unwrap().trim().to_string()
+        };
+        let own = home.join(".zsh_history").display().to_string();
+        assert_eq!(histfile(""), own);
+        // oh-my-zsh only picks a file when none is set, so it must see ours.
+        assert_eq!(histfile("seen=$HISTFILE; HISTFILE=/elsewhere; HISTFILE=$seen"), own);
+        assert_eq!(histfile("HISTFILE=/custom/history"), "/custom/history");
+        let _ = std::fs::remove_dir_all(base);
     }
 
     #[test]
@@ -4754,5 +5202,25 @@ mod renderer_recovery_tests {
             delivery.exit_tombstones.len(),
             PTY_EXIT_TOMBSTONE_MAX_SESSIONS
         );
+    }
+
+    #[test]
+    fn decode_utf8_stream_handles_large_binary_chunks_without_recursion() {
+        let mut carry = Vec::new();
+        let binary = vec![0xFFu8; 65_536];
+        let decoded = super::decode_utf8_stream(&mut carry, &binary);
+        assert_eq!(decoded.chars().count(), 65_536);
+        assert!(decoded.chars().all(|ch| ch == '\u{FFFD}'));
+        assert!(carry.is_empty());
+
+        // Mixed valid UTF-8, invalid byte, and split multi-byte sequence across chunks.
+        let part1 = b"ok\xFF\xC3";
+        let part2 = b"\xA9!";
+        let first = super::decode_utf8_stream(&mut carry, part1);
+        assert_eq!(first, "ok\u{FFFD}");
+        assert_eq!(carry, b"\xC3");
+        let second = super::decode_utf8_stream(&mut carry, part2);
+        assert_eq!(second, "\u{00E9}!");
+        assert!(carry.is_empty());
     }
 }

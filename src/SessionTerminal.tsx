@@ -6,6 +6,8 @@ import { FitAddon } from "xterm-addon-fit";
 import { SearchAddon } from "@xterm/addon-search";
 import { SessionShellIntegration, type CommandBlock } from "./shellIntegration";
 import { notifyStateChange } from "./apiBridge";
+import { writeTerminalText } from "./utils/terminalOutput";
+import { isTerminalReport, OrderedInput, type InputSource } from "./utils/terminalInput";
 import { createTerminalUrlLinkProvider, terminalOsc8LinkHandler } from "./terminalLinks";
 
 export type CanvasRecoveryGeneration = string | number;
@@ -243,7 +245,11 @@ function formatInvokeError(err: unknown): string {
 
 // --- OSC 133 context menu (pure DOM, appended to document.body) ---
 
+let activeOsc133MenuCleanup: (() => void) | null = null;
+
 function dismissOsc133ContextMenu() {
+  activeOsc133MenuCleanup?.();
+  activeOsc133MenuCleanup = null;
   document.getElementById("osc133-context-menu")?.remove();
 }
 
@@ -315,14 +321,33 @@ function showOsc133ContextMenu(
   menu.style.left = `${clampedX}px`;
   menu.style.top = `${clampedY}px`;
 
-  const cleanup = () => document.removeEventListener("mousedown", onDocClick, true);
+  let attachTimer: number | null = null;
+  let cleaned = false;
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    if (attachTimer !== null) {
+      window.clearTimeout(attachTimer);
+      attachTimer = null;
+    }
+    document.removeEventListener("mousedown", onDocClick, true);
+    if (activeOsc133MenuCleanup === cleanup) {
+      activeOsc133MenuCleanup = null;
+    }
+  };
   const onDocClick = (e: MouseEvent) => {
     if (!menu.contains(e.target as Node)) {
       menu.remove();
       cleanup();
     }
   };
-  setTimeout(() => document.addEventListener("mousedown", onDocClick, true), 0);
+  activeOsc133MenuCleanup = cleanup;
+  attachTimer = window.setTimeout(() => {
+    attachTimer = null;
+    if (!cleaned) {
+      document.addEventListener("mousedown", onDocClick, true);
+    }
+  }, 0);
 }
 
 type SessionTerminalProps = {
@@ -336,6 +361,10 @@ type SessionTerminalProps = {
   onCommandChange?: (id: string, commandLine: string, source?: "osc" | "osc133" | "input") => void;
   onResize?: (id: string, size: { cols: number; rows: number }) => void;
   onUserEnter?: (id: string) => void;
+  onUserInput?: (id: string) => void;
+  onBell?: (id: string) => void;
+  onTerminalNotification?: (id: string, message: string) => void;
+  onCommandFinished?: (id: string, exitCode: number, durationMs: number | null, command: string | null) => void;
   onTransportError?: (id: string, operation: "write" | "resize", errorMessage: string) => void;
   registry: React.MutableRefObject<TerminalRegistry>;
   pendingData: React.MutableRefObject<PendingDataBuffer>;
@@ -386,6 +415,14 @@ function SessionTerminal(props: SessionTerminalProps) {
   onResizeRef.current = props.onResize;
   const onUserEnterRef = useRef(props.onUserEnter);
   onUserEnterRef.current = props.onUserEnter;
+  const onUserInputRef = useRef(props.onUserInput);
+  onUserInputRef.current = props.onUserInput;
+  const onBellRef = useRef(props.onBell);
+  onBellRef.current = props.onBell;
+  const onTerminalNotificationRef = useRef(props.onTerminalNotification);
+  onTerminalNotificationRef.current = props.onTerminalNotification;
+  const onCommandFinishedRef = useRef(props.onCommandFinished);
+  onCommandFinishedRef.current = props.onCommandFinished;
   const onTransportErrorRef = useRef(props.onTransportError);
   onTransportErrorRef.current = props.onTransportError;
   const onRegistryChangedRef = useRef(props.onRegistryChanged);
@@ -414,9 +451,16 @@ function SessionTerminal(props: SessionTerminalProps) {
     const searchAddon = new SearchAddon();
     term.loadAddon(fit);
     term.open(container);
-    const canvasAddon = new CanvasAddon();
-    canvasAddonRef.current = canvasAddon;
-    term.loadAddon(canvasAddon);
+    try {
+      const canvasAddon = new CanvasAddon();
+      canvasAddonRef.current = canvasAddon;
+      term.loadAddon(canvasAddon);
+    } catch (err) {
+      // Fall back to xterm's DOM renderer if CanvasAddon fails to initialize so
+      // registry registration, resize observer, and cleanup still complete.
+      canvasAddonRef.current = null;
+      console.warn("[terminal] CanvasAddon failed to mount; falling back to DOM renderer:", err);
+    }
     term.loadAddon(searchAddon);
     // Plain-text URLs: ⌘-click opens the app browser, ⌘⇧-click the default one.
     term.registerLinkProvider(createTerminalUrlLinkProvider(term));
@@ -426,10 +470,11 @@ function SessionTerminal(props: SessionTerminalProps) {
     const reportTransportError = (operation: "write" | "resize", err: unknown) => {
       onTransportErrorRef.current?.(props.id, operation, formatInvokeError(err));
     };
-    const writeToSession = (data: string, source: "user" | "ui" | "system") =>
+    const input = new OrderedInput((data, source) =>
       invoke("write_to_session", { id: props.id, data, source }).catch((err) => {
         reportTransportError("write", err);
-      });
+      }));
+    const writeToSession = (data: string, source: InputSource) => input.write(data, source);
     const resizeSession = (cols: number, rows: number) =>
       invoke("resize_session", { id: props.id, cols, rows }).catch((err) => {
         reportTransportError("resize", err);
@@ -733,7 +778,9 @@ function SessionTerminal(props: SessionTerminalProps) {
           i += 1;
           continue;
         }
-        buffer += ch;
+        if (buffer.length < 8192) {
+          buffer += ch;
+        }
         i += 1;
       }
 
@@ -819,6 +866,7 @@ function SessionTerminal(props: SessionTerminalProps) {
         return true;
       });
       term.onData((data) => {
+        if (!isTerminalReport(data)) onUserInputRef.current?.(props.id);
         const state = zellijAutoScrollRef.current;
         if (state.active) {
           state.active = false;
@@ -866,6 +914,7 @@ function SessionTerminal(props: SessionTerminalProps) {
       });
       term.onData((data) => {
         void writeToSession(data, "user");
+        if (!isTerminalReport(data)) onUserInputRef.current?.(props.id);
         if (data.includes("\r") || data.includes("\n")) {
           onUserEnterRef.current?.(props.id);
         }
@@ -982,6 +1031,7 @@ function SessionTerminal(props: SessionTerminalProps) {
       } catch {}
     };
 
+    let osc1337CommandSeen = false;
 	    if (term.parser) {
 	      oscDisposables.push(
 	        term.parser.registerOscHandler(7, (data) => {
@@ -1002,6 +1052,7 @@ function SessionTerminal(props: SessionTerminalProps) {
           const cmdPrefix = "Command=";
           if (data.startsWith(cmdPrefix)) {
             const cmd = data.slice(cmdPrefix.length);
+            osc1337CommandSeen = Boolean(cmd.trim());
             reportCommand(cmd, "osc");
             return true;
           }
@@ -1015,6 +1066,7 @@ function SessionTerminal(props: SessionTerminalProps) {
           const code = data.charAt(0);
           switch (code) {
             case "A":
+              osc1337CommandSeen = false;
               shellInt.handlePromptStart(term);
               disposeWorkingDeco();
               // Defer React callback out of the write pipeline
@@ -1026,17 +1078,27 @@ function SessionTerminal(props: SessionTerminalProps) {
               });
               break;
             case "B":
+              // agsh sends B on every redraw, so the text here is still being
+              // typed. Report it at C, once the shell runs it.
+              osc1337CommandSeen = false;
               shellInt.handleCommandStart(term);
-              queueMicrotask(() => {
-                const block = shellInt.pendingBlock;
-                const nextCommand =
-                  block ? shellInt.getCommandText(term, block) : commandBufferRef.current;
-                if (nextCommand?.trim()) reportCommand(nextCommand, "osc133");
-              });
               break;
             case "C": {
               shellInt.handleOutputStart(term);
               const pending = shellInt.pendingBlock;
+              // Report the command when execution actually starts (OSC 133;C)
+              // ONLY when the shell didn't already report the exact command via
+              // OSC 1337;Command= (e.g. bash emits 133;C without 1337;Command=,
+              // while zsh/nushell emit exact 1337;Command= right before 133;C).
+              if (!osc1337CommandSeen) {
+                queueMicrotask(() => {
+                  if (osc1337CommandSeen) return;
+                  const nextCommand =
+                    (pending ? shellInt.getCommandText(term, pending) : null) ||
+                    commandBufferRef.current;
+                  if (nextCommand?.trim()) reportCommand(nextCommand, "osc133");
+                });
+              }
               if (pending?.commandMarker) {
                 workingDecoBlockId = pending.id;
                 const expectedId = pending.id;
@@ -1049,26 +1111,87 @@ function SessionTerminal(props: SessionTerminalProps) {
               break;
             }
             case "D": {
+              osc1337CommandSeen = false;
               workingDecoBlockId = null;
               disposeWorkingDeco();
               const exitStr = data.length > 2 ? data.slice(2) : "0";
               const exitCode = parseInt(exitStr, 10) || 0;
               shellInt.handleCommandFinished(term, exitCode);
-              // Defer decoration creation fully outside the write pipeline
+              // Defer decoration creation and IPC serialization fully outside
+              // the synchronous xterm write/parser pipeline.
               const completed = shellInt.completedBlocks;
               if (completed.length > 0) {
                 const lastBlock = completed[completed.length - 1];
-                requestAnimationFrame(() => createExitDecoration(lastBlock));
-                // Notify MCP/API listeners of command completion
-                const serialized = shellInt.serializeBlock(term, lastBlock);
-                notifyStateChange("shell.command_complete", {
-                  sessionId: props.id,
-                  ...serialized,
+                const durationMs =
+                  lastBlock.startedAt != null && lastBlock.finishedAt != null
+                    ? Math.max(0, lastBlock.finishedAt - lastBlock.startedAt)
+                    : null;
+                requestAnimationFrame(() => {
+                  if (osc133Disposed) return;
+                  createExitDecoration(lastBlock);
+                  const serialized = shellInt.serializeBlock(term, lastBlock, {
+                    maxOutputLines: 512,
+                    maxOutputChars: 64 * 1024,
+                  });
+                  notifyStateChange("shell.command_complete", {
+                    sessionId: props.id,
+                    ...serialized,
+                  });
+                  onCommandFinishedRef.current?.(
+                    props.id,
+                    exitCode,
+                    durationMs,
+                    serialized.command || null,
+                  );
                 });
               }
               queueMicrotask(() => reportCommand("", "osc133"));
               break;
             }
+          }
+          return true;
+        }),
+      );
+
+      // Tier-2 attention signals: terminal BEL (\x07) and standard desktop
+      // notification OSCs (OSC 9 iTerm2/ConEmu, OSC 99 Kitty, OSC 777 rxvt).
+      oscDisposables.push(
+        term.onBell(() => {
+          onBellRef.current?.(props.id);
+        }),
+      );
+      oscDisposables.push(
+        term.parser.registerOscHandler(9, (data) => {
+          // OSC 9;4;... is ConEmu progress reporting — ignore progress updates.
+          if (data.startsWith("4;")) return false;
+          const msg = data.trim();
+          if (msg) {
+            queueMicrotask(() => onTerminalNotificationRef.current?.(props.id, msg));
+          }
+          return true;
+        }),
+      );
+      oscDisposables.push(
+        term.parser.registerOscHandler(777, (data) => {
+          if (!data.startsWith("notify;")) return false;
+          const rest = data.slice("notify;".length);
+          const sep = rest.indexOf(";");
+          const title = sep >= 0 ? rest.slice(0, sep).trim() : rest.trim();
+          const body = sep >= 0 ? rest.slice(sep + 1).trim() : "";
+          const msg = [title, body].filter(Boolean).join(": ");
+          if (msg) {
+            queueMicrotask(() => onTerminalNotificationRef.current?.(props.id, msg));
+          }
+          return true;
+        }),
+      );
+      oscDisposables.push(
+        term.parser.registerOscHandler(99, (data) => {
+          // Kitty notification protocol: OSC 99;<metadata>;<payload>
+          const sep = data.indexOf(";");
+          const payload = (sep >= 0 ? data.slice(sep + 1) : data).trim();
+          if (payload) {
+            queueMicrotask(() => onTerminalNotificationRef.current?.(props.id, payload));
           }
           return true;
         }),
@@ -1145,7 +1268,7 @@ function SessionTerminal(props: SessionTerminalProps) {
 	    props.registry.current.set(props.id, { term, fit, search: searchAddon, shellInt, recoverCanvas });
     onRegistryChangedRef.current?.();
 
-	    // Flush any buffered data that arrived before we were ready (but wait for renderer readiness)
+	    // Deliver pre-mount output even if the display is asleep (see 8242f35).
 	    const flushPending = () => {
 	      const term = termRef.current;
 	      if (!term) return;
@@ -1155,7 +1278,7 @@ function SessionTerminal(props: SessionTerminalProps) {
 	        return;
 	      }
 	      // xterm 5 safely queues writes before renderer init — no gate needed
-	      term.write(buffered.length === 1 ? buffered[0] : buffered.join(""));
+	      writeTerminalText(term, buffered.length === 1 ? buffered[0] : buffered.join(""));
 	      props.pendingData.current.delete(props.id);
 	    };
 	    flushPendingRef.current = flushPending;
@@ -1332,6 +1455,7 @@ function SessionTerminal(props: SessionTerminalProps) {
 	      const last = lastSizeRef.current;
 	      if (!last || last.cols !== cols || last.rows !== rows) {
 	        lastSizeRef.current = { cols, rows };
+	        onResizeRef.current?.(props.id, { cols, rows });
 	        void invoke("resize_session", { id: props.id, cols, rows }).catch((err) => {
             onTransportErrorRef.current?.(props.id, "resize", formatInvokeError(err));
           });

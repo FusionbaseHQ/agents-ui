@@ -1,3 +1,4 @@
+import { temporaryPath, type TemporaryTerminal } from "../utils/temporaryTerminals";
 import React from "react";
 import { createPortal } from "react-dom";
 import { detectProcessEffect, getProcessEffectById, type ProcessEffect } from "../processEffects";
@@ -7,6 +8,8 @@ import { Icon } from "./Icon";
 import type { ProjectModalFocus } from "./modals/ProjectModal";
 import { EmptyState, Menu, type MenuEntry } from "../ui";
 import { TAB_SYMBOLS, TabSymbolIcon, normalizeTabSymbolValue } from "../tabSymbols";
+import { useAttentionStore, type AttentionLevel } from "../stores/attention";
+import type { SessionWorktreeInfo } from "./modals/WorktreeModal";
 
 /* -------------------------------------------------------------------------- */
 /* Types (structurally compatible with App.tsx)                               */
@@ -40,6 +43,8 @@ export type SidebarProject = {
 };
 
 export type SidebarSession = {
+  temporary?: TemporaryTerminal;
+  sshReportedCwd?: string | null;
   id: string;
   name: string;
   command: string;
@@ -59,6 +64,7 @@ export type SidebarSession = {
   connectionState?: "connected" | "reconnecting" | "disconnected";
   manualReconnectAvailable?: boolean;
   sshTarget?: string | null;
+  worktree?: SessionWorktreeInfo | null;
   symbol?: string | null;
   color?: string | null;
 };
@@ -190,6 +196,8 @@ type SessionRowProps = {
   isActive: boolean;
   isHighlighted: boolean;
   isAgentWorking: boolean;
+  attentionLevel?: AttentionLevel;
+  attentionReason?: string | null;
   isRenaming: boolean;
   renameValue: string;
   onSelect: (id: string) => void;
@@ -211,6 +219,8 @@ const SessionRow = React.memo(function SessionRow({
   isActive,
   isHighlighted,
   isAgentWorking,
+  attentionLevel,
+  attentionReason,
   isRenaming,
   renameValue,
   onSelect,
@@ -226,7 +236,17 @@ const SessionRow = React.memo(function SessionRow({
   isDragging,
 }: SessionRowProps) {
   const info = sessionLaunchInfo(s);
-  const status = sessionStatus(s, isAgentWorking);
+  const baseStatus = sessionStatus(s, isAgentWorking);
+  const status =
+    baseStatus === "exited" || baseStatus === "reconnecting" || baseStatus === "disconnected"
+      ? baseStatus
+      : attentionLevel === "needs_input"
+        ? "needs-input"
+        : attentionLevel === "error"
+          ? "error"
+          : attentionLevel === "done"
+            ? "done"
+            : baseStatus;
 
   const typeClass = info.isAgent
     ? `wsSessionIcon wsSessionIconAgent chip-${info.effect?.id ?? "agent"}`
@@ -266,7 +286,14 @@ const SessionRow = React.memo(function SessionRow({
         e.preventDefault();
         onContextMenu(s.id, e.clientX, e.clientY);
       }}
-      title={[s.name, s.cwd ? shortenPathSmart(s.cwd, 52) : null].filter(Boolean).join("\n")}
+      title={[
+        s.name,
+        s.worktree ? `worktree: ${s.worktree.branch} (${s.worktree.path})` : null,
+        attentionReason ? `attention: ${attentionReason}` : null,
+        s.cwd ? shortenPathSmart(s.cwd, 52) : null,
+      ]
+        .filter(Boolean)
+        .join("\n")}
     >
       <button
         type="button"
@@ -312,6 +339,16 @@ const SessionRow = React.memo(function SessionRow({
       )}
 
       {s.pinned && !isRenaming ? <Icon name="pin" size={10} className="wsSessionPin" /> : null}
+
+      {s.worktree && !isRenaming ? (
+        <span
+          className="wsSessionWorktreePill"
+          title={`Git worktree: ${s.worktree.branch}\n${s.worktree.path}`}
+        >
+          <Icon name="git-branch" size={9} />
+          <span>{s.worktree.branch}</span>
+        </span>
+      ) : null}
 
       {status === "exited" ? (
         <span className="wsSessionMeta">exited{s.exitCode != null ? ` ${s.exitCode}` : ""}</span>
@@ -385,6 +422,8 @@ export type WorkspaceSidebarProps = {
   activeProjectId: string;
   activeSessionId: string | null;
   sessionsByProject: Map<string, SidebarSession[]>;
+  temporarySessions: SidebarSession[];
+  homeDir: string | null;
   workingSessionIds: ReadonlySet<string>;
   agentShortcuts: ProcessEffect[];
 
@@ -410,6 +449,8 @@ export type WorkspaceSidebarProps = {
   onNewTerminalWithShellForProject: (projectId: string) => void;
   onNewSshForProject: (projectId: string) => void;
   onQuickStartForProject: (projectId: string, effect: ProcessEffect) => void;
+  onNewWorktreeForProject?: (projectId: string) => void;
+  onManageWorktree?: (sessionId: string) => void;
 
   onOpenPersistentSessions: () => void;
   onOpenAgentShortcuts: () => void;
@@ -442,6 +483,8 @@ export const WorkspaceSidebar = React.memo(function WorkspaceSidebar(props: Work
     activeProjectId,
     activeSessionId,
     sessionsByProject,
+    temporarySessions,
+    homeDir,
     workingSessionIds,
     agentShortcuts,
     onSelectProject,
@@ -464,6 +507,8 @@ export const WorkspaceSidebar = React.memo(function WorkspaceSidebar(props: Work
     onNewTerminalWithShellForProject,
     onNewSshForProject,
     onQuickStartForProject,
+    onNewWorktreeForProject,
+    onManageWorktree,
     onOpenPersistentSessions,
     onOpenAgentShortcuts,
     onOpenSshManager,
@@ -482,6 +527,7 @@ export const WorkspaceSidebar = React.memo(function WorkspaceSidebar(props: Work
 
   const activeWorkspace =
     workspaces.find((w) => w.id === activeWorkspaceId) ?? workspaces[0] ?? null;
+  const attention = useAttentionStore();
 
   const [collapsedProjects, setCollapsedProjects] = React.useState<Set<string>>(loadCollapsedProjects);
   const [query, setQuery] = React.useState("");
@@ -494,6 +540,7 @@ export const WorkspaceSidebar = React.memo(function WorkspaceSidebar(props: Work
   const [deleteWsMode, setDeleteWsMode] = React.useState<"move" | "remove">("move");
   const [deleteWsTarget, setDeleteWsTarget] = React.useState<string | null>(null);
 
+  const temporaryRef = React.useRef<HTMLDivElement | null>(null);
   const treeRef = React.useRef<HTMLDivElement | null>(null);
 
   // Floating menus
@@ -558,11 +605,20 @@ export const WorkspaceSidebar = React.memo(function WorkspaceSidebar(props: Work
     });
   }, []);
 
-  // The focused project always shows its sessions: expand it whenever it
-  // becomes active (also covers selecting a session in a collapsed project).
-  React.useEffect(() => {
+  // A global jump can land in a collapsed project or outside a search
+  // result. Reveal the destination without expanding the whole sidebar.
+  React.useLayoutEffect(() => {
     if (activeProjectId) expandProject(activeProjectId);
-  }, [activeProjectId, expandProject]);
+    if (!activeSessionId || collapsed) return;
+    if (document.activeElement !== searchInputRef.current) setQuery("");
+    const frame = requestAnimationFrame(() => {
+      const row = activeProjectId
+        ? treeRef.current?.querySelector(".wsSessionItemActive")
+        : temporaryRef.current?.querySelector(".wsTemporaryRow.selected");
+      row?.scrollIntoView({ block: "nearest" });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [activeProjectId, activeSessionId, collapsed, expandProject]);
 
   // Seed the inline workspace-rename field from the (possibly just-created)
   // active workspace whenever rename mode opens. window.prompt() is a no-op in
@@ -653,6 +709,10 @@ export const WorkspaceSidebar = React.memo(function WorkspaceSidebar(props: Work
 
   /* ---- Search filtering ---- */
   const normalizedQuery = query.trim().toLowerCase();
+  const filteredTemporary = React.useMemo(() => temporarySessions.filter((session) =>
+    !normalizedQuery || ["Temporary", session.name, session.sshTarget ? "SSH" : "local", temporaryPath(session)]
+      .some((value) => value.toLowerCase().includes(normalizedQuery)),
+  ), [temporarySessions, normalizedQuery]);
   const filtered = React.useMemo(() => {
     if (!normalizedQuery) {
       return projects.map((p) => ({ project: p, sessions: sessionsByProject.get(p.id) ?? [] }));
@@ -677,7 +737,7 @@ export const WorkspaceSidebar = React.memo(function WorkspaceSidebar(props: Work
   /* ---- Keyboard quick-switch (type → arrow → Enter to jump) ---- */
   type NavItem = { kind: "project" | "session"; id: string };
   const navItems = React.useMemo<NavItem[]>(() => {
-    const items: NavItem[] = [];
+    const items: NavItem[] = filteredTemporary.map(({ id }) => ({ kind: "session", id }));
     for (const { project, sessions } of filtered) {
       items.push({ kind: "project", id: project.id });
       // Only expanded projects expose their sessions to keyboard nav (search
@@ -687,7 +747,7 @@ export const WorkspaceSidebar = React.memo(function WorkspaceSidebar(props: Work
       }
     }
     return items;
-  }, [filtered, collapsedProjects, normalizedQuery]);
+  }, [filteredTemporary, filtered, collapsedProjects, normalizedQuery]);
 
   const highlightedItem = highlightIndex >= 0 ? navItems[highlightIndex] ?? null : null;
 
@@ -706,7 +766,7 @@ export const WorkspaceSidebar = React.memo(function WorkspaceSidebar(props: Work
   // Keep the highlighted row scrolled into view.
   React.useEffect(() => {
     if (highlightIndex < 0) return;
-    const el = treeRef.current?.querySelector(".wsNavHighlight");
+    const el = temporaryRef.current?.querySelector(".wsNavHighlight") ?? treeRef.current?.querySelector(".wsNavHighlight");
     el?.scrollIntoView({ block: "nearest" });
   }, [highlightIndex]);
 
@@ -758,10 +818,35 @@ export const WorkspaceSidebar = React.memo(function WorkspaceSidebar(props: Work
     setCollapsedProjects(new Set());
   }, []);
 
+  const activeDragStopRef = React.useRef<(() => void) | null>(null);
+
+  React.useEffect(() => {
+    return () => {
+      activeDragStopRef.current?.();
+      activeDragStopRef.current = null;
+    };
+  }, []);
+
+  React.useEffect(() => {
+    if (collapsed) {
+      activeDragStopRef.current?.();
+      activeDragStopRef.current = null;
+    }
+  }, [collapsed]);
+
+  const handleSessionContextMenu = React.useCallback((id: string, x: number, y: number) => {
+    setSessMenu({ sessionId: id, x, y });
+  }, []);
+
+  const handleSessionStyle = React.useCallback((id: string, x: number, y: number) => {
+    setPicker({ kind: "session", id, mode: "color", x, y });
+  }, []);
+
   /* ---- Drag: sessions (within a project) ---- */
   const handleSessionDragStart = React.useCallback(
     (e: React.PointerEvent<HTMLButtonElement>, sessionId: string) => {
       if (e.button !== 0) return;
+      activeDragStopRef.current?.();
       const pointerId = e.pointerId;
       const handle = e.currentTarget;
       const startX = e.clientX;
@@ -769,12 +854,16 @@ export const WorkspaceSidebar = React.memo(function WorkspaceSidebar(props: Work
       const sourceProjectId =
         handle.closest<HTMLElement>(".wsSessionItem")?.dataset.projectId ?? null;
       let dragging = false;
+      let stopped = false;
       let lastTargetId: string | null = null;
       let lastPosition: "before" | "after" | null = null;
       const prevCursor = document.body.style.cursor;
       const prevSelect = document.body.style.userSelect;
 
       const stop = () => {
+        if (stopped) return;
+        stopped = true;
+        if (activeDragStopRef.current === stop) activeDragStopRef.current = null;
         document.removeEventListener("pointermove", onMove);
         document.removeEventListener("pointerup", onUp);
         document.removeEventListener("pointercancel", onUp);
@@ -803,20 +892,28 @@ export const WorkspaceSidebar = React.memo(function WorkspaceSidebar(props: Work
         const el = document.elementFromPoint(x, y) as HTMLElement | null;
         const item = el?.closest<HTMLElement>(".wsSessionItem") ?? null;
         if (!item || item.dataset.projectId !== sourceProjectId) {
-          setSessionDrop(null);
+          if (lastTargetId !== null) {
+            lastTargetId = null;
+            lastPosition = null;
+            setSessionDrop((prev) => (prev === null ? prev : null));
+          }
           return;
         }
         const targetId = item.dataset.sessionId ?? null;
         if (!targetId || targetId === sessionId) {
-          setSessionDrop(null);
+          if (lastTargetId !== null) {
+            lastTargetId = null;
+            lastPosition = null;
+            setSessionDrop((prev) => (prev === null ? prev : null));
+          }
           return;
         }
         const rect = item.getBoundingClientRect();
         const position: "before" | "after" = y < rect.top + rect.height / 2 ? "before" : "after";
-        setSessionDrop({ sessionId: targetId, position });
         if (lastTargetId === targetId && lastPosition === position) return;
         lastTargetId = targetId;
         lastPosition = position;
+        setSessionDrop({ sessionId: targetId, position });
         onReorderSession(sessionId, targetId, position);
       };
 
@@ -832,6 +929,7 @@ export const WorkspaceSidebar = React.memo(function WorkspaceSidebar(props: Work
       } catch {
         // ignore
       }
+      activeDragStopRef.current = stop;
       document.addEventListener("pointermove", onMove);
       document.addEventListener("pointerup", onUp);
       document.addEventListener("pointercancel", onUp);
@@ -843,17 +941,22 @@ export const WorkspaceSidebar = React.memo(function WorkspaceSidebar(props: Work
   const handleProjectDragStart = React.useCallback(
     (e: React.PointerEvent<HTMLButtonElement>, projectId: string) => {
       if (e.button !== 0) return;
+      activeDragStopRef.current?.();
       const pointerId = e.pointerId;
       const handle = e.currentTarget;
       const startX = e.clientX;
       const startY = e.clientY;
       let dragging = false;
+      let stopped = false;
       let lastTargetId: string | null = null;
       let lastPosition: "before" | "after" | null = null;
       const prevCursor = document.body.style.cursor;
       const prevSelect = document.body.style.userSelect;
 
       const stop = () => {
+        if (stopped) return;
+        stopped = true;
+        if (activeDragStopRef.current === stop) activeDragStopRef.current = null;
         document.removeEventListener("pointermove", onMove);
         document.removeEventListener("pointerup", onUp);
         document.removeEventListener("pointercancel", onUp);
@@ -882,20 +985,28 @@ export const WorkspaceSidebar = React.memo(function WorkspaceSidebar(props: Work
         const el = document.elementFromPoint(x, y) as HTMLElement | null;
         const group = el?.closest<HTMLElement>(".wsProjectGroup") ?? null;
         if (!group) {
-          setProjectDrop(null);
+          if (lastTargetId !== null) {
+            lastTargetId = null;
+            lastPosition = null;
+            setProjectDrop((prev) => (prev === null ? prev : null));
+          }
           return;
         }
         const targetId = group.dataset.projectId ?? null;
         if (!targetId || targetId === projectId) {
-          setProjectDrop(null);
+          if (lastTargetId !== null) {
+            lastTargetId = null;
+            lastPosition = null;
+            setProjectDrop((prev) => (prev === null ? prev : null));
+          }
           return;
         }
         const rect = group.getBoundingClientRect();
         const position: "before" | "after" = y < rect.top + rect.height / 2 ? "before" : "after";
-        setProjectDrop({ projectId: targetId, position });
         if (lastTargetId === targetId && lastPosition === position) return;
         lastTargetId = targetId;
         lastPosition = position;
+        setProjectDrop({ projectId: targetId, position });
         onMoveProject(projectId, targetId, position);
       };
 
@@ -911,6 +1022,7 @@ export const WorkspaceSidebar = React.memo(function WorkspaceSidebar(props: Work
       } catch {
         // ignore
       }
+      activeDragStopRef.current = stop;
       document.addEventListener("pointermove", onMove);
       document.addEventListener("pointerup", onUp);
       document.addEventListener("pointercancel", onUp);
@@ -1089,6 +1201,45 @@ export const WorkspaceSidebar = React.memo(function WorkspaceSidebar(props: Work
         </button>
       </div>
 
+      {filteredTemporary.length > 0 && (
+        <section className="wsTemporarySection" aria-label="Temporary terminals">
+          <div className="wsTemporaryHeading" title="Until closed or the app quits">
+            <Icon name="temporary" size={14} /> Temporary
+          </div>
+          <div className="wsTemporaryList" ref={temporaryRef}>
+            {filteredTemporary.map((session) => {
+              const { id, name, sshTarget } = session;
+              const selected = id === activeSessionId;
+              const path = temporaryPath(session, homeDir);
+              const folder = path.split("/").filter(Boolean).pop() || path;
+              const alert = attention.bySession.get(id);
+              const status = alert?.level === "needs_input" ? "needs-input" : alert?.level
+                ?? sessionStatus(session, workingSessionIds.has(id));
+              return (
+                <div key={id} className={`wsTemporaryRow${selected ? " selected" : ""}${highlightedItem?.id === id ? " wsNavHighlight" : ""}`}>
+                  <button type="button" className="wsTemporarySelect" aria-current={selected || undefined}
+                    title={[name, path, alert?.reason].filter(Boolean).join(" · ")}
+                    onClick={() => onSelectSession(id)}>
+                    <Icon name={sshTarget ? "server" : "laptop"} className={sshTarget ? "wsSessionIconSsh" : undefined} size={14} />
+                    <span>{name}</span>
+                    {status !== "idle" && <span className={`wsStatusDot wsStatusDot-${status}`} title={status} />}
+                    <small>{folder}</small>
+                  </button>
+                  {session.manualReconnectAvailable && (
+                    <button type="button" onClick={() => onReconnectSession(id)} aria-label={`Reconnect ${name}`} title="Reconnect">
+                      <Icon name="refresh" size={12} />
+                    </button>
+                  )}
+                  <button type="button" onClick={() => onCloseSession(id)} aria-label={`Close temporary terminal ${name}`} title="Close terminal">
+                    <Icon name="close" size={12} />
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
       {/* PROJECTS section header */}
       <div className="wsSectionHeader">
         <span className="wsSectionTitle">PROJECTS</span>
@@ -1123,7 +1274,7 @@ export const WorkspaceSidebar = React.memo(function WorkspaceSidebar(props: Work
       <div className="wsTree" ref={treeRef} role="tree" aria-label="Projects and sessions">
         {filtered.length === 0 ? (
           normalizedQuery ? (
-            <div className="wsEmpty">No matches.</div>
+            filteredTemporary.length ? null : <div className="wsEmpty">No matches.</div>
           ) : (
             <EmptyState
               compact
@@ -1140,6 +1291,17 @@ export const WorkspaceSidebar = React.memo(function WorkspaceSidebar(props: Work
               (n, s) => n + (workingSessionIds.has(s.id) && !s.exited && !s.closing ? 1 : 0),
               0,
             );
+            let projNeedsInput = 0;
+            let projError = 0;
+            let projDone = 0;
+            for (const s of sessions) {
+              const att = attention.bySession.get(s.id);
+              if (!att) continue;
+              if (att.level === "needs_input") projNeedsInput += 1;
+              else if (att.level === "error") projError += 1;
+              else if (att.level === "done") projDone += 1;
+            }
+            const projUrgent = projNeedsInput + projError;
             const hasActivity = sessions.some(
               (s) => sessionStatus(s, workingSessionIds.has(s.id)) !== "idle" && !s.exited && !s.closing,
             );
@@ -1235,6 +1397,26 @@ export const WorkspaceSidebar = React.memo(function WorkspaceSidebar(props: Work
                     {p.sshTarget ? <span className="wsProjectSshBadge">SSH</span> : null}
                   </button>
                   <div className="wsProjectActions" onClick={(e) => e.stopPropagation()}>
+                    {projUrgent > 0 ? (
+                      <span
+                        className={`wsProjectAttention ${projNeedsInput > 0 ? "wsProjectAttentionWaiting" : "wsProjectAttentionError"}`}
+                        title={
+                          projNeedsInput > 0
+                            ? `${projNeedsInput} waiting for input`
+                            : `${projError} error`
+                        }
+                      >
+                        <span
+                          className={`wsStatusDot ${projNeedsInput > 0 ? "wsStatusDot-needs-input" : "wsStatusDot-error"}`}
+                        />
+                        {projUrgent}
+                      </span>
+                    ) : projDone > 0 && !isExpanded ? (
+                      <span className="wsProjectAttention wsProjectAttentionDone" title={`${projDone} finished`}>
+                        <span className="wsStatusDot wsStatusDot-done" />
+                        {projDone}
+                      </span>
+                    ) : null}
                     {workingCount > 0 ? (
                       <span className="wsProjectWorking" title={`${workingCount} working`}>
                         <span className="wsStatusDot wsStatusDot-working" />
@@ -1308,13 +1490,15 @@ export const WorkspaceSidebar = React.memo(function WorkspaceSidebar(props: Work
                           isActive={s.id === activeSessionId}
                           isHighlighted={highlightedItem?.kind === "session" && highlightedItem.id === s.id}
                           isAgentWorking={workingSessionIds.has(s.id)}
+                          attentionLevel={attention.bySession.get(s.id)?.level}
+                          attentionReason={attention.bySession.get(s.id)?.reason ?? null}
                           isRenaming={renaming?.kind === "session" && renaming.id === s.id}
                           renameValue={renaming?.kind === "session" && renaming.id === s.id ? renameValue : ""}
                           onSelect={onSelectSession}
                           onClose={onCloseSession}
                           onReconnect={onReconnectSession}
-                          onContextMenu={(id, x, y) => setSessMenu({ sessionId: id, x, y })}
-                          onStyle={(id, x, y) => setPicker({ kind: "session", id, mode: "color", x, y })}
+                          onContextMenu={handleSessionContextMenu}
+                          onStyle={handleSessionStyle}
                           onDragStart={handleSessionDragStart}
                           onRenameChange={setRenameValue}
                           onRenameSubmit={submitRename}
@@ -1576,6 +1760,20 @@ export const WorkspaceSidebar = React.memo(function WorkspaceSidebar(props: Work
               ),
               onSelect: () => onNewSshForProject(newMenu.projectId),
             },
+            ...(onNewWorktreeForProject && !projects.find((p) => p.id === newMenu.projectId)?.sshTarget?.trim()
+              ? [
+                  { type: "separator" as const },
+                  {
+                    label: "New in Git worktree…",
+                    icon: (
+                      <span className="wsMenuIcon wsSessionIconWorktree">
+                        <Icon name="git-branch" size={13} />
+                      </span>
+                    ),
+                    onSelect: () => onNewWorktreeForProject(newMenu.projectId),
+                  },
+                ]
+              : []),
           ]}
         />
       )}
@@ -1675,7 +1873,7 @@ export const WorkspaceSidebar = React.memo(function WorkspaceSidebar(props: Work
                 ]
               : []),
             { type: "separator" },
-            ...(!splitPane && contextSession.id !== activeSessionId
+            ...(!splitPane && activeProjectId && contextSession.id !== activeSessionId
               ? [
                   {
                     label: "Split right",
@@ -1690,6 +1888,15 @@ export const WorkspaceSidebar = React.memo(function WorkspaceSidebar(props: Work
             ...(splitPane &&
             (contextSession.id === activeSessionId || contextSession.id === splitPane.secondaryId)
               ? [{ label: "Unsplit", onSelect: () => onUnsplit() }]
+              : []),
+            ...(contextSession.worktree && onManageWorktree
+              ? [
+                  { type: "separator" as const },
+                  {
+                    label: `Manage worktree (${contextSession.worktree.branch})…`,
+                    onSelect: () => onManageWorktree(contextSession.id),
+                  },
+                ]
               : []),
             { type: "separator" },
             {
@@ -1807,9 +2014,16 @@ export const WorkspaceSidebar = React.memo(function WorkspaceSidebar(props: Work
           <div className="agentInstructionBackdrop" onClick={() => setAgentModalOpen(false)}>
             <div
               className="agentInstructionModal"
+              role="dialog"
+              aria-modal="true"
+              aria-label="Agent Actions"
               onClick={(e) => e.stopPropagation()}
               onKeyDown={(e) => {
-                if (e.key === "Escape") setAgentModalOpen(false);
+                if (e.key === "Escape") {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setAgentModalOpen(false);
+                }
               }}
             >
               <div className="agentInstructionTitle">Agent Actions</div>
@@ -1853,9 +2067,16 @@ export const WorkspaceSidebar = React.memo(function WorkspaceSidebar(props: Work
                   className="agentInstructionInput"
                   type="text"
                   placeholder="Or type a custom instruction…"
+                  aria-label="Custom agent instruction"
                   value={agentCustomInstruction}
                   onChange={(e) => setAgentCustomInstruction(e.target.value)}
                   onKeyDown={(e) => {
+                    if (e.key === "Escape") {
+                      e.preventDefault();
+                      e.stopPropagation();
+                      setAgentModalOpen(false);
+                      return;
+                    }
                     if (e.key === "Enter" && agentCustomInstruction.trim()) {
                       setAgentModalOpen(false);
                       onAgentInstruction(agentCustomInstruction.trim());
@@ -1908,35 +2129,38 @@ export const WorkspaceSidebar = React.memo(function WorkspaceSidebar(props: Work
                     Choose what happens to {projects.length === 1 ? "it" : "them"}:
                   </div>
                   <div className="wsConfirmOptions" role="radiogroup" aria-label="What to do with projects">
-                    <button
-                      type="button"
-                      role="radio"
-                      aria-checked={deleteWsMode === "move"}
-                      className={`wsConfirmOption ${deleteWsMode === "move" ? "wsConfirmOptionActive" : ""}`}
-                      onClick={() => setDeleteWsMode("move")}
-                    >
-                      <span className="wsConfirmRadio" aria-hidden="true" />
-                      <span className="wsConfirmOptionBody">
-                        <span className="wsConfirmOptionLabel">Move projects to another workspace</span>
-                        <span className="wsConfirmOptionHint">Keeps the projects and their sessions.</span>
-                        {deleteWsMode === "move" ? (
-                          <select
-                            className="wsConfirmSelect"
-                            value={deleteWsTarget ?? ""}
-                            onChange={(e) => setDeleteWsTarget(e.target.value)}
-                            onClick={(e) => e.stopPropagation()}
-                          >
-                            {workspaces
-                              .filter((w) => w.id !== activeWorkspace.id)
-                              .map((w) => (
-                                <option key={w.id} value={w.id}>
-                                  {w.name}
-                                </option>
-                              ))}
-                          </select>
-                        ) : null}
-                      </span>
-                    </button>
+                    <div className={`wsConfirmOption ${deleteWsMode === "move" ? "wsConfirmOptionActive" : ""}`}>
+                      <button
+                        type="button"
+                        role="radio"
+                        aria-checked={deleteWsMode === "move"}
+                        className="wsConfirmOptionTrigger"
+                        style={{ display: "flex", alignItems: "flex-start", gap: "10px", background: "none", border: 0, padding: 0, width: "100%", textAlign: "left", color: "inherit", font: "inherit", cursor: "pointer" }}
+                        onClick={() => setDeleteWsMode("move")}
+                      >
+                        <span className="wsConfirmRadio" aria-hidden="true" />
+                        <span className="wsConfirmOptionBody">
+                          <span className="wsConfirmOptionLabel">Move projects to another workspace</span>
+                          <span className="wsConfirmOptionHint">Keeps the projects and their sessions.</span>
+                        </span>
+                      </button>
+                      {deleteWsMode === "move" ? (
+                        <select
+                          className="wsConfirmSelect"
+                          aria-label="Destination workspace"
+                          value={deleteWsTarget ?? ""}
+                          onChange={(e) => setDeleteWsTarget(e.target.value)}
+                        >
+                          {workspaces
+                            .filter((w) => w.id !== activeWorkspace.id)
+                            .map((w) => (
+                              <option key={w.id} value={w.id}>
+                                {w.name}
+                              </option>
+                            ))}
+                        </select>
+                      ) : null}
+                    </div>
                     <button
                       type="button"
                       role="radio"

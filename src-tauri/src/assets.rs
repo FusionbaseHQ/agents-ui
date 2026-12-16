@@ -762,6 +762,9 @@ pub fn apply_text_assets(
     assets: Vec<TextAssetInput>,
     overwrite: bool,
 ) -> Result<Vec<String>, String> {
+    if assets.iter().any(|asset| crate::secure::is_probably_encrypted_value(&asset.content)) {
+        return Err("Unlock encrypted assets before applying them".into());
+    }
     let base_dir = expand_home(&base_dir);
     if base_dir.as_os_str().is_empty() {
         return Err("missing base directory".to_string());
@@ -847,6 +850,15 @@ mod tests {
             staging_files.is_empty(),
             "staging files were not cleaned up: {staging_files:?}"
         );
+    }
+
+    #[test]
+    fn encrypted_template_is_rejected_before_touching_the_project() {
+        let result = apply_text_assets(String::new(), vec![TextAssetInput {
+            relative_path: "instructions.md".into(),
+            content: format!("enc:v1:{}", "A".repeat(40)),
+        }], false);
+        assert!(result.unwrap_err().contains("Unlock encrypted assets"));
     }
 
     #[test]

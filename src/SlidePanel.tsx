@@ -30,19 +30,36 @@ export function SlidePanel({
     setIsResizing(true);
   }, []);
 
+  const widthRef = useRef(width);
+  widthRef.current = width;
+  const onWidthChangeRef = useRef(onWidthChange);
+  onWidthChangeRef.current = onWidthChange;
+
   useEffect(() => {
     if (!isResizing) return;
 
+    const panel = panelRef.current;
+    // Measure rightEdge once at drag start to avoid forcing layout reflow on
+    // every mousemove pixel, and mutate the element width directly so App does
+    // not re-render at 60-120Hz while dragging.
+    const rightEdge = panel?.getBoundingClientRect().right ?? window.innerWidth;
+    let latestWidth = widthRef.current;
+
     const handleMouseMove = (e: MouseEvent) => {
-      const panel = panelRef.current;
-      const rightEdge = panel?.getBoundingClientRect().right ?? window.innerWidth;
       const newWidth = rightEdge - e.clientX;
       const clampedWidth = Math.min(MAX_WIDTH, Math.max(MIN_WIDTH, newWidth));
-      onWidthChange(clampedWidth);
+      if (clampedWidth === latestWidth) return;
+      latestWidth = clampedWidth;
+      if (panelRef.current) {
+        panelRef.current.style.width = `${clampedWidth}px`;
+      }
     };
 
     const handleMouseUp = () => {
       setIsResizing(false);
+      if (latestWidth !== widthRef.current) {
+        onWidthChangeRef.current(latestWidth);
+      }
     };
 
     document.addEventListener("mousemove", handleMouseMove);
@@ -52,7 +69,7 @@ export function SlidePanel({
       document.removeEventListener("mousemove", handleMouseMove);
       document.removeEventListener("mouseup", handleMouseUp);
     };
-  }, [isResizing, onWidthChange]);
+  }, [isResizing]);
 
   if (!isOpen) return null;
 

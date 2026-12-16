@@ -261,7 +261,7 @@ mod imp {
     use std::io::Write;
     use std::panic::AssertUnwindSafe;
     use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-    use std::sync::{mpsc, Arc, Mutex, OnceLock};
+    use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock};
     use std::time::{Duration, Instant};
     use tauri::{AppHandle, Emitter, Manager, Webview};
 
@@ -309,6 +309,35 @@ mod imp {
     static CLOCK_ORIGIN: OnceLock<Instant> = OnceLock::new();
     static DIAGNOSTIC_LINES: AtomicUsize = AtomicUsize::new(0);
     static CONTENT_RELOADS: Mutex<Option<HashMap<String, ContentReloadState>>> = Mutex::new(None);
+    static TOPOLOGY_WAIT_LOCK: OnceLock<(Mutex<u64>, Condvar)> = OnceLock::new();
+
+    fn topology_wait_pair() -> &'static (Mutex<u64>, Condvar) {
+        TOPOLOGY_WAIT_LOCK.get_or_init(|| (Mutex::new(0), Condvar::new()))
+    }
+
+    fn current_topology_wait_seq() -> u64 {
+        let (lock, _) = topology_wait_pair();
+        *lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn notify_topology_waiters() {
+        let (lock, cv) = topology_wait_pair();
+        let mut seq = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        *seq = seq.wrapping_add(1);
+        cv.notify_all();
+    }
+
+    fn wait_for_topology_signal_since(observed_seq: u64, timeout: Duration) {
+        if timeout.is_zero() {
+            return;
+        }
+        let (lock, cv) = topology_wait_pair();
+        let guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if *guard != observed_seq {
+            return;
+        }
+        let _ = cv.wait_timeout_while(guard, timeout, |seq| *seq == observed_seq);
+    }
 
     const CONTENT_RELOAD_WINDOW_MS: u64 = 60_000;
     const CONTENT_RELOAD_BACKOFF_MS: [u64; 4] = [100, 500, 2_000, 5_000];
@@ -380,6 +409,7 @@ mod imp {
             .fetch_add(1, Ordering::AcqRel)
             .wrapping_add(1)
             .max(1);
+        notify_topology_waiters();
         diagnostic("topology-signal", None, source, &format!("epoch={epoch}"));
         epoch
     }
@@ -445,12 +475,13 @@ mod imp {
     fn wait_for_stable_topology(generation: u64, source: &str) -> CoveredEpochs {
         let mut last_wait_log = monotonic_ms();
         loop {
+            let wait_seq = current_topology_wait_seq();
             let epoch = TOPOLOGY_EPOCH.load(Ordering::Acquire);
             if native_view_operations_allowed() {
                 // Close the read/check race: a notification immediately after
                 // the first check must extend the quiet window, not overlap a
                 // native view mutation.
-                std::thread::sleep(TOPOLOGY_POLL_INTERVAL);
+                wait_for_topology_signal_since(wait_seq, TOPOLOGY_POLL_INTERVAL);
                 if epoch == TOPOLOGY_EPOCH.load(Ordering::Acquire)
                     && native_view_operations_allowed()
                 {
@@ -480,7 +511,21 @@ mod imp {
                 );
                 last_wait_log = now;
             }
-            std::thread::sleep(TOPOLOGY_POLL_INTERVAL);
+            // Wait event-driven on the topology Condvar instead of polling
+            // CoreGraphics every 75ms for the entire duration of display sleep.
+            // Any wake/screen notification signals the Condvar immediately, and
+            // the coarse timeout acts as a backstop if a notification is missed.
+            let sleep_duration = if main_display_asleep() {
+                FALLBACK_POLL_INTERVAL
+            } else {
+                let quiet_ms = TOPOLOGY_QUIET_PERIOD.as_millis() as u64;
+                let last_signal_ms = LAST_TOPOLOGY_SIGNAL_MS.load(Ordering::Acquire);
+                let elapsed_ms = now.saturating_sub(last_signal_ms);
+                let remaining_ms = quiet_ms.saturating_sub(elapsed_ms);
+                Duration::from_millis(remaining_ms)
+                    .clamp(TOPOLOGY_POLL_INTERVAL, TOPOLOGY_QUIET_PERIOD)
+            };
+            wait_for_topology_signal_since(wait_seq, sleep_duration);
         }
     }
 
@@ -927,6 +972,7 @@ mod imp {
     fn wait_while_content_unavailable(duration: Duration) -> bool {
         let deadline = Instant::now() + duration;
         loop {
+            let wait_seq = current_topology_wait_seq();
             if !MAIN_WEB_CONTENT_UNAVAILABLE.load(Ordering::Acquire) {
                 return false;
             }
@@ -934,11 +980,7 @@ mod imp {
             if now >= deadline {
                 return true;
             }
-            std::thread::sleep(
-                deadline
-                    .saturating_duration_since(now)
-                    .min(TOPOLOGY_POLL_INTERVAL),
-            );
+            wait_for_topology_signal_since(wait_seq, deadline.saturating_duration_since(now));
         }
     }
 
@@ -952,10 +994,19 @@ mod imp {
             if !wait_while_content_unavailable(delay) {
                 continue;
             }
-            while MAIN_WEB_CONTENT_UNAVAILABLE.load(Ordering::Acquire)
-                && !native_view_operations_allowed()
-            {
-                std::thread::sleep(TOPOLOGY_POLL_INTERVAL);
+            loop {
+                let wait_seq = current_topology_wait_seq();
+                if !MAIN_WEB_CONTENT_UNAVAILABLE.load(Ordering::Acquire)
+                    || native_view_operations_allowed()
+                {
+                    break;
+                }
+                let sleep_duration = if main_display_asleep() {
+                    FALLBACK_POLL_INTERVAL
+                } else {
+                    TOPOLOGY_POLL_INTERVAL
+                };
+                wait_for_topology_signal_since(wait_seq, sleep_duration);
             }
             if !MAIN_WEB_CONTENT_UNAVAILABLE.load(Ordering::Acquire) {
                 continue;
@@ -1029,6 +1080,7 @@ mod imp {
 
     pub fn renderer_listener_ready() {
         if MAIN_WEB_CONTENT_UNAVAILABLE.swap(false, Ordering::AcqRel) {
+            notify_topology_waiters();
             diagnostic(
                 "web-content-listener-ready",
                 None,

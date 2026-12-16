@@ -47,15 +47,26 @@ DMG_DIR="$ROOT/src-tauri/target/release/bundle/dmg"
 
 # --- 1) build (Tauri signs + notarizes + staples the app, signs the dmg) -----
 if [ "$SKIP_BUILD" -eq 0 ]; then
+  if [ -n "$(git status --porcelain)" ]; then
+    echo "x working tree has uncommitted changes; commit first so the build is traceable" >&2
+    exit 1
+  fi
+  echo "> source: $(git rev-parse HEAD)"
+  node scripts/check-filesystem-input-policy.mjs
+  node scripts/check-jsx-text-escapes.mjs
+  node scripts/check-path-display-graphemes.mjs
+  node scripts/check-release-workflows.mjs
+  node scripts/check-display-recovery.mjs
+  BUILD_STARTED="$(date +%s)"
   if [ -n "${BUILD_NUMBER:-}" ]; then
     case "$BUILD_NUMBER" in
       ''|*[!0-9]*) echo "x BUILD_NUMBER must be a positive integer" >&2; exit 1 ;;
     esac
-    echo "> npm run tauri build  (v$VERSION, build $BUILD_NUMBER)"
-    npm run tauri build -- --config "{\"bundle\":{\"macOS\":{\"bundleVersion\":\"$BUILD_NUMBER\"}}}"
+    echo "> Building v$VERSION, build $BUILD_NUMBER"
+    bash scripts/build-macos.sh --config "{\"bundle\":{\"macOS\":{\"bundleVersion\":\"$BUILD_NUMBER\"}}}"
   else
-    echo "> npm run tauri build  (v$VERSION)"
-    npm run tauri build
+    echo "> Building v$VERSION"
+    bash scripts/build-macos.sh
   fi
 else
   echo "> --skip-build: notarizing the existing dmg"
@@ -65,12 +76,39 @@ fi
 shopt -s nullglob
 DMGS=( "$DMG_DIR/Agents UI_${VERSION}_"*.dmg )
 shopt -u nullglob
-if [ "${#DMGS[@]}" -eq 0 ]; then
-  echo "x no dmg matching 'Agents UI_${VERSION}_*.dmg' in $DMG_DIR" >&2
+if [ "${#DMGS[@]}" -ne 1 ]; then
+  echo "Expected exactly one v$VERSION disk image. Found ${#DMGS[@]}. Use a separate output directory per architecture." >&2
   exit 1
 fi
 DMG="${DMGS[0]}"
+if [ "$SKIP_BUILD" -eq 0 ] && [ "$(stat -f %m "$DMG")" -lt "$BUILD_STARTED" ]; then
+  echo "The matching dmg predates this build. Refusing to notarize it." >&2
+  exit 1
+fi
 echo "> dmg: $DMG"
+codesign --verify --strict --verbose=2 "$DMG"
+
+# Check the actual image before submitting it, including on --skip-build.
+(
+  MOUNT="$(mktemp -d)"
+  cleanup_mount() {
+    hdiutil detach "$MOUNT" >/dev/null 2>&1 || true
+    rmdir "$MOUNT" 2>/dev/null || true
+  }
+  trap cleanup_mount EXIT
+  hdiutil attach -nobrowse -readonly -mountpoint "$MOUNT" "$DMG" >/dev/null
+  APP="$MOUNT/Agents UI.app"
+  node scripts/check-macos-paths.mjs "$APP"
+  codesign --verify --deep --strict --verbose=2 "$APP"
+  if ! cmp -s "$ROOT/src-tauri/icons/icon.icns" "$APP/Contents/Resources/icon.icns"; then
+    echo "The signed app is missing the expected Agents UI icon." >&2
+    exit 1
+  fi
+  spctl -a -vvv -t execute "$APP"
+  xcrun stapler validate "$APP"
+  echo "> SHA-256 of bundled tools"
+  shasum -a 256 "$APP/Contents/MacOS/"{agsh,nu,zellij}
+)
 
 # --- 2) pick notarization credentials ---------------------------------------
 NOTARY_ARGS=()
@@ -109,6 +147,6 @@ echo "> verifying..."
 xcrun stapler validate "$DMG"
 spctl -a -vvv -t open --context context:primary-signature "$DMG"
 
-echo
-echo "OK  Release ready — notarized + stapled:"
-echo "    $DMG"
+echo "> SHA-256 of notarized disk image"
+shasum -a 256 "$DMG"
+echo "OK  Verified the signed app and disk image"

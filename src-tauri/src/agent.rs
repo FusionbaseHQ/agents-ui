@@ -8,9 +8,9 @@ use std::sync::{
 use tauri::Emitter;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
-use tokio::sync::Mutex;
+use std::sync::Mutex;
 
-const DEFAULT_CODEX_MODEL: &str = "gpt-5.6-sol";
+const DEFAULT_CODEX_MODEL: &str = "gpt-6.2-sol";
 const MCP_CONFIG_FILE_NAME: &str = "mcp-config.json";
 static NEXT_MCP_CONFIG_STAGE: AtomicU64 = AtomicU64::new(1);
 
@@ -71,15 +71,103 @@ fn path_to_utf8<'a>(path: &'a std::path::Path, context: &str) -> Result<&'a str,
         .ok_or_else(|| format!("{context} is not valid UTF-8"))
 }
 
-/// Tracks running agent processes by run_id.
-pub struct AgentState {
-    running: Arc<Mutex<HashMap<String, tokio::process::Child>>>,
+enum AgentRun {
+    Preparing,
+    Running(tokio::process::Child),
+    Cancelled,
 }
 
-impl Default for AgentState {
-    fn default() -> Self {
-        Self {
-            running: Arc::new(Mutex::new(HashMap::new())),
+#[derive(Default, Clone)]
+pub struct AgentState {
+    runs: Arc<Mutex<HashMap<String, AgentRun>>>,
+}
+
+// Reserve the ID before any asynchronous work. Keep it reserved until the
+// waiter finishes so a late completion cannot belong to another child.
+struct RunReservation {
+    state: AgentState,
+    id: String,
+}
+
+impl AgentState {
+    fn reserve(&self, id: &str) -> Result<RunReservation, String> {
+        let mut runs = self.runs.lock().unwrap_or_else(|e| e.into_inner());
+        if runs.contains_key(id) {
+            return Err("Agent run ID is already in use".into());
+        }
+        runs.insert(id.to_owned(), AgentRun::Preparing);
+        Ok(RunReservation { state: self.clone(), id: id.to_owned() })
+    }
+
+    fn cancel(&self, id: &str) -> Option<tokio::process::Child> {
+        let mut runs = self.runs.lock().unwrap_or_else(|e| e.into_inner());
+        let run = runs.get_mut(id)?;
+        match std::mem::replace(run, AgentRun::Cancelled) {
+            AgentRun::Running(child) => Some(child),
+            _ => None,
+        }
+    }
+}
+
+impl RunReservation {
+    fn spawn(
+        &self,
+        command: &mut Command,
+    ) -> Result<(tokio::process::ChildStdout, tokio::process::ChildStderr), String> {
+        let mut runs = self.state.runs.lock().unwrap_or_else(|e| e.into_inner());
+        // Check and publish the handle atomically with respect to Stop and quit.
+        let Some(run @ AgentRun::Preparing) = runs.get_mut(&self.id) else {
+            return Err("Agent start cancelled".into());
+        };
+        let mut child = command.spawn().map_err(|e| format!("Failed to spawn agent: {e}"))?;
+        let stdout = child.stdout.take().ok_or("no stdout")?;
+        let stderr = child.stderr.take().ok_or("no stderr")?;
+        *run = AgentRun::Running(child);
+        Ok((stdout, stderr))
+    }
+}
+
+impl Drop for RunReservation {
+    fn drop(&mut self) {
+        self.state.runs.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.id);
+    }
+}
+
+#[cfg(unix)]
+fn kill_process_group(pid: u32) {
+    if pid > 0 && pid <= i32::MAX as u32 {
+        // SAFETY: sending SIGKILL to a process group we spawned in its own PGID.
+        unsafe {
+            let _ = libc::kill(-(pid as i32), libc::SIGKILL);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn kill_process_group(_pid: u32) {}
+
+/// Synchronously terminate all running agent process groups on app exit.
+pub fn shutdown_all(state: &AgentState) {
+    let mut runs = state.runs.lock().unwrap_or_else(|e| e.into_inner());
+    for (_, run) in runs.drain() {
+        if let AgentRun::Running(child) = run {
+            if let Some(pid) = child.id() {
+                kill_process_group(pid);
+            }
+        }
+    }
+}
+
+async fn drain_agent_output(
+    mut stdout: tokio::task::JoinHandle<()>,
+    mut stderr: tokio::task::JoinHandle<()>,
+) {
+    // A descendant can inherit the pipes. Bound the wait and ensure both
+    // readers have actually stopped before publishing completion.
+    for reader in [&mut stdout, &mut stderr] {
+        if tokio::time::timeout(std::time::Duration::from_secs(1), &mut *reader).await.is_err() {
+            reader.abort();
+            let _ = reader.await;
         }
     }
 }
@@ -417,9 +505,13 @@ fn write_mcp_config_in_directory(
 pub async fn write_agent_mcp_config(mcp_port: Option<u16>) -> Result<String, String> {
     let port = mcp_port.unwrap_or(45557);
     let token = crate::mcp_server::get_or_init_auth_token();
-    let dir = agents_ui_dir()?;
-    let path = write_mcp_config_in_directory(&dir, port, &token)?;
-    Ok(path_to_utf8(&path, "agent MCP path")?.to_string())
+    tokio::task::spawn_blocking(move || {
+        let dir = agents_ui_dir()?;
+        let path = write_mcp_config_in_directory(&dir, port, &token)?;
+        Ok(path_to_utf8(&path, "agent MCP path")?.to_string())
+    })
+    .await
+    .map_err(|e| format!("join error: {e}"))?
 }
 
 /// Build command parts for Claude Code CLI.
@@ -513,6 +605,108 @@ fn build_codex_cmd(
         shell_escape(path_to_utf8(&instructions_path, "Codex instructions path")?)
     ));
 
+    if let Some(effort) = settings
+        .effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|e| matches!(*e, "low" | "medium" | "high" | "xhigh"))
+    {
+        parts.push("-c".into());
+        parts.push(format!("model_reasoning_effort={effort}"));
+    }
+
+    Ok(parts)
+}
+
+/// Whether `--effort` is safe to pass to `agy` for the chosen model.
+/// Passing `--effort` with no `--model` (Default) fails when the user's CLI
+/// default is an orchestrator or fixed-effort model, and orchestrator or
+/// already-suffixed slugs (e.g. `gemini-4-neon-high`) reject `--effort`.
+fn agy_model_supports_effort(model: Option<&str>) -> bool {
+    let Some(trimmed) = model.map(str::trim).filter(|m| !m.is_empty()) else {
+        return false;
+    };
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("orchestrator") {
+        return false;
+    }
+    if lower.ends_with("-low")
+        || lower.ends_with("-medium")
+        || lower.ends_with("-high")
+        || lower.ends_with("-xhigh")
+        || lower.ends_with("-max")
+    {
+        return false;
+    }
+    true
+}
+
+/// Build inline `--settings` JSON that pre-approves agents-ui MCP tools for a single `agy` run.
+fn build_agy_settings_json(allowed_tools: Option<&str>) -> String {
+    let mut allow: Vec<String> = vec!["mcp(agents-ui/*)".to_string()];
+    if let Some(extra) = allowed_tools {
+        for raw in extra.split(',') {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && !allow.iter().any(|existing| existing == trimmed) {
+                allow.push(trimmed.to_string());
+            }
+        }
+    }
+    serde_json::json!({
+        "permissions": {
+            "allow": allow,
+        }
+    })
+    .to_string()
+}
+
+/// Build command parts for Antigravity CLI (`agy`).
+fn build_agy_cmd(
+    prompt: &str,
+    session_id: Option<&str>,
+    settings: &AgentLaunchSettings,
+) -> Result<Vec<String>, String> {
+    let effective_prompt = if session_id.is_none() {
+        let system_prompt = include_str!("agent_system_prompt.txt").trim();
+        format!("{system_prompt}\n\n{prompt}")
+    } else {
+        prompt.to_string()
+    };
+
+    let settings_json = build_agy_settings_json(settings.allowed_tools.as_deref());
+    let mut parts: Vec<String> = vec![
+        "agy".into(),
+        "-p".into(),
+        shell_escape(&effective_prompt),
+        "--output-format".into(),
+        "stream-json".into(),
+        "--settings".into(),
+        shell_escape(&settings_json),
+    ];
+
+    if let Some(sid) = session_id {
+        parts.push("--conversation".into());
+        parts.push(shell_escape(sid));
+    }
+
+    if let Some(ref model) = settings.model {
+        let trimmed = model.trim();
+        if !trimmed.is_empty() {
+            parts.push("--model".into());
+            parts.push(shell_escape(trimmed));
+        }
+    }
+
+    if agy_model_supports_effort(settings.model.as_deref()) {
+        if let Some(ref effort) = settings.effort {
+            let trimmed = effort.trim();
+            if !trimmed.is_empty() {
+                parts.push("--effort".into());
+                parts.push(shell_escape(trimmed));
+            }
+        }
+    }
+
     Ok(parts)
 }
 
@@ -554,56 +748,67 @@ pub async fn start_agent_prompt(
     prompt: String,
     session_id: Option<String>,
     settings: Option<AgentLaunchSettings>,
+    run_id: Option<String>,
 ) -> Result<String, String> {
     let settings = settings.unwrap_or_default();
-    let run_id = generate_run_id();
-
-    let mcp_config_path = agents_ui_dir()?.join("mcp-config.json");
-    if !mcp_config_path.exists() {
-        write_agent_mcp_config(None).await?;
-    }
+    let run_id = run_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(generate_run_id);
+    let run = state.reserve(&run_id)?;
 
     let binary = match settings.provider.as_deref() {
         Some("codex") => "codex",
+        Some("agy") => "agy",
         _ => "claude",
     };
 
-    // Build provider-specific command parts
-    let cmd_parts = if binary == "codex" {
-        build_codex_cmd(&prompt, session_id.as_deref(), &settings)?
-    } else {
-        build_claude_cmd(&prompt, session_id.as_deref(), &settings, &mcp_config_path)?
-    };
+    // Prepare MCP config & command parts off the async worker pool.
+    let token = crate::mcp_server::get_or_init_auth_token();
+    let token_for_prep = token.clone();
+    let prompt_for_prep = prompt;
+    let session_for_prep = session_id;
+    let binary_owned = binary.to_string();
+    let cmd_parts = tokio::task::spawn_blocking(move || -> Result<Vec<String>, String> {
+        let dir = agents_ui_dir()?;
+        let mcp_config_path = dir.join("mcp-config.json");
+        if !mcp_config_path.exists() {
+            write_mcp_config_in_directory(&dir, 45557, &token_for_prep)?;
+        }
+        match binary_owned.as_str() {
+            "codex" => build_codex_cmd(&prompt_for_prep, session_for_prep.as_deref(), &settings),
+            "agy" => build_agy_cmd(&prompt_for_prep, session_for_prep.as_deref(), &settings),
+            _ => build_claude_cmd(
+                &prompt_for_prep,
+                session_for_prep.as_deref(),
+                &settings,
+                &mcp_config_path,
+            ),
+        }
+    })
+    .await
+    .map_err(|e| format!("join error: {e}"))??;
 
     let shell_command = cmd_parts.join(" ");
     let shell = default_user_shell();
 
-    let mut child = Command::new(&shell)
+    let mut command = Command::new(&shell);
+    command
         .arg("-lc")
         .arg(&shell_command)
-        .env(
-            crate::mcp_server::MCP_TOKEN_ENV_VAR,
-            crate::mcp_server::get_or_init_auth_token(),
-        )
+        .env(crate::mcp_server::MCP_TOKEN_ENV_VAR, token)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|e| {
-            format!("Failed to spawn `{binary}` via {shell}: {e}. Is `{binary}` installed?")
-        })?;
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    command.process_group(0);
 
-    let stdout = child.stdout.take().ok_or("no stdout")?;
-    let stderr = child.stderr.take().ok_or("no stderr")?;
-
-    // Store child handle
-    let running = state.running.clone();
-    running.lock().await.insert(run_id.clone(), child);
+    let (stdout, stderr) = run.spawn(&mut command)?;
 
     // Spawn stdout reader
     let app_out = app.clone();
     let rid_out = run_id.clone();
-    tokio::spawn(async move {
+    let stdout_reader = tokio::spawn(async move {
         let mut lines = BufReader::new(stdout).lines();
         while let Ok(Some(line)) = lines.next_line().await {
             let line = line.trim().to_string();
@@ -619,7 +824,7 @@ pub async fn start_agent_prompt(
     // Spawn stderr reader
     let app_err = app.clone();
     let rid_err = run_id.clone();
-    tokio::spawn(async move {
+    let stderr_reader = tokio::spawn(async move {
         let mut lines = BufReader::new(stderr).lines();
         while let Ok(Some(line)) = lines.next_line().await {
             let line = line.trim().to_string();
@@ -632,59 +837,39 @@ pub async fn start_agent_prompt(
         }
     });
 
-    // Spawn waiter — polls until process exits, then emits agent-done
-    let app_done = app.clone();
-    let rid_done = run_id.clone();
-    let running_done = running.clone();
     tokio::spawn(async move {
-        loop {
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-            let mut map = running_done.lock().await;
-            if let Some(child) = map.get_mut(&rid_done) {
-                match child.try_wait() {
-                    Ok(Some(status)) => {
-                        map.remove(&rid_done);
-                        let _ = app_done.emit(
-                            "agent-done",
-                            serde_json::json!({
-                                "runId": rid_done,
-                                "exitCode": status.code()
-                            }),
-                        );
-                        return;
-                    }
-                    Ok(None) => {}
-                    Err(_) => {
-                        map.remove(&rid_done);
-                        let _ = app_done.emit(
-                            "agent-done",
-                            serde_json::json!({ "runId": rid_done, "exitCode": null }),
-                        );
-                        return;
-                    }
-                }
-            } else {
-                let _ = app_done.emit(
-                    "agent-done",
-                    serde_json::json!({ "runId": rid_done, "exitCode": null }),
-                );
-                return;
+        let exit_code = loop {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            let mut runs = run.state.runs.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(AgentRun::Running(child)) = runs.get_mut(&run.id) else { break None };
+            match child.try_wait() {
+                Ok(Some(status)) => break status.code(),
+                Ok(None) => continue,
+                Err(_) => break None,
             }
-        }
+        };
+        drain_agent_output(stdout_reader, stderr_reader).await;
+        let _ = app.emit(
+            "agent-done",
+            serde_json::json!({ "runId": run.id, "exitCode": exit_code }),
+        );
     });
 
     Ok(run_id)
 }
 
-/// Kill a running agent process.
+/// Cancel a pending start or terminate a running process and its group.
 #[tauri::command]
 pub async fn stop_agent(
     state: tauri::State<'_, AgentState>,
     run_id: String,
 ) -> Result<(), String> {
-    let mut map = state.running.lock().await;
-    if let Some(mut child) = map.remove(&run_id) {
+    if let Some(mut child) = state.cancel(&run_id) {
+        if let Some(pid) = child.id() {
+            kill_process_group(pid);
+        }
         let _ = child.kill().await;
+        let _ = child.wait().await;
     }
     Ok(())
 }
@@ -696,40 +881,49 @@ pub async fn get_agent_terminal_command(
     provider: Option<String>,
     extra_args: Option<Vec<String>>,
 ) -> Result<String, String> {
-    let binary = match provider.as_deref() {
-        Some("codex") => "codex",
-        _ => "claude",
-    };
+    let token = crate::mcp_server::get_or_init_auth_token();
+    tokio::task::spawn_blocking(move || -> Result<String, String> {
+        let binary = match provider.as_deref() {
+            Some("codex") => "codex",
+            Some("agy") => "agy",
+            _ => "claude",
+        };
 
-    let mcp_config_path = agents_ui_dir()?.join("mcp-config.json");
-    if !mcp_config_path.exists() {
-        write_agent_mcp_config(None).await?;
-    }
-
-    let mut parts = vec![binary.to_string()];
-    let has_explicit_model = extra_args
-        .as_ref()
-        .is_some_and(|args| args.iter().any(|arg| arg == "--model" || arg == "-m"));
-
-    if binary == "codex" {
-        // Codex uses its own global MCP registry (registered at MCP server startup)
-        if !has_explicit_model {
-            parts.push("--model".into());
-            parts.push(DEFAULT_CODEX_MODEL.into());
+        let dir = agents_ui_dir()?;
+        let mcp_config_path = dir.join("mcp-config.json");
+        if !mcp_config_path.exists() {
+            write_mcp_config_in_directory(&dir, 45557, &token)?;
         }
-    } else {
-        parts.push("--mcp-config".into());
-        parts.push(shell_escape(path_to_utf8(
-            &mcp_config_path,
-            "agent MCP path",
-        )?));
-    }
 
-    if let Some(args) = extra_args {
-        append_shell_escaped_args(&mut parts, args);
-    }
+        let mut parts = vec![binary.to_string()];
+        let has_explicit_model = extra_args
+            .as_ref()
+            .is_some_and(|args| args.iter().any(|arg| arg == "--model" || arg == "-m"));
 
-    Ok(parts.join(" "))
+        if binary == "codex" {
+            // Codex uses its own global MCP registry (registered at MCP server startup)
+            if !has_explicit_model {
+                parts.push("--model".into());
+                parts.push(DEFAULT_CODEX_MODEL.into());
+            }
+        } else if binary == "agy" {
+            // Antigravity (agy) uses its own global MCP registry (registered at MCP server startup)
+        } else {
+            parts.push("--mcp-config".into());
+            parts.push(shell_escape(path_to_utf8(
+                &mcp_config_path,
+                "agent MCP path",
+            )?));
+        }
+
+        if let Some(args) = extra_args {
+            append_shell_escaped_args(&mut parts, args);
+        }
+
+        Ok(parts.join(" "))
+    })
+    .await
+    .map_err(|e| format!("join error: {e}"))?
 }
 
 fn agents_ui_dir() -> Result<std::path::PathBuf, String> {
@@ -768,6 +962,7 @@ pub struct McpRegistrationResult {
     pub mcp_config_ok: bool,
     pub claude_code: RegistrationStatus,
     pub codex: RegistrationStatus,
+    pub agy: RegistrationStatus,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -794,7 +989,7 @@ pub fn do_register_mcp_with_agents(port: u16, token: &str) -> McpRegistrationRes
     let shell = default_user_shell();
     let timeout = std::time::Duration::from_secs(10);
 
-    // Step 2: Register with Claude Code and Codex in parallel
+    // Step 2: Register with Claude Code, Codex, and Antigravity (agy) in parallel
     let url_cc = url.clone();
     let shell_cc = shell.clone();
     let token_cc = token.to_string();
@@ -809,6 +1004,13 @@ pub fn do_register_mcp_with_agents(port: u16, token: &str) -> McpRegistrationRes
         register_codex(&shell_cx, &url_cx, &token_cx, timeout)
     });
 
+    let url_agy = url;
+    let shell_agy = shell;
+    let token_agy = token.to_string();
+    let agy_handle = std::thread::spawn(move || {
+        register_agy(&shell_agy, &url_agy, &token_agy, timeout)
+    });
+
     let claude_code = cc_handle.join().unwrap_or(RegistrationStatus {
         success: false,
         error: Some("thread panicked".into()),
@@ -819,10 +1021,16 @@ pub fn do_register_mcp_with_agents(port: u16, token: &str) -> McpRegistrationRes
         error: Some("thread panicked".into()),
     });
 
+    let agy = agy_handle.join().unwrap_or(RegistrationStatus {
+        success: false,
+        error: Some("thread panicked".into()),
+    });
+
     McpRegistrationResult {
         mcp_config_ok,
         claude_code,
         codex,
+        agy,
     }
 }
 
@@ -902,6 +1110,35 @@ fn register_codex(
     }
 }
 
+fn build_agy_mcp_add_cmd(url: &str, token: &str) -> String {
+    // In `agy mcp add`, flags (--type, --header) must come before <name> and <url>.
+    format!(
+        "agy mcp add --type http --header {} agents-ui {}",
+        shell_escape(&format!("Authorization: Bearer {token}")),
+        shell_escape(url)
+    )
+}
+
+fn register_agy(
+    shell: &str,
+    url: &str,
+    token: &str,
+    timeout: std::time::Duration,
+) -> RegistrationStatus {
+    // Remove first, ignore errors
+    let _ = run_with_timeout(shell, "agy mcp remove agents-ui", timeout);
+
+    let add_cmd = build_agy_mcp_add_cmd(url, token);
+
+    match run_with_timeout(shell, &add_cmd, timeout) {
+        Ok(output) => parse_cli_output(output),
+        Err(e) => RegistrationStatus {
+            success: false,
+            error: Some(e),
+        },
+    }
+}
+
 /// Parse CLI output, detecting "not found" / "not installed" patterns in stderr.
 fn parse_cli_output(output: std::process::Output) -> RegistrationStatus {
     if output.status.success() {
@@ -929,43 +1166,101 @@ fn parse_cli_output(output: std::process::Output) -> RegistrationStatus {
     }
 }
 
-/// Run a shell command with a timeout. Returns an error string for
-/// "not installed" (binary not found) or timeout scenarios.
+/// Drain a child pipe up to `max_bytes` while continuing to consume any excess
+/// so the child process can never block on a full OS pipe buffer.
+fn drain_pipe_bounded<R: std::io::Read>(mut reader: R, max_bytes: usize) -> Vec<u8> {
+    let mut captured = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if captured.len() < max_bytes {
+                    let take = (max_bytes - captured.len()).min(n);
+                    captured.extend_from_slice(&buf[..take]);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    captured
+}
+
+/// Run a shell command with a timeout. Drains stdout/stderr concurrently to avoid
+/// pipe buffer deadlocks, isolates the child in its own process group, and always
+/// reaps the process on timeout.
 fn run_with_timeout(
     shell: &str,
     cmd: &str,
     timeout: std::time::Duration,
 ) -> Result<std::process::Output, String> {
-    let mut child = std::process::Command::new(shell)
+    const MAX_CAPTURE_BYTES: usize = 64 * 1024;
+    let mut command = std::process::Command::new(shell);
+    command
         .arg("-lc")
         .arg(cmd)
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                "not installed".to_string()
-            } else {
-                format!("spawn error: {e}")
-            }
-        })?;
+        .stderr(std::process::Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = command.spawn().map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            "not installed".to_string()
+        } else {
+            format!("spawn error: {e}")
+        }
+    })?;
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_handle = std::thread::spawn(move || {
+        stdout_pipe
+            .map(|p| drain_pipe_bounded(p, MAX_CAPTURE_BYTES))
+            .unwrap_or_default()
+    });
+    let stderr_handle = std::thread::spawn(move || {
+        stderr_pipe
+            .map(|p| drain_pipe_bounded(p, MAX_CAPTURE_BYTES))
+            .unwrap_or_default()
+    });
 
     let deadline = std::time::Instant::now() + timeout;
-    loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(_status)) => {
-                return child.wait_with_output().map_err(|e| format!("wait: {e}"));
-            }
+            Ok(Some(status)) => break status,
             Ok(None) => {
                 if std::time::Instant::now() >= deadline {
+                    kill_process_group(child.id());
                     let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stdout_handle.join();
+                    let _ = stderr_handle.join();
                     return Err("timed out".to_string());
                 }
-                std::thread::sleep(std::time::Duration::from_millis(50));
+                std::thread::sleep(std::time::Duration::from_millis(25));
             }
-            Err(e) => return Err(format!("wait error: {e}")),
+            Err(e) => {
+                kill_process_group(child.id());
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_handle.join();
+                let _ = stderr_handle.join();
+                return Err(format!("wait error: {e}"));
+            }
         }
-    }
+    };
+
+    let stdout = stdout_handle.join().unwrap_or_default();
+    let stderr = stderr_handle.join().unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 /// Build a CLI command for a task that runs in a visible terminal (non-interactive, human-readable).
@@ -976,23 +1271,30 @@ pub async fn build_agent_task_command(
     settings: Option<AgentLaunchSettings>,
 ) -> Result<String, String> {
     let settings = settings.unwrap_or_default();
-    let mcp_config_path = agents_ui_dir()?.join("mcp-config.json");
-    if !mcp_config_path.exists() {
-        write_agent_mcp_config(None).await?;
-    }
+    let token = crate::mcp_server::get_or_init_auth_token();
+    tokio::task::spawn_blocking(move || -> Result<String, String> {
+        let dir = agents_ui_dir()?;
+        let mcp_config_path = dir.join("mcp-config.json");
+        if !mcp_config_path.exists() {
+            write_mcp_config_in_directory(&dir, 45557, &token)?;
+        }
 
-    let binary = match settings.provider.as_deref() {
-        Some("codex") => "codex",
-        _ => "claude",
-    };
+        let binary = match settings.provider.as_deref() {
+            Some("codex") => "codex",
+            Some("agy") => "agy",
+            _ => "claude",
+        };
 
-    let parts = if binary == "codex" {
-        build_codex_task_cmd(&prompt, &settings)?
-    } else {
-        build_claude_task_cmd(&prompt, &settings, &mcp_config_path)?
-    };
+        let parts = match binary {
+            "codex" => build_codex_task_cmd(&prompt, &settings)?,
+            "agy" => build_agy_task_cmd(&prompt, &settings)?,
+            _ => build_claude_task_cmd(&prompt, &settings, &mcp_config_path)?,
+        };
 
-    Ok(parts.join(" "))
+        Ok(parts.join(" "))
+    })
+    .await
+    .map_err(|e| format!("join error: {e}"))?
 }
 
 /// Build Claude Code command for visible terminal task (no --output-format stream-json).
@@ -1060,6 +1362,51 @@ fn build_codex_task_cmd(
         shell_escape(path_to_utf8(&instructions_path, "Codex instructions path")?)
     ));
 
+    if let Some(effort) = settings
+        .effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|e| matches!(*e, "low" | "medium" | "high" | "xhigh"))
+    {
+        parts.push("-c".into());
+        parts.push(format!("model_reasoning_effort={effort}"));
+    }
+
+    Ok(parts)
+}
+
+/// Build Antigravity (agy) command for visible terminal task (no --output-format stream-json).
+fn build_agy_task_cmd(
+    prompt: &str,
+    settings: &AgentLaunchSettings,
+) -> Result<Vec<String>, String> {
+    let settings_json = build_agy_settings_json(settings.allowed_tools.as_deref());
+    let mut parts: Vec<String> = vec![
+        "agy".into(),
+        "-p".into(),
+        shell_escape(prompt),
+        "--settings".into(),
+        shell_escape(&settings_json),
+    ];
+
+    if let Some(ref model) = settings.model {
+        let trimmed = model.trim();
+        if !trimmed.is_empty() {
+            parts.push("--model".into());
+            parts.push(shell_escape(trimmed));
+        }
+    }
+
+    if agy_model_supports_effort(settings.model.as_deref()) {
+        if let Some(ref effort) = settings.effort {
+            let trimmed = effort.trim();
+            if !trimmed.is_empty() {
+                parts.push("--effort".into());
+                parts.push(shell_escape(trimmed));
+            }
+        }
+    }
+
     Ok(parts)
 }
 
@@ -1079,23 +1426,72 @@ pub async fn read_agent_session_output(
     Ok(text)
 }
 
-/// Create a directory (and all parent directories) at an absolute path.
+const MAX_ORCHESTRATE_FILE_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Confine orchestrator paths to `<temp_dir>/.agents-ui/orchestrate/` (and
+/// `/tmp/.agents-ui/orchestrate/` on macOS where `temp_dir()` is `/var/folders/...`)
+/// with no `..` traversal components.
+fn validate_orchestrate_path(raw: &str) -> Result<std::path::PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("orchestrate path is empty".to_string());
+    }
+    let path = std::path::Path::new(trimmed);
+    if !path.is_absolute() {
+        return Err("orchestrate path must be absolute".to_string());
+    }
+    for comp in path.components() {
+        if matches!(comp, std::path::Component::ParentDir) {
+            return Err("orchestrate path must not contain '..'".to_string());
+        }
+    }
+    let mut allowed_bases = vec![std::env::temp_dir().join(".agents-ui").join("orchestrate")];
+    #[cfg(target_family = "unix")]
+    {
+        allowed_bases.push(std::path::PathBuf::from("/tmp/.agents-ui/orchestrate"));
+    }
+    if !allowed_bases.iter().any(|base| path == base || path.starts_with(base)) {
+        return Err("orchestrate path must be inside .agents-ui/orchestrate".to_string());
+    }
+    Ok(path.to_path_buf())
+}
+
+/// Create a directory (and all parent directories) within the orchestrate workspace.
 /// Used by the orchestrator to create result directories for plans.
 #[tauri::command]
 pub async fn orchestrate_ensure_dir(path: String) -> Result<(), String> {
     tokio::task::spawn_blocking(move || {
-        std::fs::create_dir_all(&path).map_err(|e| format!("create_dir_all failed: {e}"))
+        let safe_path = validate_orchestrate_path(&path)?;
+        std::fs::create_dir_all(&safe_path).map_err(|e| format!("create_dir_all failed: {e}"))?;
+        #[cfg(target_family = "unix")]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&safe_path, std::fs::Permissions::from_mode(0o700));
+        }
+        Ok(())
     })
     .await
     .map_err(|e| format!("join error: {e}"))?
 }
 
-/// Read a text file at an absolute path.
+/// Read a text file within the orchestrate workspace (capped at 4 MiB, regular files only).
 /// Used by the orchestrator to poll task result files.
 #[tauri::command]
 pub async fn orchestrate_read_file(path: String) -> Result<String, String> {
     tokio::task::spawn_blocking(move || {
-        std::fs::read_to_string(&path).map_err(|e| format!("read failed: {e}"))
+        let safe_path = validate_orchestrate_path(&path)?;
+        let meta = std::fs::symlink_metadata(&safe_path)
+            .map_err(|e| format!("stat failed: {e}"))?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err("orchestrate file must be a regular file".to_string());
+        }
+        if meta.len() > MAX_ORCHESTRATE_FILE_BYTES {
+            return Err(format!(
+                "orchestrate file too large ({} bytes, max {MAX_ORCHESTRATE_FILE_BYTES})",
+                meta.len()
+            ));
+        }
+        std::fs::read_to_string(&safe_path).map_err(|e| format!("read failed: {e}"))
     })
     .await
     .map_err(|e| format!("join error: {e}"))?
@@ -1104,7 +1500,9 @@ pub async fn orchestrate_read_file(path: String) -> Result<String, String> {
 /// Tauri command to register MCP server with agent CLIs.
 #[tauri::command]
 pub async fn register_mcp_with_agents(port: Option<u16>) -> Result<McpRegistrationResult, String> {
-    let port = port.unwrap_or(45557);
+    let port = port
+        .or_else(crate::mcp_server::current_port)
+        .unwrap_or(45557);
     let token = crate::mcp_server::get_or_init_auth_token();
     let result = tokio::task::spawn_blocking(move || do_register_mcp_with_agents(port, &token))
         .await
@@ -1114,8 +1512,62 @@ pub async fn register_mcp_with_agents(port: Option<u16>) -> Result<McpRegistrati
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cancelled_preparation_cannot_spawn_or_replace_another_run() {
+        let state = super::AgentState::default();
+        let pending = state.reserve("run").unwrap();
+        assert!(state.reserve("run").is_err());
+        assert!(state.cancel("run").is_none());
+        let mut command = super::Command::new("unused");
+        assert_eq!(pending.spawn(&mut command).unwrap_err(), "Agent start cancelled");
+        drop(pending);
+        assert!(state.reserve("run").is_ok());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fast_child_exit_keeps_the_final_output_line() {
+        use tokio::io::AsyncReadExt;
+        let state = super::AgentState::default();
+        let run = state.reserve("fast").unwrap();
+        let mut command = super::Command::new("/usr/bin/printf");
+        command.arg("final answer")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let (mut out, mut err) = run.spawn(&mut command).unwrap();
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let stdout = tokio::spawn(async move {
+            let mut line = String::new();
+            out.read_to_string(&mut line).await.unwrap();
+            sender.send(line).unwrap();
+        });
+        let stderr = tokio::spawn(async move {
+            err.read_to_end(&mut Vec::new()).await.unwrap();
+        });
+        super::drain_agent_output(stdout, stderr).await;
+        assert_eq!(receiver.await.unwrap(), "final answer");
+        let mut child = state.cancel("fast").unwrap();
+        assert!(child.wait().await.unwrap().success());
+    }
+
+    #[tokio::test]
+    async fn completion_follows_both_output_readers() {
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(2);
+        let other = sender.clone();
+        let stdout = tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            sender.send("last line").await.unwrap();
+        });
+        let stderr = tokio::spawn(async move { other.send("diagnostic").await.unwrap(); });
+        super::drain_agent_output(stdout, stderr).await;
+        let mut output = [receiver.try_recv().unwrap(), receiver.try_recv().unwrap()];
+        output.sort();
+        assert_eq!(output, ["diagnostic", "last line"]);
+    }
+
     use super::{
-        append_shell_escaped_args, shell_escape, validated_shell_path,
+        append_shell_escaped_args, build_agy_cmd, build_agy_mcp_add_cmd, build_agy_task_cmd,
+        run_with_timeout, shell_escape, validated_shell_path, AgentLaunchSettings,
     };
     #[cfg(target_family = "unix")]
     use super::{
@@ -1377,5 +1829,89 @@ mod tests {
 
         assert_eq!(std::fs::read(&destination).unwrap(), b"private config");
         verify_private_mcp_config(&destination).expect("published config remains private");
+    }
+
+    #[test]
+    fn agy_cmd_builds_stream_json_with_permissions_and_resume() {
+        let settings = AgentLaunchSettings {
+            provider: Some("agy".to_string()),
+            allowed_tools: Some("command(git), mcp(agents-ui/*)".to_string()),
+            model: Some("gemini-4-neon".to_string()),
+            effort: Some("high".to_string()),
+        };
+
+        let first = build_agy_cmd("list sessions", None, &settings).expect("build agy cmd");
+        assert_eq!(first[0], "agy");
+        assert_eq!(first[1], "-p");
+        assert!(first[2].contains("list sessions"));
+        assert!(first.contains(&"--output-format".to_string()));
+        assert!(first.contains(&"stream-json".to_string()));
+        assert!(first.contains(&"--settings".to_string()));
+        assert!(first.contains(&"--model".to_string()));
+        assert!(first.contains(&"gemini-4-neon".to_string()));
+        assert!(first.contains(&"--effort".to_string()));
+        assert!(first.contains(&"high".to_string()));
+        assert!(!first.contains(&"--conversation".to_string()));
+
+        // Default model (None), orchestrator models, and explicit-effort slugs must omit --effort.
+        for model in [
+            None,
+            Some("".to_string()),
+            Some("gemini-pro-orchestrator-neon".to_string()),
+            Some("gemini-4-neon-high".to_string()),
+        ] {
+            let no_effort_settings = AgentLaunchSettings {
+                provider: Some("agy".to_string()),
+                allowed_tools: None,
+                model,
+                effort: Some("high".to_string()),
+            };
+            let cmd = build_agy_cmd("hi", None, &no_effort_settings).expect("build agy cmd");
+            assert!(
+                !cmd.contains(&"--effort".to_string()),
+                "unexpected --effort in {:?}",
+                cmd
+            );
+        }
+
+        let resumed = build_agy_cmd("follow up", Some("conv-123"), &settings)
+            .expect("build resumed agy cmd");
+        assert_eq!(resumed[2], "'follow up'");
+        assert!(resumed.contains(&"--conversation".to_string()));
+        assert!(resumed.contains(&"conv-123".to_string()));
+
+        let task = build_agy_task_cmd("run task", &settings).expect("build agy task cmd");
+        assert_eq!(task[0], "agy");
+        assert!(!task.contains(&"--output-format".to_string()));
+        assert!(task.contains(&"--settings".to_string()));
+
+        let mcp_cmd = build_agy_mcp_add_cmd("http://127.0.0.1:45557/mcp", "tok-abc");
+        assert_eq!(
+            mcp_cmd,
+            "agy mcp add --type http --header 'Authorization: Bearer tok-abc' agents-ui http://127.0.0.1:45557/mcp"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_with_timeout_drains_large_output_and_enforces_timeout() {
+        // Produce >128 KiB of stdout (exceeds typical 64 KiB pipe buffer) — must not deadlock.
+        let out = run_with_timeout(
+            "/bin/sh",
+            "head -c 131072 /dev/zero | tr '\\0' 'x'",
+            std::time::Duration::from_secs(5),
+        )
+        .expect("large output should complete without pipe deadlock");
+        assert!(out.status.success());
+        assert_eq!(out.stdout.len(), 64 * 1024);
+
+        // Long-running command should time out promptly and be reaped cleanly.
+        let err = run_with_timeout(
+            "/bin/sh",
+            "sleep 30",
+            std::time::Duration::from_millis(150),
+        )
+        .expect_err("sleep 30 must time out");
+        assert_eq!(err, "timed out");
     }
 }

@@ -1,7 +1,13 @@
 use serde::Serialize;
+use std::io::Read;
 use std::process::{Command, Output, Stdio};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use crate::ssh_fs::run_ssh_script;
+
+const LOCAL_COMMAND_TIMEOUT: Duration = Duration::from_secs(3);
+const MAX_COMMAND_STDOUT_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -83,7 +89,112 @@ fn parse_health_stats(output: &Output) -> Option<SystemHealthStats> {
     }
 }
 
-fn command_stdout(program: &str, args: &[&str]) -> Option<String> {
+#[cfg(unix)]
+fn command_stdout_with_timeout(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> Option<String> {
+    use std::os::unix::io::AsRawFd;
+
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let fd = stdout.as_raw_fd();
+    let deadline = Instant::now() + timeout;
+    let mut output_buf = Vec::<u8>::new();
+    let mut chunk = [0u8; 8192];
+
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        let remaining_ms = deadline
+            .saturating_duration_since(now)
+            .as_millis()
+            .min(i32::MAX as u128) as i32;
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let poll_rc = unsafe { libc::poll(&mut pfd, 1, remaining_ms.max(1)) };
+        if poll_rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        if poll_rc == 0 {
+            let _ = child.kill();
+            let _ = child.wait();
+            return None;
+        }
+        if (pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) != 0 {
+            match stdout.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let take = n.min(MAX_COMMAND_STDOUT_BYTES.saturating_sub(output_buf.len()));
+                    if take > 0 {
+                        output_buf.extend_from_slice(&chunk[..take]);
+                    }
+                    if output_buf.len() >= MAX_COMMAND_STDOUT_BYTES {
+                        break;
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+            }
+        }
+    }
+    drop(stdout);
+
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return None;
+                }
+                return Some(String::from_utf8_lossy(&output_buf).to_string());
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn command_stdout_with_timeout(
+    program: &str,
+    args: &[&str],
+    _timeout: Duration,
+) -> Option<String> {
     let output = Command::new(program)
         .args(args)
         .stdin(Stdio::null())
@@ -97,17 +208,34 @@ fn command_stdout(program: &str, args: &[&str]) -> Option<String> {
     Some(String::from_utf8_lossy(&output.stdout).to_string())
 }
 
+fn command_stdout(program: &str, args: &[&str]) -> Option<String> {
+    command_stdout_with_timeout(program, args, LOCAL_COMMAND_TIMEOUT)
+}
+
 fn digits_to_u64(value: &str) -> Option<u64> {
     let digits: String = value.chars().filter(|ch| ch.is_ascii_digit()).collect();
     digits.parse::<u64>().ok()
 }
 
+fn cached_logical_cores() -> f64 {
+    static CORES: OnceLock<f64> = OnceLock::new();
+    *CORES.get_or_init(|| {
+        std::thread::available_parallelism()
+            .ok()
+            .map(|n| n.get() as f64)
+            .filter(|v| *v > 0.0)
+            .or_else(|| {
+                command_stdout("/usr/bin/getconf", &["_NPROCESSORS_ONLN"])
+                    .or_else(|| command_stdout("/bin/getconf", &["_NPROCESSORS_ONLN"]))
+                    .and_then(|v| v.trim().parse::<f64>().ok())
+                    .filter(|v| *v > 0.0)
+            })
+            .unwrap_or(1.0)
+    })
+}
+
 fn local_cpu_percent() -> Option<f64> {
-    let cores = command_stdout("/usr/bin/getconf", &["_NPROCESSORS_ONLN"])
-        .or_else(|| command_stdout("/bin/getconf", &["_NPROCESSORS_ONLN"]))
-        .and_then(|v| v.trim().parse::<f64>().ok())
-        .filter(|v| *v > 0.0)
-        .unwrap_or(1.0);
+    let cores = cached_logical_cores();
     let stdout = command_stdout("/bin/ps", &["-A", "-o", "%cpu="])
         .or_else(|| command_stdout("/usr/bin/ps", &["-A", "-o", "%cpu="]))?;
     let total = stdout
@@ -174,12 +302,21 @@ fn parse_vm_stat_memory(stdout: &str, total_override: Option<u64>) -> Option<(u6
     Some((used, free, total))
 }
 
+#[cfg(target_os = "macos")]
+fn cached_macos_total_memory() -> Option<u64> {
+    static TOTAL_MEM: OnceLock<Option<u64>> = OnceLock::new();
+    *TOTAL_MEM.get_or_init(|| {
+        command_stdout("/usr/sbin/sysctl", &["-n", "hw.memsize"])
+            .or_else(|| command_stdout("/sbin/sysctl", &["-n", "hw.memsize"]))
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|v| *v > 0)
+    })
+}
+
 fn local_memory_bytes() -> Option<(u64, u64, u64)> {
     #[cfg(target_os = "macos")]
     {
-        let total = command_stdout("/usr/sbin/sysctl", &["-n", "hw.memsize"])
-            .or_else(|| command_stdout("/sbin/sysctl", &["-n", "hw.memsize"]))
-            .and_then(|v| v.trim().parse::<u64>().ok());
+        let total = cached_macos_total_memory();
         let vm_stat = command_stdout("/usr/bin/vm_stat", &[])
             .or_else(|| command_stdout("/bin/vm_stat", &[]))?;
         return parse_vm_stat_memory(&vm_stat, total);
@@ -208,7 +345,39 @@ fn local_memory_bytes() -> Option<(u64, u64, u64)> {
     }
 }
 
+#[cfg(unix)]
+fn local_disk_bytes_statvfs() -> Option<(u64, u64, u64)> {
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(b"/\0".as_ptr().cast(), &mut stat) };
+    if rc != 0 {
+        return None;
+    }
+    let block_size = if stat.f_frsize > 0 {
+        stat.f_frsize as u64
+    } else {
+        stat.f_bsize as u64
+    };
+    if block_size == 0 {
+        return None;
+    }
+    let blocks = stat.f_blocks as u64;
+    let total = blocks.checked_mul(block_size)?;
+    if total == 0 {
+        return None;
+    }
+    let free = (stat.f_bavail as u64).checked_mul(block_size)?.min(total);
+    let used = blocks
+        .saturating_sub(stat.f_bfree as u64)
+        .checked_mul(block_size)?
+        .min(total);
+    Some((used, free, total))
+}
+
 fn local_disk_bytes() -> Option<(u64, u64, u64)> {
+    #[cfg(unix)]
+    if let Some(stats) = local_disk_bytes_statvfs() {
+        return Some(stats);
+    }
     let stdout = command_stdout("/bin/df", &["-Pk", "/"])
         .or_else(|| command_stdout("/usr/bin/df", &["-Pk", "/"]))?;
     let line = stdout.lines().nth(1)?;
@@ -221,41 +390,17 @@ fn local_disk_bytes() -> Option<(u64, u64, u64)> {
 }
 
 fn local_system_health_stats_sync() -> Option<SystemHealthStats> {
-    let shell_stats = Command::new("/bin/sh")
-        .arg("-c")
-        .arg(HEALTH_STATS_SCRIPT)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .ok()
-        .and_then(|output| parse_health_stats(&output));
-
+    let cpu_percent = local_cpu_percent();
     let memory = local_memory_bytes();
     let disk = local_disk_bytes();
     let stats = SystemHealthStats {
-        cpu_percent: shell_stats
-            .as_ref()
-            .and_then(|stats| stats.cpu_percent)
-            .or_else(local_cpu_percent),
-        memory_used_bytes: memory.map(|(used, _, _)| used).or_else(|| {
-            shell_stats.as_ref().and_then(|stats| stats.memory_used_bytes)
-        }),
-        memory_free_bytes: memory.map(|(_, free, _)| free).or_else(|| {
-            shell_stats.as_ref().and_then(|stats| stats.memory_free_bytes)
-        }),
-        memory_total_bytes: memory.map(|(_, _, total)| total).or_else(|| {
-            shell_stats.as_ref().and_then(|stats| stats.memory_total_bytes)
-        }),
-        disk_used_bytes: disk.map(|(used, _, _)| used).or_else(|| {
-            shell_stats.as_ref().and_then(|stats| stats.disk_used_bytes)
-        }),
-        disk_free_bytes: disk.map(|(_, free, _)| free).or_else(|| {
-            shell_stats.as_ref().and_then(|stats| stats.disk_free_bytes)
-        }),
-        disk_total_bytes: disk.map(|(_, _, total)| total).or_else(|| {
-            shell_stats.as_ref().and_then(|stats| stats.disk_total_bytes)
-        }),
+        cpu_percent,
+        memory_used_bytes: memory.map(|(used, _, _)| used),
+        memory_free_bytes: memory.map(|(_, free, _)| free),
+        memory_total_bytes: memory.map(|(_, _, total)| total),
+        disk_used_bytes: disk.map(|(used, _, _)| used),
+        disk_free_bytes: disk.map(|(_, free, _)| free),
+        disk_total_bytes: disk.map(|(_, _, total)| total),
     };
 
     if stats.cpu_percent.is_some()
@@ -292,4 +437,25 @@ pub async fn ssh_system_health_stats(target: String) -> Result<Option<SystemHeal
     tauri::async_runtime::spawn_blocking(move || ssh_system_health_stats_sync(target))
         .await
         .map_err(|e| format!("ssh system stats task join failed: {e:?}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_disk_bytes_returns_valid_root_stats() {
+        let (used, free, total) = local_disk_bytes().expect("disk stats");
+        assert!(total > 0);
+        assert!(used <= total);
+        assert!(free <= total);
+    }
+
+    #[test]
+    fn command_stdout_with_timeout_kills_stalled_subprocess() {
+        let started = Instant::now();
+        let res = command_stdout_with_timeout("/bin/sleep", &["5"], Duration::from_millis(120));
+        assert!(res.is_none());
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
 }

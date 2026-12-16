@@ -17,7 +17,7 @@ type ContentBlock =
   | { type: "text"; text: string }
   | { type: "thinking"; thinking: string }
   | { type: "tool_use"; id: string; name: string; input: Record<string, unknown> }
-  | { type: "tool_result"; tool_use_id: string; content: string | ContentBlock[] };
+  | { type: "tool_result"; tool_use_id: string; content: string | ContentBlock[]; is_error?: boolean };
 
 type AssistantMessage = {
   id?: string;
@@ -34,221 +34,466 @@ export type ParsedUpdate =
   | { kind: "thinking_delta"; text: string }
   | { kind: "tool_start"; id: string; name: string; input?: Record<string, unknown> }
   | { kind: "tool_input_delta"; id: string; json: string }
-  | { kind: "tool_result"; callId: string; result: string }
+  | { kind: "tool_result"; callId: string; result: string; isError?: boolean }
   | { kind: "tool_end" }
   | { kind: "message_complete"; messageId: string; text: string; thinking?: string; toolCalls?: AgentToolCall[] }
   | { kind: "done"; sessionId?: string; error?: string; cost?: number }
   | { kind: "finalize" }
   | { kind: "batch"; updates: ParsedUpdate[] };
 
+/** Metadata can arrive alongside message content inside nested provider batches. */
+export function sessionIdFromUpdates(updates: ParsedUpdate[], current: string | null): string | null {
+  for (const update of updates) {
+    if (update.kind === "batch") current = sessionIdFromUpdates(update.updates, current);
+    else if ((update.kind === "session" || update.kind === "done") && update.sessionId) {
+      current = update.sessionId;
+    }
+  }
+  return current;
+}
+
 let idCounter = 0;
 function nextId(): string {
   return `tc-${Date.now()}-${++idCounter}`;
 }
 
-/** Track Codex item IDs that have had item.started events. */
-const codexStartedItems = new Set<string>();
-
-/** Reset tracking state (call when starting a new agent run). */
-export function resetCodexTracking(): void {
-  codexStartedItems.clear();
+function providerError(...details: unknown[]): string {
+  for (const detail of details) {
+    const message = detail && typeof detail === "object" && "message" in detail ? detail.message : detail;
+    if (typeof message === "string" && message.trim()) return message;
+  }
+  return "Agent execution failed";
 }
 
-/** Parse a single NDJSON line from Claude Code stream-json output. */
-export function parseStreamLine(line: string): ParsedUpdate | null {
-  let event: Record<string, unknown>;
-  try {
-    event = JSON.parse(line);
-  } catch {
-    return null;
+/**
+ * Per-run NDJSON stream parser for Claude Code, Codex, and Antigravity (agy).
+ * Instantiate one parser per concurrent agent run so overlapping streams never
+ * clobber each other's tracking state.
+ */
+export class AgentStreamParser {
+  private readonly codexStartedItems = new Set<string>();
+  private readonly agyStartedSteps = new Set<number>();
+  private agyMessageStarted = false;
+  private agyHasStreamedText = false;
+  private agySessionEmitted = false;
+  private agyLastActiveStepIndex: number | null = null;
+
+  reset(): void {
+    this.codexStartedItems.clear();
+    this.agyStartedSteps.clear();
+    this.agyMessageStarted = false;
+    this.agyHasStreamedText = false;
+    this.agySessionEmitted = false;
+    this.agyLastActiveStepIndex = null;
   }
 
-  if (!event || typeof event !== "object" || !event.type) return null;
-
-  switch (event.type) {
-    case "system": {
-      const sessionId = event.session_id as string | undefined;
-      return sessionId ? { kind: "session", sessionId } : null;
-    }
-
-    case "stream_event": {
-      return parseStreamEvent(event.event as Record<string, unknown>);
-    }
-
-    case "assistant": {
-      return parseAssistantComplete(event);
-    }
-
-    case "result": {
-      const subtype = event.subtype as string | undefined;
-      const sessionId = event.session_id as string | undefined;
-      const costUsd = event.cost_usd as number | undefined;
-      const errText = subtype === "error" ? (event.result as string | undefined) : undefined;
-      return { kind: "done", sessionId, error: errText, cost: costUsd };
-    }
-
-    // ── Codex event types ──
-
-    case "thread.started": {
-      const threadId = event.thread_id as string | undefined;
-      return threadId ? { kind: "session", sessionId: threadId } : null;
-    }
-
-    case "turn.started":
-      // Create a new assistant message for this turn — all items accumulate into it
-      return { kind: "message_start", messageId: `codex-turn-${Date.now()}-${++idCounter}` };
-
-    case "item.started": {
-      return parseCodexItemStarted(event.item as Record<string, unknown>);
-    }
-
-    case "item.completed": {
-      return parseCodexItem(event.item as Record<string, unknown>);
-    }
-
-    case "turn.completed": {
-      // Finalize tool calls for this turn; process exit triggers "done" via agent-done event
-      return { kind: "finalize" };
-    }
-
-    default:
+  parseLine(line: string): ParsedUpdate | null {
+    let event: Record<string, unknown>;
+    try {
+      event = JSON.parse(line);
+    } catch {
       return null;
-  }
-}
-
-/** Parse a Codex item.started payload — show in-progress tool calls. */
-function parseCodexItemStarted(item: Record<string, unknown>): ParsedUpdate | null {
-  if (!item) return null;
-  const id = item.id as string | undefined;
-  if (id) codexStartedItems.add(id);
-
-  switch (item.type) {
-    case "command_execution": {
-      const itemId = id || `codex-cmd-${Date.now()}-${++idCounter}`;
-      const command = (item.command as string) || "";
-      return { kind: "tool_start", id: itemId, name: "shell", input: { command } };
     }
 
-    case "mcp_tool_call": {
-      const itemId = id || `codex-mcp-${Date.now()}-${++idCounter}`;
-      const server = (item.server as string) || "";
-      const tool = (item.tool as string) || (item.name as string) || "mcp_tool";
-      const mcpName = server ? `mcp__${server}__${tool}` : tool;
-      let input: Record<string, unknown> = {};
-      const args = item.arguments;
-      if (args && typeof args === "object" && !Array.isArray(args)) {
-        input = args as Record<string, unknown>;
-      } else if (typeof args === "string") {
-        try { input = JSON.parse(args); } catch { /* */ }
+    if (!event || typeof event !== "object") return null;
+
+    // ── Antigravity CLI (agy) event envelope (`{ "event": "init" | "step_update" | "result", ... }`) ──
+    if (typeof event.event === "string") {
+      return this.parseAgyEvent(event);
+    }
+
+    if (!event.type) return null;
+
+    switch (event.type) {
+      case "system": {
+        const sessionId = event.session_id as string | undefined;
+        return sessionId ? { kind: "session", sessionId } : null;
       }
-      return { kind: "tool_start", id: itemId, name: mcpName, input };
-    }
 
-    default:
-      return null;
-  }
-}
-
-/** Parse a Codex item.completed payload into streaming primitives. */
-function parseCodexItem(item: Record<string, unknown>): ParsedUpdate | null {
-  if (!item) return null;
-
-  switch (item.type) {
-    case "agent_message":
-      return { kind: "text_delta", text: (item.text as string) || "" };
-
-    case "reasoning":
-      return { kind: "thinking_delta", text: (item.text as string) || "" };
-
-    case "command_execution": {
-      const id = (item.id as string) || `codex-cmd-${Date.now()}-${++idCounter}`;
-      const output = (item.aggregated_output as string) || "";
-      const exitCode = item.exit_code as number | null;
-      const result = exitCode === 0 ? output : `${output}\n[exit code ${exitCode}]`;
-      // If we never saw item.started for this, emit both start + result
-      if (!codexStartedItems.has(id)) {
-        const command = (item.command as string) || "";
-        return {
-          kind: "batch",
-          updates: [
-            { kind: "tool_start", id, name: "shell", input: { command } },
-            { kind: "tool_result", callId: id, result },
-          ],
-        };
+      case "stream_event": {
+        return parseStreamEvent(event.event as Record<string, unknown>);
       }
-      return { kind: "tool_result", callId: id, result };
+
+      case "assistant": {
+        return parseAssistantComplete(event);
+      }
+
+      case "result": {
+        const subtype = event.subtype as string | undefined;
+        const sessionId = event.session_id as string | undefined;
+        const costUsd = event.cost_usd as number | undefined;
+        const isErr = subtype === "error" || event.is_error === true;
+        const errText = isErr ? providerError(event.result, event.error) : undefined;
+        return { kind: "done", sessionId, error: errText, cost: costUsd };
+      }
+
+      // ── Codex event types ──
+
+      case "thread.started": {
+        const threadId = event.thread_id as string | undefined;
+        return threadId ? { kind: "session", sessionId: threadId } : null;
+      }
+
+      case "turn.started":
+        // Create a new assistant message for this turn — all items accumulate into it
+        return { kind: "message_start", messageId: `codex-turn-${Date.now()}-${++idCounter}` };
+
+      case "item.started": {
+        return this.parseCodexItemStarted(event.item as Record<string, unknown>);
+      }
+
+      case "item.completed": {
+        return this.parseCodexItem(event.item as Record<string, unknown>);
+      }
+
+      case "turn.completed": {
+        // Finalize tool calls for this turn; process exit triggers "done" via agent-done event
+        return { kind: "finalize" };
+      }
+
+      case "turn.failed": {
+        return { kind: "done", error: providerError(event.error, "Codex turn failed.") };
+      }
+
+      default:
+        return null;
     }
+  }
 
-    case "tool_call": {
-      let input: Record<string, unknown> = {};
-      try {
-        input = JSON.parse((item.arguments as string) || "{}");
-      } catch { /* arguments may not be valid JSON */ }
-      const id = (item.call_id as string) || `codex-tc-${Date.now()}-${++idCounter}`;
-      return { kind: "tool_start", id, name: (item.name as string) || "unknown", input };
-    }
-
-    case "tool_call_output": {
-      const callId = (item.call_id as string) || "";
-      const output = (item.output as string) || "";
-      return { kind: "tool_result", callId, result: output };
-    }
-
-    case "mcp_tool_call": {
-      const id = (item.id as string) || `codex-mcp-${Date.now()}-${++idCounter}`;
-      const server = (item.server as string) || "";
-      const tool = (item.tool as string) || (item.name as string) || "mcp_tool";
-      const mcpName = server ? `mcp__${server}__${tool}` : tool;
-
-      // Extract result text from structured content
-      const rawResult = item.result as Record<string, unknown> | string | null;
-      let output = "";
-      if (typeof rawResult === "string") {
-        output = rawResult;
-      } else if (rawResult && typeof rawResult === "object") {
-        const content = (rawResult as Record<string, unknown>).content;
-        if (Array.isArray(content)) {
-          output = content
-            .filter((c: Record<string, unknown>) => c.type === "text")
-            .map((c: Record<string, unknown>) => c.text as string)
-            .join("\n");
+  /** Parse an Antigravity CLI (`agy --output-format stream-json`) NDJSON event. */
+  private parseAgyEvent(event: Record<string, unknown>): ParsedUpdate | null {
+    switch (event.event) {
+      case "init": {
+        const initObj =
+          event.init && typeof event.init === "object"
+            ? (event.init as Record<string, unknown>)
+            : event;
+        const convId =
+          (initObj.conversation_id as string | undefined) ||
+          (event.conversation_id as string | undefined);
+        const updates: ParsedUpdate[] = [];
+        if (convId && !this.agySessionEmitted) {
+          this.agySessionEmitted = true;
+          updates.push({ kind: "session", sessionId: convId });
         }
+        if (!this.agyMessageStarted) {
+          this.agyMessageStarted = true;
+          updates.push({ kind: "message_start", messageId: `agy-turn-${Date.now()}-${++idCounter}` });
+        }
+        if (updates.length === 0) return null;
+        return updates.length === 1 ? updates[0] : { kind: "batch", updates };
       }
 
-      if (output) {
-        // If we never saw item.started for this, emit both start + result
-        if (!codexStartedItems.has(id)) {
-          let input: Record<string, unknown> = {};
-          const args = item.arguments;
-          if (args && typeof args === "object" && !Array.isArray(args)) {
-            input = args as Record<string, unknown>;
-          } else if (typeof args === "string") {
-            try { input = JSON.parse(args); } catch { /* */ }
+      case "step_update": {
+        const step = (event.step_update ?? event.step) as Record<string, unknown> | undefined;
+        if (!step || typeof step !== "object") return null;
+
+        const updates: ParsedUpdate[] = [];
+        const convId =
+          (step.conversation_id as string | undefined) ||
+          (event.conversation_id as string | undefined);
+        if (convId && !this.agySessionEmitted) {
+          this.agySessionEmitted = true;
+          updates.push({ kind: "session", sessionId: convId });
+        }
+
+        const stepType = String(step.step_type ?? "");
+        if (stepType === "user_input") {
+          if (updates.length === 0) return null;
+          return updates.length === 1 ? updates[0] : { kind: "batch", updates };
+        }
+
+        const ensureStarted = () => {
+          if (!this.agyMessageStarted) {
+            this.agyMessageStarted = true;
+            updates.push({ kind: "message_start", messageId: `agy-turn-${Date.now()}-${++idCounter}` });
           }
+        };
+
+        if (stepType === "agent_response") {
+          const thinkingDelta = typeof step.thinking_delta === "string" ? step.thinking_delta : "";
+          const textDelta = typeof step.text_delta === "string" ? step.text_delta : "";
+          if (thinkingDelta || textDelta) {
+            ensureStarted();
+          }
+          if (thinkingDelta) {
+            updates.push({ kind: "thinking_delta", text: thinkingDelta });
+          }
+          if (textDelta) {
+            this.agyHasStreamedText = true;
+            updates.push({ kind: "text_delta", text: textDelta });
+          }
+        } else if (stepType === "thinking") {
+          const thinkingDelta =
+            typeof step.thinking_delta === "string"
+              ? step.thinking_delta
+              : typeof step.text_delta === "string"
+                ? step.text_delta
+                : "";
+          if (thinkingDelta) {
+            ensureStarted();
+            updates.push({ kind: "thinking_delta", text: thinkingDelta });
+          }
+        } else if (stepType === "tool") {
+          ensureStarted();
+          const statuses = [step.state, step.step_status, step.status].map((v) => String(v ?? "").toUpperCase());
+          const failed = statuses.some((v) => v.includes("ERROR") || v.includes("FAILED"));
+          const isDone = failed || statuses.some((v) => v === "DONE" || v === "COMPLETED");
+          const stepIndex =
+            typeof step.step_index === "number"
+              ? step.step_index
+              : isDone && this.agyLastActiveStepIndex !== null
+                ? this.agyLastActiveStepIndex
+                : ++idCounter;
+          const toolId = `agy-step-${stepIndex}`;
+          const toolInfo =
+            step.tool_info && typeof step.tool_info === "object"
+              ? (step.tool_info as Record<string, unknown>)
+              : {};
+          const rawName = (toolInfo.name as string) || (step.tool_name as string) || "tool";
+          const toolName = normalizeAgyToolName(rawName);
+          const rawParams = toolInfo.parameters ?? step.parameters;
+          const input =
+            rawParams && typeof rawParams === "object" && !Array.isArray(rawParams)
+              ? (rawParams as Record<string, unknown>)
+              : {};
+
+          if (isDone) {
+            const rawOutput = toolInfo.output ?? toolInfo.error ?? step.output;
+            const output =
+              typeof rawOutput === "string"
+                ? rawOutput
+                : rawOutput != null
+                  ? JSON.stringify(rawOutput)
+                  : "";
+            const isError = Boolean(failed || toolInfo.error || step.error);
+            if (!this.agyStartedSteps.has(stepIndex)) {
+              this.agyStartedSteps.add(stepIndex);
+              updates.push({ kind: "tool_start", id: toolId, name: toolName, input });
+            }
+            if (this.agyLastActiveStepIndex === stepIndex) {
+              this.agyLastActiveStepIndex = null;
+            }
+            updates.push({ kind: "tool_result", callId: toolId, result: output, isError });
+          } else if (!this.agyStartedSteps.has(stepIndex)) {
+            this.agyStartedSteps.add(stepIndex);
+            this.agyLastActiveStepIndex = stepIndex;
+            updates.push({ kind: "tool_start", id: toolId, name: toolName, input });
+          }
+        }
+
+        if (updates.length === 0) return null;
+        return updates.length === 1 ? updates[0] : { kind: "batch", updates };
+      }
+
+      case "result": {
+        const res =
+          event.result && typeof event.result === "object"
+            ? (event.result as Record<string, unknown>)
+            : event;
+        const sessionId =
+          (res.conversation_id as string | undefined) ||
+          (event.conversation_id as string | undefined);
+        const status = String(res.status ?? "").toUpperCase();
+        const isErr = status === "ERROR" || status === "FAILED" || status === "CANCELED";
+        const errText = isErr
+          ? providerError(res.error, res.message, res.response, `Antigravity exited with status ${status}`)
+          : undefined;
+
+        const updates: ParsedUpdate[] = [];
+        if (!isErr && !this.agyHasStreamedText && typeof res.response === "string" && res.response.length > 0) {
+          if (!this.agyMessageStarted) {
+            this.agyMessageStarted = true;
+            updates.push({ kind: "message_start", messageId: `agy-turn-${Date.now()}-${++idCounter}` });
+          }
+          this.agyHasStreamedText = true;
+          updates.push({ kind: "text_delta", text: res.response });
+        }
+        updates.push({ kind: "done", sessionId, error: errText });
+        return updates.length === 1 ? updates[0] : { kind: "batch", updates };
+      }
+
+      default:
+        return null;
+    }
+  }
+
+  /** Parse a Codex item.started payload — show in-progress tool calls. */
+  private parseCodexItemStarted(item: Record<string, unknown>): ParsedUpdate | null {
+    if (!item) return null;
+    const id = item.id as string | undefined;
+    if (id) this.codexStartedItems.add(id);
+
+    switch (item.type) {
+      case "command_execution": {
+        const itemId = id || `codex-cmd-${Date.now()}-${++idCounter}`;
+        const command = (item.command as string) || "";
+        return { kind: "tool_start", id: itemId, name: "shell", input: { command } };
+      }
+
+      case "mcp_tool_call": {
+        const itemId = id || `codex-mcp-${Date.now()}-${++idCounter}`;
+        const server = (item.server as string) || "";
+        const tool = (item.tool as string) || (item.name as string) || "mcp_tool";
+        const mcpName = server ? `mcp__${server}__${tool}` : tool;
+        let input: Record<string, unknown> = {};
+        const args = item.arguments;
+        if (args && typeof args === "object" && !Array.isArray(args)) {
+          input = args as Record<string, unknown>;
+        } else if (typeof args === "string") {
+          try { input = JSON.parse(args); } catch { /* */ }
+        }
+        return { kind: "tool_start", id: itemId, name: mcpName, input };
+      }
+
+      default:
+        return null;
+    }
+  }
+
+  /** Parse a Codex item.completed payload into streaming primitives. */
+  private parseCodexItem(item: Record<string, unknown>): ParsedUpdate | null {
+    if (!item) return null;
+
+    switch (item.type) {
+      case "agent_message":
+        return { kind: "text_delta", text: (item.text as string) || "" };
+
+      case "reasoning":
+        return { kind: "thinking_delta", text: (item.text as string) || "" };
+
+      case "command_execution": {
+        const id = (item.id as string) || `codex-cmd-${Date.now()}-${++idCounter}`;
+        const output = (item.aggregated_output as string) || "";
+        const exitCode = item.exit_code as number | null;
+        const isError = typeof exitCode === "number" && exitCode !== 0;
+        const result = exitCode === 0 ? output : `${output}\n[exit code ${exitCode}]`;
+        // If we never saw item.started for this, emit both start + result
+        if (!this.codexStartedItems.has(id)) {
+          const command = (item.command as string) || "";
           return {
             kind: "batch",
             updates: [
-              { kind: "tool_start", id, name: mcpName, input },
-              { kind: "tool_result", callId: id, result: output },
+              { kind: "tool_start", id, name: "shell", input: { command } },
+              { kind: "tool_result", callId: id, result, isError },
             ],
           };
         }
-        return { kind: "tool_result", callId: id, result: output };
+        return { kind: "tool_result", callId: id, result, isError };
       }
 
-      let input: Record<string, unknown> = {};
-      const args = item.arguments;
-      if (args && typeof args === "object" && !Array.isArray(args)) {
-        input = args as Record<string, unknown>;
-      } else if (typeof args === "string") {
-        try { input = JSON.parse(args); } catch { /* */ }
+      case "tool_call": {
+        let input: Record<string, unknown> = {};
+        try {
+          input = JSON.parse((item.arguments as string) || "{}");
+        } catch { /* arguments may not be valid JSON */ }
+        const id = (item.call_id as string) || `codex-tc-${Date.now()}-${++idCounter}`;
+        return { kind: "tool_start", id, name: (item.name as string) || "unknown", input };
       }
-      return { kind: "tool_start", id, name: mcpName, input };
+
+      case "tool_call_output": {
+        const callId = (item.call_id as string) || "";
+        const output = (item.output as string) || "";
+        return { kind: "tool_result", callId, result: output };
+      }
+
+      case "mcp_tool_call": {
+        const id = (item.id as string) || `codex-mcp-${Date.now()}-${++idCounter}`;
+        const server = (item.server as string) || "";
+        const tool = (item.tool as string) || (item.name as string) || "mcp_tool";
+        const mcpName = server ? `mcp__${server}__${tool}` : tool;
+
+        // Extract result text from structured content
+        const rawResult = item.result as Record<string, unknown> | string | null;
+        let output = "";
+        if (typeof rawResult === "string") {
+          output = rawResult;
+        } else if (rawResult && typeof rawResult === "object") {
+          const content = (rawResult as Record<string, unknown>).content;
+          if (Array.isArray(content)) {
+            output = content
+              .filter((c: Record<string, unknown>) => c.type === "text")
+              .map((c: Record<string, unknown>) => c.text as string)
+              .join("\n");
+          }
+        }
+
+        const isError = Boolean(
+          item.error ||
+            item.status === "failed" ||
+            (rawResult && typeof rawResult === "object" && (rawResult as Record<string, unknown>).isError === true),
+        );
+        if (!output && item.error) {
+          output = typeof item.error === "string" ? item.error : JSON.stringify(item.error);
+        }
+
+        if (output || isError) {
+          // If we never saw item.started for this, emit both start + result
+          if (!this.codexStartedItems.has(id)) {
+            let input: Record<string, unknown> = {};
+            const args = item.arguments;
+            if (args && typeof args === "object" && !Array.isArray(args)) {
+              input = args as Record<string, unknown>;
+            } else if (typeof args === "string") {
+              try { input = JSON.parse(args); } catch { /* */ }
+            }
+            return {
+              kind: "batch",
+              updates: [
+                { kind: "tool_start", id, name: mcpName, input },
+                { kind: "tool_result", callId: id, result: output, isError },
+              ],
+            };
+          }
+          return { kind: "tool_result", callId: id, result: output, isError };
+        }
+
+        let input: Record<string, unknown> = {};
+        const args = item.arguments;
+        if (args && typeof args === "object" && !Array.isArray(args)) {
+          input = args as Record<string, unknown>;
+        } else if (typeof args === "string") {
+          try { input = JSON.parse(args); } catch { /* */ }
+        }
+        return { kind: "tool_start", id, name: mcpName, input };
+      }
+
+      default:
+        return null;
     }
-
-    default:
-      return null;
   }
+}
+
+const defaultParser = new AgentStreamParser();
+
+/** Reset default parser tracking state (kept for backwards compatibility). */
+export function resetStreamTracking(): void {
+  defaultParser.reset();
+}
+
+/** Reset tracking state (alias kept for existing callers). */
+export function resetCodexTracking(): void {
+  defaultParser.reset();
+}
+
+/** Normalize Antigravity MCP tool names so agents-ui MCP cards & auto-rename recognize them. */
+function normalizeAgyToolName(name: string): string {
+  if (name.startsWith("mcp__agents-ui__")) return name;
+  if (name.startsWith("mcp_agents-ui_")) {
+    return `mcp__agents-ui__${name.slice("mcp_agents-ui_".length)}`;
+  }
+  if (name.startsWith("agents-ui/")) {
+    return `mcp__agents-ui__${name.slice("agents-ui/".length)}`;
+  }
+  if (name.startsWith("agents-ui:")) {
+    return `mcp__agents-ui__${name.slice("agents-ui:".length)}`;
+  }
+  return name;
+}
+
+/** Parse a single NDJSON line using the default parser (prefer `new AgentStreamParser()` per run). */
+export function parseStreamLine(line: string): ParsedUpdate | null {
+  return defaultParser.parseLine(line);
 }
 
 function parseStreamEvent(ev: Record<string, unknown>): ParsedUpdate | null {
@@ -305,7 +550,7 @@ function parseStreamEvent(ev: Record<string, unknown>): ParsedUpdate | null {
 
 function parseAssistantComplete(event: Record<string, unknown>): ParsedUpdate | null {
   const msg = event.message as AssistantMessage | undefined;
-  if (!msg?.content) return null;
+  if (!Array.isArray(msg?.content)) return null;
 
   const messageId = msg.id || `msg-${Date.now()}-${++idCounter}`;
   let text = "";
@@ -313,6 +558,7 @@ function parseAssistantComplete(event: Record<string, unknown>): ParsedUpdate | 
   const toolCalls: AgentToolCall[] = [];
 
   for (const block of msg.content) {
+    if (!block) continue;
     if (block.type === "text") {
       text += block.text;
     } else if (block.type === "thinking") {
@@ -337,7 +583,7 @@ function parseAssistantComplete(event: Record<string, unknown>): ParsedUpdate | 
       const tc = toolCalls.find((t) => t.id === block.tool_use_id);
       if (tc) {
         tc.result = resultText;
-        tc.status = "done";
+        tc.status = block.is_error ? "error" : "done";
       }
     }
   }
@@ -429,29 +675,33 @@ export class StreamingMessageBuilder {
       }
 
       case "tool_result": {
-        // Attach result to the matching tool call by callId
+        // Attach result to the matching tool call by callId — check current message first,
+        // then fall back to scanning earlier messages if the tool call lives in a previous turn.
+        const nextStatus = update.isError ? ("error" as const) : ("done" as const);
         const msgId = this.currentMessageId;
-        if (!msgId) {
-          // Find the tool call across all messages
-          for (let i = messages.length - 1; i >= 0; i--) {
-            const tc = messages[i].toolCalls?.find((t) => t.id === update.callId);
-            if (tc) {
-              return updateMessage(messages, messages[i].id, (msg) => ({
-                ...msg,
-                toolCalls: msg.toolCalls?.map((t) =>
-                  t.id === update.callId ? { ...t, result: update.result, status: "done" as const } : t,
-                ),
-              }));
-            }
+        if (msgId) {
+          const current = messages.find((m) => m.id === msgId);
+          if (current?.toolCalls?.some((t) => t.id === update.callId)) {
+            return updateMessage(messages, msgId, (msg) => ({
+              ...msg,
+              toolCalls: msg.toolCalls?.map((t) =>
+                t.id === update.callId ? { ...t, result: update.result, status: nextStatus } : t,
+              ),
+            }));
           }
-          return messages;
         }
-        return updateMessage(messages, msgId, (msg) => ({
-          ...msg,
-          toolCalls: msg.toolCalls?.map((t) =>
-            t.id === update.callId ? { ...t, result: update.result, status: "done" as const } : t,
-          ),
-        }));
+        for (let i = messages.length - 1; i >= 0; i--) {
+          const tc = messages[i].toolCalls?.find((t) => t.id === update.callId);
+          if (tc) {
+            return updateMessage(messages, messages[i].id, (msg) => ({
+              ...msg,
+              toolCalls: msg.toolCalls?.map((t) =>
+                t.id === update.callId ? { ...t, result: update.result, status: nextStatus } : t,
+              ),
+            }));
+          }
+        }
+        return messages;
       }
 
       case "tool_end": {

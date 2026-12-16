@@ -3,8 +3,21 @@ import { readAllText } from "./readText";
 import type { ReadRangeFn } from "./useChunkCache";
 
 const MAX_JSON_BYTES = 16 * 1024 * 1024;
+const CHILDREN_PAGE_SIZE = 200;
 
 type JsonValue = null | boolean | number | string | JsonValue[] | { [k: string]: JsonValue };
+
+type JsonSearchIndex = {
+  directMatches: Set<string>;
+  subtreeMatches: Set<string>;
+  matchCount: number;
+};
+
+const EMPTY_SEARCH_INDEX: JsonSearchIndex = {
+  directMatches: new Set(),
+  subtreeMatches: new Set(),
+  matchCount: 0,
+};
 
 function summarize(value: JsonValue): string {
   if (Array.isArray(value)) return `[] ${value.length}`;
@@ -19,32 +32,56 @@ function pathForChild(parentPath: string, key: string, parentIsArray: boolean): 
   return `${parentPath}[${JSON.stringify(key)}]`;
 }
 
-function jsonValueMatches(name: string | null, value: JsonValue, query: string): boolean {
+// Single O(N) pass over the JSON tree to compute both direct match paths and
+// ancestor paths that contain matches, replacing O(N * depth) per-node scans.
+function buildJsonSearchIndex(root: JsonValue, query: string): JsonSearchIndex {
   const q = query.trim().toLowerCase();
-  if (!q) return false;
-  if (name?.toLowerCase().includes(q)) return true;
-  if (value === null || typeof value !== "object") return summarize(value).toLowerCase().includes(q);
-  return false;
-}
+  if (!q) return EMPTY_SEARCH_INDEX;
 
-function jsonSubtreeMatches(name: string | null, value: JsonValue, query: string): boolean {
-  if (jsonValueMatches(name, value, query)) return true;
-  if (value === null || typeof value !== "object") return false;
-  const entries = Array.isArray(value) ? value.map((v, i) => [String(i), v] as const) : Object.entries(value);
-  return entries.some(([childName, childValue]) => jsonSubtreeMatches(childName, childValue, query));
-}
+  const directMatches = new Set<string>();
+  const subtreeMatches = new Set<string>();
+  let matchCount = 0;
 
-function countJsonMatches(value: JsonValue, query: string): number {
-  const q = query.trim();
-  if (!q) return 0;
-  let count = jsonValueMatches(null, value, q) ? 1 : 0;
-  if (value !== null && typeof value === "object") {
-    const entries = Array.isArray(value) ? value.map((v, i) => [String(i), v] as const) : Object.entries(value);
-    for (const [name, child] of entries) {
-      count += jsonSubtreeMatches(name, child, q) ? 1 : 0;
+  const visit = (name: string | null, value: JsonValue, path: string): boolean => {
+    const isContainer = value !== null && typeof value === "object";
+    let direct = false;
+    if (name !== null && name.toLowerCase().includes(q)) {
+      direct = true;
+    } else if (!isContainer && summarize(value).toLowerCase().includes(q)) {
+      direct = true;
     }
-  }
-  return count;
+    if (direct) {
+      directMatches.add(path);
+      matchCount += 1;
+    }
+
+    let childMatched = false;
+    if (isContainer) {
+      if (Array.isArray(value)) {
+        for (let i = 0; i < value.length; i++) {
+          const k = String(i);
+          if (visit(k, value[i], pathForChild(path, k, true))) {
+            childMatched = true;
+          }
+        }
+      } else {
+        for (const [k, v] of Object.entries(value)) {
+          if (visit(k, v, pathForChild(path, k, false))) {
+            childMatched = true;
+          }
+        }
+      }
+    }
+
+    if (direct || childMatched) {
+      subtreeMatches.add(path);
+      return true;
+    }
+    return false;
+  };
+
+  visit(null, root, "$");
+  return { directMatches, subtreeMatches, matchCount };
 }
 
 function copyText(value: string): void {
@@ -52,12 +89,13 @@ function copyText(value: string): void {
   void navigator.clipboard.writeText(value).catch(() => {});
 }
 
-function JsonNode({
+const JsonNode = React.memo(function JsonNode({
   name,
   value,
   depth,
   path,
-  query,
+  hasQuery,
+  searchIndex,
   expandSignal,
   collapseSignal,
 }: {
@@ -65,19 +103,17 @@ function JsonNode({
   value: JsonValue;
   depth: number;
   path: string;
-  query: string;
+  hasQuery: boolean;
+  searchIndex: JsonSearchIndex;
   expandSignal: number;
   collapseSignal: number;
 }) {
   const isContainer = value !== null && typeof value === "object";
   const [open, setOpen] = React.useState(depth < 2);
-  const entries = isContainer
-    ? Array.isArray(value)
-      ? value.map((v, i) => [String(i), v] as const)
-      : Object.entries(value)
-    : [];
-  const directMatch = jsonValueMatches(name, value, query);
-  const subtreeMatch = query.trim() ? jsonSubtreeMatches(name, value, query) : false;
+  const [visibleLimit, setVisibleLimit] = React.useState(CHILDREN_PAGE_SIZE);
+
+  const directMatch = hasQuery && searchIndex.directMatches.has(path);
+  const subtreeMatch = hasQuery && searchIndex.subtreeMatches.has(path);
   const valueClass =
     value === null ? "jsonNull" : typeof value === "number" ? "jsonNumber" : typeof value === "boolean" ? "jsonBool" : typeof value === "string" ? "jsonString" : "";
 
@@ -86,12 +122,55 @@ function JsonNode({
   }, [expandSignal, isContainer]);
 
   React.useEffect(() => {
-    if (collapseSignal > 0 && isContainer) setOpen(depth < 1);
+    if (collapseSignal > 0 && isContainer) {
+      setOpen(depth < 1);
+      setVisibleLimit(CHILDREN_PAGE_SIZE);
+    }
   }, [collapseSignal, depth, isContainer]);
 
   React.useEffect(() => {
-    if (query.trim() && subtreeMatch && isContainer) setOpen(true);
-  }, [isContainer, query, subtreeMatch]);
+    if (hasQuery && subtreeMatch && isContainer) setOpen(true);
+  }, [hasQuery, isContainer, subtreeMatch]);
+
+  const entries = React.useMemo(() => {
+    if (!isContainer || !open) return [];
+    return Array.isArray(value)
+      ? value.map((v, i) => [String(i), v] as const)
+      : Object.entries(value);
+  }, [isContainer, open, value]);
+
+  const containerCount = isContainer
+    ? Array.isArray(value)
+      ? value.length
+      : Object.keys(value).length
+    : 0;
+
+  // When searching, prioritize matching children so deep matches in huge arrays
+  // remain visible within the paginated window.
+  const displayedEntries = React.useMemo(() => {
+    if (!entries.length) return [];
+    const parentIsArray = Array.isArray(value);
+    if (hasQuery) {
+      const matching = entries.filter(([k]) =>
+        searchIndex.subtreeMatches.has(pathForChild(path, k, parentIsArray)),
+      );
+      if (matching.length > 0) return matching.slice(0, visibleLimit);
+    }
+    return entries.slice(0, visibleLimit);
+  }, [entries, hasQuery, path, searchIndex, value, visibleLimit]);
+
+  const totalForPagination = React.useMemo(() => {
+    if (!entries.length) return 0;
+    if (!hasQuery) return entries.length;
+    const parentIsArray = Array.isArray(value);
+    const matchingCount = entries.reduce(
+      (acc, [k]) => acc + (searchIndex.subtreeMatches.has(pathForChild(path, k, parentIsArray)) ? 1 : 0),
+      0,
+    );
+    return matchingCount > 0 ? matchingCount : entries.length;
+  }, [entries, hasQuery, path, searchIndex, value]);
+
+  const remaining = Math.max(0, totalForPagination - displayedEntries.length);
 
   return (
     <div className="jsonNode" style={{ paddingLeft: depth ? 14 : 0 }}>
@@ -103,7 +182,7 @@ function JsonNode({
         {isContainer ? <span className="jsonToggle">{open ? "▾" : "▸"}</span> : <span className="jsonToggle" />}
         {name != null ? <span className="jsonKey">{name}: </span> : null}
         {isContainer ? (
-          <span className="jsonMuted">{Array.isArray(value) ? `Array(${value.length})` : `Object(${entries.length})`}</span>
+          <span className="jsonMuted">{Array.isArray(value) ? `Array(${containerCount})` : `Object(${containerCount})`}</span>
         ) : (
           <span className={valueClass}>{summarize(value)}</span>
         )}
@@ -119,23 +198,37 @@ function JsonNode({
           {path}
         </button>
       </div>
-      {isContainer && open
-        ? entries.map(([k, v]) => (
+      {isContainer && open ? (
+        <>
+          {displayedEntries.map(([k, v]) => (
             <JsonNode
               key={k}
               name={k}
               value={v}
               depth={depth + 1}
               path={pathForChild(path, k, Array.isArray(value))}
-              query={query}
+              hasQuery={hasQuery}
+              searchIndex={searchIndex}
               expandSignal={expandSignal}
               collapseSignal={collapseSignal}
             />
-          ))
-        : null}
+          ))}
+          {remaining > 0 ? (
+            <div className="jsonNode" style={{ paddingLeft: 14 }}>
+              <button
+                type="button"
+                className="btnSmall"
+                onClick={() => setVisibleLimit((limit) => limit + CHILDREN_PAGE_SIZE)}
+              >
+                Show {Math.min(remaining, CHILDREN_PAGE_SIZE)} more ({remaining} remaining)
+              </button>
+            </div>
+          ) : null}
+        </>
+      ) : null}
     </div>
   );
-}
+});
 
 export default function JsonTreeViewer({
   path,
@@ -151,6 +244,7 @@ export default function JsonTreeViewer({
   const [parsed, setParsed] = React.useState<{ value: JsonValue } | null>(null);
   const [error, setError] = React.useState<string | null>(null);
   const [query, setQuery] = React.useState("");
+  const deferredQuery = React.useDeferredValue(query);
   const [expandSignal, setExpandSignal] = React.useState(0);
   const [collapseSignal, setCollapseSignal] = React.useState(0);
 
@@ -176,6 +270,12 @@ export default function JsonTreeViewer({
     };
   }, [path, readRange, size]);
 
+  const searchIndex = React.useMemo(
+    () => (parsed ? buildJsonSearchIndex(parsed.value, deferredQuery) : EMPTY_SEARCH_INDEX),
+    [parsed, deferredQuery],
+  );
+  const hasQuery = deferredQuery.trim().length > 0;
+
   if (error) {
     return (
       <div className="fileViewerCenter">
@@ -196,7 +296,6 @@ export default function JsonTreeViewer({
       </div>
     );
   }
-  const matchCount = countJsonMatches(parsed.value, query);
   return (
     <div className="jsonTreeViewer">
       <div className="fileViewerToolbar">
@@ -207,7 +306,7 @@ export default function JsonTreeViewer({
           onChange={(event) => setQuery(event.target.value)}
           placeholder="search keys/values"
         />
-        {query ? <span className="fileViewerMuted">{matchCount} matches</span> : null}
+        {query.trim() ? <span className="fileViewerMuted">{searchIndex.matchCount} matches</span> : null}
         <span className="pdfViewerSpacer" />
         <button type="button" className="btnSmall" onClick={() => setExpandSignal((value) => value + 1)}>
           Expand all
@@ -225,7 +324,8 @@ export default function JsonTreeViewer({
           value={parsed.value}
           depth={0}
           path="$"
-          query={query}
+          hasQuery={hasQuery}
+          searchIndex={searchIndex}
           expandSignal={expandSignal}
           collapseSignal={collapseSignal}
         />

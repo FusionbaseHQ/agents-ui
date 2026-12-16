@@ -151,6 +151,7 @@ type PageSize = { w: number; h: number };
 type RenderedPage = {
   canvas: HTMLCanvasElement;
   textLayer: HTMLElement | null;
+  textLayerTask: pdfjsLib.TextLayer | null;
   task: RenderTask | null;
   scale: number;
   touched: number;
@@ -162,6 +163,16 @@ function disposeRendered(entry: RenderedPage): void {
   } catch {
     /* already settled */
   }
+  try {
+    entry.textLayerTask?.cancel();
+  } catch {
+    /* already settled */
+  }
+  entry.textLayerTask = null;
+  // Zero backing bitmap dimensions before detaching so WebKit immediately
+  // releases the HiDPI IOSurface VRAM instead of waiting on GC.
+  entry.canvas.width = 0;
+  entry.canvas.height = 0;
   entry.canvas.remove();
   entry.textLayer?.remove();
 }
@@ -217,7 +228,7 @@ export default function PdfViewer({
   const transportRef = React.useRef<TauriRangeTransport | null>(null);
   const slotRefs = React.useRef<Map<number, HTMLDivElement>>(new Map());
   const renderedRef = React.useRef<Map<number, RenderedPage>>(new Map());
-  const renderingRef = React.useRef<Set<number>>(new Set());
+  const renderingRef = React.useRef<Map<number, number>>(new Map());
   const renderQueueRef = React.useRef<number[]>([]); // pages waiting for a render slot
   const activeRendersRef = React.useRef(0); // in-flight render tasks (<= MAX_CONCURRENT_RENDERS)
   const pageSizeRef = React.useRef<Map<number, PageSize>>(new Map()); // unscaled (PDF points)
@@ -282,9 +293,9 @@ export default function PdfViewer({
         existing.touched = ++lruClockRef.current;
         return;
       }
-      if (renderingRef.current.has(n)) return;
-      renderingRef.current.add(n);
       const seq = renderSeqRef.current;
+      if (renderingRef.current.get(n) === seq) return;
+      renderingRef.current.set(n, seq);
       let page: Awaited<ReturnType<PDFDocumentProxy["getPage"]>> | null = null;
       try {
         page = await pdf.getPage(n);
@@ -334,29 +345,34 @@ export default function PdfViewer({
         const stale = renderedRef.current.get(n);
         if (stale) disposeRendered(stale);
         slot.replaceChildren(canvas);
-        const entry: RenderedPage = { canvas, textLayer: null, task, scale: targetScale, touched: ++lruClockRef.current };
+        const entry: RenderedPage = { canvas, textLayer: null, textLayerTask: null, task, scale: targetScale, touched: ++lruClockRef.current };
         renderedRef.current.set(n, entry);
         await task.promise;
         // Selectable/searchable/screen-reader text overlay aligned to the canvas.
         // Additive and best-effort: a failure here never blanks the page.
-        try {
-          const textLayerDiv = document.createElement("div");
-          textLayerDiv.className = "pdfTextLayer";
-          textLayerDiv.style.setProperty("--scale-factor", String(targetScale * display.scaleFactor));
-          textLayerDiv.style.width = `${Math.floor(viewport.width)}px`;
-          textLayerDiv.style.height = `${Math.floor(viewport.height)}px`;
-          const textLayer = new pdfjsLib.TextLayer({
-            textContentSource: page.streamTextContent({ includeMarkedContent: true }),
-            container: textLayerDiv,
-            viewport,
-          });
-          await textLayer.render();
-          if (seq === renderSeqRef.current && renderedRef.current.get(n) === entry && canvas.isConnected) {
-            slot.appendChild(textLayerDiv);
-            entry.textLayer = textLayerDiv;
+        if (seq === renderSeqRef.current && renderedRef.current.get(n) === entry && canvas.isConnected) {
+          try {
+            const textLayerDiv = document.createElement("div");
+            textLayerDiv.className = "pdfTextLayer";
+            textLayerDiv.style.setProperty("--scale-factor", String(targetScale * display.scaleFactor));
+            textLayerDiv.style.width = `${Math.floor(viewport.width)}px`;
+            textLayerDiv.style.height = `${Math.floor(viewport.height)}px`;
+            const textLayer = new pdfjsLib.TextLayer({
+              textContentSource: page.streamTextContent({ includeMarkedContent: true }),
+              container: textLayerDiv,
+              viewport,
+            });
+            entry.textLayerTask = textLayer;
+            await textLayer.render();
+            if (entry.textLayerTask === textLayer) entry.textLayerTask = null;
+            if (seq === renderSeqRef.current && renderedRef.current.get(n) === entry && canvas.isConnected) {
+              slot.appendChild(textLayerDiv);
+              entry.textLayer = textLayerDiv;
+            }
+          } catch {
+            entry.textLayerTask = null;
+            /* text layer unavailable — canvas still renders */
           }
-        } catch {
-          /* text layer unavailable — canvas still renders */
         }
         page.cleanup();
         page = null;
@@ -381,7 +397,9 @@ export default function PdfViewer({
           setRenderError(message);
         }
       } finally {
-        renderingRef.current.delete(n);
+        if (renderingRef.current.get(n) === seq) {
+          renderingRef.current.delete(n);
+        }
         evictExcess();
       }
     },
@@ -401,7 +419,7 @@ export default function PdfViewer({
         existing.touched = ++lruClockRef.current;
         continue;
       }
-      if (renderingRef.current.has(n)) continue;
+      if (renderingRef.current.get(n) === renderSeqRef.current) continue;
       activeRendersRef.current += 1;
       void renderPage(n).finally(() => {
         activeRendersRef.current -= 1;
@@ -587,10 +605,13 @@ export default function PdfViewer({
   }, [status, scheduleRender, evictExcess]);
 
   // Fit-to-width: derive the scale from the viewport and page-1 width, and keep
-  // it in sync as the panel resizes (only while Fit is engaged).
+  // it in sync as the panel resizes (only while Fit is engaged). Trailing
+  // debounce avoids tearing down and re-rasterizing canvases at 60Hz during
+  // continuous panel/window drags.
   React.useEffect(() => {
     const el = listRef.current;
     if (!el || !defaultSize || !fitWidth) return;
+    let timer: number | null = null;
     const apply = () => {
       const avail = el.clientWidth - LIST_PADDING * 2;
       if (avail <= 0) return;
@@ -598,10 +619,20 @@ export default function PdfViewer({
       const next = clampScale(avail / baseWidth);
       setScale((prev) => (Math.abs(prev - next) > 0.001 ? next : prev));
     };
+    const scheduleApply = () => {
+      if (timer !== null) window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        timer = null;
+        apply();
+      }, 120);
+    };
     apply();
-    const ro = new ResizeObserver(apply);
+    const ro = new ResizeObserver(scheduleApply);
     ro.observe(el);
-    return () => ro.disconnect();
+    return () => {
+      if (timer !== null) window.clearTimeout(timer);
+      ro.disconnect();
+    };
   }, [defaultSize, fitWidth, status, rotation]);
 
   // Zoom or rotation changed: the cached canvases are now the wrong resolution

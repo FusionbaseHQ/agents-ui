@@ -7,6 +7,8 @@ import React from "react";
 import { shortenPathSmart } from "../pathDisplay";
 import { useClampedMenuPosition } from "../hooks/useClampedMenuPosition";
 import { Icon } from "./Icon";
+import { FolderBar, useFolderPlaces, type FolderBarHandle } from "./FolderBar";
+import { localPlacesKey, sshPlacesKey } from "../utils/folders";
 import {
   FILESYSTEM_TEXT_INPUT_PROPS,
   armImeSubmitSuppression,
@@ -17,8 +19,10 @@ import {
 } from "./filesystemInput";
 import { ConfirmActionModal } from "./modals/ConfirmActionModal";
 import { PathPickerModal } from "./modals/PathPickerModal";
+import { showToast } from "../ui";
 
-// Cache for downloaded SSH files to avoid re-downloading during the same session
+// Bounded LRU cache for downloaded SSH files to avoid re-downloading during the same session
+const MAX_SSH_FILE_CACHE_ENTRIES = 64;
 const sshFileCache = new Map<string, string>();
 const dragIconCache = new Map<"file" | "folder", string>();
 
@@ -270,6 +274,7 @@ function relativePath(rootDir: string, absolutePath: string): string {
   const root = normalizePath(rootDir);
   const path = normalizePath(absolutePath);
   if (path === root) return "";
+  if (root === "/" && path.startsWith("/")) return path.slice(1);
   if (path.startsWith(`${root}/`)) return path.slice(root.length + 1);
   return path;
 }
@@ -351,13 +356,15 @@ function createTransferId(): string {
   return `ssh-download-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 }
 
-const POLL_INTERVAL_MS = 5_000;
+// Low-frequency safety-net fallback poll for SSH (the dedicated backend
+// ssh-fs-watcher thread pushes near-real-time `fs-changed` events).
+const POLL_INTERVAL_MS = 15_000;
 const POLL_MAX_PER_TICK = 5;
 const MAX_GLOBAL_SSH_POLLS_IN_FLIGHT = 5;
-const MUTATION_COOLDOWN_MS = 8_000;
+const MUTATION_COOLDOWN_MS = 1_200;
 // A poll tick (or hidden period) this many intervals late means the machine
 // slept or the app idled long enough for the shared SSH connection to die.
-const STALE_CONNECTION_GAP_FACTOR = 6;
+const STALE_CONNECTION_GAP_FACTOR = 2;
 const FILE_EXPLORER_ROW_HEIGHT = 28;
 
 // A timed-out frontend Promise cannot cancel a Tauri command. Keep the permit
@@ -463,6 +470,12 @@ export function FileExplorerPanel({
   provider,
   sshTarget,
   sshConnectionState,
+  projectFolder,
+  temporary,
+  terminalPath,
+  sshRootError,
+  onRetrySshRoot,
+  onNavigateFolder,
   rootDir,
   persistedState,
   activeFilePath,
@@ -472,11 +485,18 @@ export function FileExplorerPanel({
   onClose,
   onPathRenamed,
   onPathDeleted,
+  onPrefetchEditor,
 }: {
   isOpen: boolean;
   provider: "local" | "ssh";
   sshTarget?: string | null;
   sshConnectionState?: "connected" | "reconnecting" | "disconnected";
+  temporary?: boolean;
+  projectFolder?: { path: string; label: string } | null;
+  terminalPath?: string | null;
+  sshRootError?: string | null;
+  onRetrySshRoot?: () => void;
+  onNavigateFolder?: (tree: FileExplorerPersistedState) => void;
   rootDir: string;
   persistedState?: FileExplorerPersistedState | null;
   activeFilePath: string | null;
@@ -486,6 +506,7 @@ export function FileExplorerPanel({
   onClose: () => void;
   onPathRenamed?: (fromPath: string, toPath: string) => void;
   onPathDeleted?: (path: string) => void;
+  onPrefetchEditor?: () => void;
 }) {
   const root = React.useMemo(
     () => (provider === "ssh" ? normalizeSshRootPath(rootDir) : normalizePath(rootDir)),
@@ -496,7 +517,7 @@ export function FileExplorerPanel({
   const [sshEffectiveUserLoading, setSshEffectiveUserLoading] = React.useState(false);
   React.useEffect(() => {
     let cancelled = false;
-    if (provider !== "ssh" || !sshTargetValue) {
+    if (provider !== "ssh" || !sshTargetValue || (sshConnectionState && sshConnectionState !== "connected")) {
       setSshEffectiveUser(null);
       setSshEffectiveUserLoading(false);
       return;
@@ -519,7 +540,7 @@ export function FileExplorerPanel({
     return () => {
       cancelled = true;
     };
-  }, [provider, sshTargetValue]);
+  }, [provider, sshTargetValue, sshConnectionState]);
   const rootPathLabel = React.useMemo(() => {
     if (provider !== "ssh") return shortenPathSmart(rootDir, 46);
     const label = basename(root);
@@ -533,6 +554,14 @@ export function FileExplorerPanel({
   }, [provider, root, rootDir, sshTargetValue]);
   const [expandedDirs, setExpandedDirs] = React.useState<Set<string>>(() => new Set([root]));
   const [dirStateByPath, setDirStateByPath] = React.useState<Record<string, DirectoryState>>({});
+  const folderBarRef = React.useRef<FolderBarHandle>(null);
+  const canNavigate = Boolean(onNavigateFolder && (provider === "local" || sshTargetValue));
+  const placesKey = provider === "local" ? localPlacesKey
+    : sshPlacesKey(sshTargetValue, sshEffectiveUserLoading ? null : sshEffectiveUser);
+  const places = useFolderPlaces(
+    canNavigate && !temporary ? placesKey : null,
+    root && dirStateByPath[root] && !dirStateByPath[root].loading && !dirStateByPath[root].error ? root : null,
+  );
   const panelRef = React.useRef<HTMLElement | null>(null);
   const listRef = React.useRef<HTMLDivElement | null>(null);
   const [scrollTop, setScrollTop] = React.useState(0);
@@ -620,12 +649,16 @@ export function FileExplorerPanel({
   }, [scrollTop]);
 
   const rootRef = React.useRef(root);
+  const treeRevision = React.useRef(0);
   React.useLayoutEffect(() => {
+    treeRevision.current += 1;
     rootRef.current = root;
-    lastRevealPathRef.current = null;
+    // Plain folder navigation leaves the active editor tab alone. In particular
+    // do not expand its old ancestors or issue another listing on the new root.
+    if (!canNavigate) lastRevealPathRef.current = null;
     pendingRevealPathRef.current = null;
     pendingScrollAnchorRef.current = null;
-  }, [root]);
+  }, [root, canNavigate]);
 
   const onPersistStateRef = React.useRef(onPersistState);
   React.useEffect(() => {
@@ -636,6 +669,7 @@ export function FileExplorerPanel({
   const [refreshing, setRefreshing] = React.useState(false);
   const pollIntervalRef = React.useRef<number | null>(null);
   const inFlightPollsRef = React.useRef<Set<string>>(new Set());
+  const pendingRepollRef = React.useRef<Set<string>>(new Set());
   const lastPollTimeRef = React.useRef<Map<string, number>>(new Map());
   const mutationCooldownRef = React.useRef<Map<string, number>>(new Map());
 
@@ -726,10 +760,8 @@ export function FileExplorerPanel({
     schedulePersist(250);
   }, [buildPersistedTreeSnapshot, dirStateByPath, expandedDirs, isOpen, root, schedulePersist]);
 
-  React.useEffect(() => {
-    if (!isOpen) return;
-    schedulePersist(700);
-  }, [isOpen, schedulePersist, scrollTop]);
+  // Note: scrollTop is captured via scrollTopRef and persisted on unmount/close
+  // and on tree changes, avoiding App re-renders + localStorage writes on every scroll.
 
   React.useLayoutEffect(() => {
     return () => {
@@ -744,8 +776,9 @@ export function FileExplorerPanel({
   const loadDirectory = React.useCallback(
     async (path: string) => {
       const dirPath = normalizePath(path);
-      if (!root || !dirPath) return;
-      const requestRoot = root;
+      if (!root || !dirPath || rootRef.current !== root) return;
+      const requestTree = treeRevision.current;
+      if (provider === "ssh") lastPollTimeRef.current.set(dirPath, Date.now());
       setDirStateByPath((prev) => ({
         ...prev,
         [dirPath]: {
@@ -764,13 +797,13 @@ export function FileExplorerPanel({
             : await invoke<FsEntry[]>("list_fs_entries", { root, path: dirPath });
         // The root changed while this request was in flight: its result
         // describes a directory of the previous tree.
-        if (rootRef.current !== requestRoot) return;
+        if (treeRevision.current !== requestTree) return;
         setDirStateByPath((prev) => ({
           ...prev,
           [dirPath]: { entries, loading: false, error: null },
         }));
       } catch (err) {
-        if (rootRef.current !== requestRoot) return;
+        if (treeRevision.current !== requestTree) return;
         const message = err instanceof Error ? err.message : String(err);
         setDirStateByPath((prev) => ({
           ...prev,
@@ -792,10 +825,15 @@ export function FileExplorerPanel({
     async (dirPath: string): Promise<void> => {
       const path = normalizePath(dirPath);
       const isSshPoll = provider === "ssh";
-      if (!root) return;
-      const requestRoot = root;
+      if (!root || rootRef.current !== root) return;
+      const requestTree = treeRevision.current;
       if (isSshPoll && (downloadBusy || downloadSingleFlightRef.current)) return;
-      if (inFlightPollsRef.current.has(path)) return;
+      if (inFlightPollsRef.current.has(path)) {
+        // Don't drop a change event that arrived while a listing is already in
+        // flight; schedule one follow-up refresh once this call completes.
+        pendingRepollRef.current.add(path);
+        return;
+      }
       if (isSshPoll && globalSshPollsInFlight >= MAX_GLOBAL_SSH_POLLS_IN_FLIGHT) return;
 
       inFlightPollsRef.current.add(path);
@@ -810,7 +848,7 @@ export function FileExplorerPanel({
           ? await invoke<FsEntry[]>("ssh_list_fs_entries", { target: sshTargetValue, root, path, background: true })
           : await invoke<FsEntry[]>("list_fs_entries", { root, path });
 
-        if (rootRef.current !== requestRoot) return;
+        if (treeRevision.current !== requestTree) return;
         // Guard: discard result if dir was collapsed/renamed/removed while polling
         if (!expandedDirsRef.current.has(path) && path !== rootRef.current) return;
 
@@ -868,6 +906,7 @@ export function FileExplorerPanel({
           [path]: { entries, loading: false, error: null },
         }));
       } catch (error) {
+        if (treeRevision.current !== requestTree) return;
         const message = error instanceof Error ? error.message : String(error);
         if (isUnsupportedFilenameEncodingError(message)) {
           setDirStateByPath((prev) => ({
@@ -883,10 +922,23 @@ export function FileExplorerPanel({
       } finally {
         inFlightPollsRef.current.delete(path);
         if (isSshPoll) globalSshPollsInFlight = Math.max(0, globalSshPollsInFlight - 1);
+        if (
+          pendingRepollRef.current.delete(path) &&
+          mountedRef.current &&
+          treeRevision.current === requestTree &&
+          (expandedDirsRef.current.has(path) || path === rootRef.current)
+        ) {
+          queueMicrotask(() => {
+            void pollDirectoryRef.current(path);
+          });
+        }
       }
     },
     [downloadBusy, provider, root, sshTargetValue],
   );
+
+  const pollDirectoryRef = React.useRef(pollDirectory);
+  pollDirectoryRef.current = pollDirectory;
 
   React.useEffect(() => {
     const el = listRef.current;
@@ -1013,6 +1065,10 @@ export function FileExplorerPanel({
     // Filter candidates: not in-flight, not in mutation cooldown
     const candidates = expanded.filter((dir) => {
       if (inFlightPollsRef.current.has(dir)) return false;
+      // Starting the fallback timer also runs a poll. Skip fresh foreground
+      // listings without suppressing watcher events or a manual refresh.
+      const last = lastPollTimeRef.current.get(dir);
+      if (last !== undefined && now >= last && now - last < 1000) return false;
       const mutatedAt = mutationCooldownRef.current.get(dir);
       if (mutatedAt && now - mutatedAt < MUTATION_COOLDOWN_MS) return false;
       return true;
@@ -1083,7 +1139,7 @@ export function FileExplorerPanel({
   // timer and visibility effects allowed visibility restore to create a timer
   // that neither effect later owned, so it survived downloads and unmounts.
   React.useEffect(() => {
-    if (!isOpen || provider !== "ssh" || downloadBusy) return;
+    if (!isOpen || provider !== "ssh" || !root || downloadBusy) return;
     if (sshConnectionState === "reconnecting" || sshConnectionState === "disconnected") return;
 
     // A tick arriving much later than scheduled, or a return from a long
@@ -1132,7 +1188,7 @@ export function FileExplorerPanel({
       document.removeEventListener("visibilitychange", handleVisibilityChange);
       stopPolling();
     };
-  }, [downloadBusy, isOpen, provider, sshConnectionState, pollExpandedDirs]);
+  }, [downloadBusy, isOpen, provider, root, sshConnectionState, pollExpandedDirs]);
 
   // --- Local filesystem watcher (OS-native, via notify crate) ---
   const watcherIdRef = React.useRef<string | null>(null);
@@ -1167,13 +1223,13 @@ export function FileExplorerPanel({
 
       // Listen for fs-changed events
       unlisten = await listen<{ path: string; watcherId: string }>("fs-changed", (event) => {
-        if (event.payload.watcherId !== watcherId) return;
+        if (stopped || rootRef.current !== root || event.payload.watcherId !== watcherId) return;
 
-        // Skip if directory is in mutation cooldown
+        // Skip if directory is in brief post-UI-mutation cooldown
         const cooldownAt = mutationCooldownRef.current.get(event.payload.path);
         if (cooldownAt && Date.now() - cooldownAt < MUTATION_COOLDOWN_MS) return;
 
-        void pollDirectory(event.payload.path);
+        void pollDirectoryRef.current(event.payload.path);
       });
 
       if (stopped && unlisten) {
@@ -1189,7 +1245,111 @@ export function FileExplorerPanel({
       if (unlisten) unlisten();
       invoke("stop_fs_watcher", { watcherId }).catch(() => {});
     };
-  }, [isOpen, provider, root, pollDirectory]);
+  }, [isOpen, provider, root]);
+
+  // --- Dedicated background-thread SSH filesystem watcher ---
+  const sshWatcherIdRef = React.useRef<string | null>(null);
+  React.useEffect(() => {
+    if (!isOpen || provider !== "ssh" || !sshTargetValue || !root || downloadBusy) return;
+    if (sshConnectionState === "reconnecting" || sshConnectionState === "disconnected") return;
+
+    let stopped = false;
+    let activeWatcherId: string | null = null;
+    let unlisten: (() => void) | null = null;
+
+    const stopWatcher = () => {
+      const idToStop = activeWatcherId;
+      activeWatcherId = null;
+      if (sshWatcherIdRef.current === idToStop) {
+        sshWatcherIdRef.current = null;
+      }
+      if (unlisten) {
+        unlisten();
+        unlisten = null;
+      }
+      if (idToStop) {
+        invoke("stop_ssh_fs_watcher", { watcherId: idToStop }).catch(() => {});
+      }
+    };
+
+    const startWatcher = async () => {
+      if (stopped || document.hidden || activeWatcherId) return;
+      const watcherId = `ssh-fw-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+      activeWatcherId = watcherId;
+      sshWatcherIdRef.current = watcherId;
+
+      try {
+        const stopListening = await listen<{ path: string; watcherId: string }>("fs-changed", (event) => {
+          if (event.payload.watcherId !== watcherId) return;
+          const cooldownAt = mutationCooldownRef.current.get(event.payload.path);
+          if (cooldownAt && Date.now() - cooldownAt < MUTATION_COOLDOWN_MS) return;
+          void pollDirectoryRef.current(event.payload.path);
+        });
+        if (stopped || activeWatcherId !== watcherId) {
+          stopListening();
+          return;
+        }
+        unlisten = stopListening;
+
+        const initialPaths = Array.from(expandedDirsRef.current);
+        const startPaths = initialPaths.length > 0 ? initialPaths : [root];
+        await invoke("start_ssh_fs_watcher", {
+          watcherId,
+          target: sshTargetValue,
+          root,
+          paths: startPaths,
+        });
+        if (stopped || activeWatcherId !== watcherId) {
+          invoke("stop_ssh_fs_watcher", { watcherId }).catch(() => {});
+          return;
+        }
+        const currentPaths = Array.from(expandedDirsRef.current);
+        const latestPaths = currentPaths.length > 0 ? currentPaths : [root];
+        if (
+          latestPaths.length !== startPaths.length ||
+          latestPaths.some((p, i) => p !== startPaths[i])
+        ) {
+          invoke("update_ssh_fs_watcher_paths", {
+            watcherId,
+            paths: latestPaths,
+          }).catch(() => {});
+        }
+      } catch (e) {
+        console.warn("[ssh_fs_watcher] Failed to start watcher:", e);
+        if (activeWatcherId === watcherId) {
+          stopWatcher();
+        }
+      }
+    };
+
+    const handleVisibility = () => {
+      if (document.hidden) {
+        stopWatcher();
+      } else {
+        void startWatcher();
+      }
+    };
+
+    void startWatcher();
+    document.addEventListener("visibilitychange", handleVisibility);
+
+    return () => {
+      stopped = true;
+      document.removeEventListener("visibilitychange", handleVisibility);
+      stopWatcher();
+    };
+  }, [downloadBusy, isOpen, provider, root, sshConnectionState, sshTargetValue]);
+
+  React.useEffect(() => {
+    if (!isOpen || provider !== "ssh" || !root) return;
+    const watcherId = sshWatcherIdRef.current;
+    if (!watcherId) return;
+    const paths = expandedDirs.has(root) ? Array.from(expandedDirs) : [root];
+    invoke("update_ssh_fs_watcher_paths", {
+      watcherId,
+      paths: paths.length > 0 ? paths : [root],
+    }).catch(() => {});
+  }, [expandedDirs, isOpen, provider, root]);
 
   React.useEffect(() => {
     if (!contextMenu) return;
@@ -1490,7 +1650,7 @@ export function FileExplorerPanel({
   }, [visibleItems]);
 
   React.useEffect(() => {
-    if (!isOpen || !activeFilePath) {
+    if (!isOpen || !activeFilePath || !root) {
       lastRevealPathRef.current = null;
       pendingRevealPathRef.current = null;
       return;
@@ -2097,6 +2257,9 @@ export function FileExplorerPanel({
         const cacheKey = `${sshTargetValue}:${entry.path}`;
         const cached = sshFileCache.get(cacheKey);
         if (cached) {
+          // Refresh LRU order
+          sshFileCache.delete(cacheKey);
+          sshFileCache.set(cacheKey, cached);
           localPath = cached;
         } else {
           if (
@@ -2114,8 +2277,12 @@ export function FileExplorerPanel({
             root,
             remotePath: entry.path,
           });
-          // Cache for future drags
+          // Cache for future drags (LRU bounded)
           sshFileCache.set(cacheKey, localPath);
+          if (sshFileCache.size > MAX_SSH_FILE_CACHE_ENTRIES) {
+            const oldestKey = sshFileCache.keys().next().value;
+            if (oldestKey !== undefined) sshFileCache.delete(oldestKey);
+          }
           setDragPreparing(null);
         }
       }
@@ -2254,13 +2421,25 @@ export function FileExplorerPanel({
       };
 
       try {
-        unlistenWebview = await getCurrentWebview().onDragDropEvent(handleEvent);
+        const stopWebview = await getCurrentWebview().onDragDropEvent(handleEvent);
+        if (cancelled) {
+          stopWebview();
+          return;
+        }
+        unlistenWebview = stopWebview;
       } catch (err) {
         console.error("Failed to register drag-drop listener (webview):", err);
       }
 
+      if (cancelled) return;
+
       try {
-        unlistenWindow = await getCurrentWindow().onDragDropEvent(handleEvent);
+        const stopWindow = await getCurrentWindow().onDragDropEvent(handleEvent);
+        if (cancelled) {
+          stopWindow();
+          return;
+        }
+        unlistenWindow = stopWindow;
       } catch (err) {
         console.error("Failed to register drag-drop listener (window):", err);
       }
@@ -2308,13 +2487,24 @@ export function FileExplorerPanel({
   if (!isOpen) return null;
 
   return (
-    <aside className="fileExplorerPanel" aria-label="Files" ref={panelRef}>
+    <aside className="fileExplorerPanel" aria-label="Files" ref={panelRef}
+      data-folder-navigation={canNavigate ? "true" : undefined}
+      tabIndex={canNavigate ? -1 : undefined}
+      onKeyDown={(e) => {
+        if (!canNavigate || !(e.metaKey || e.ctrlKey) || !e.shiftKey || e.altKey ||
+            e.key.toLowerCase() !== "g" || e.nativeEvent.isComposing ||
+            (e.target as HTMLElement).closest(".modal, [role=dialog]")) return;
+        e.preventDefault();
+        e.stopPropagation();
+        setContextMenu(null);
+        folderBarRef.current?.edit();
+      }}>
       <div className="fileExplorerHeader">
         <div className="fileExplorerTitle">
           <span>Files</span>
-          <span className="fileExplorerPath" title={rootPathTitle}>
+          {!canNavigate && <span className="fileExplorerPath" title={rootPathTitle}>
             {rootPathLabel}
-          </span>
+          </span>}
           {provider === "ssh" && (
             <span
               className="fileExplorerSshUser"
@@ -2334,7 +2524,7 @@ export function FileExplorerPanel({
             className="btnSmall btnIcon"
             onClick={refreshRoot}
             title="Refresh"
-            disabled={refreshing}
+            disabled={refreshing || !root}
           >
             <Icon name="refresh" className={refreshing ? "iconSpin" : undefined} />
           </button>
@@ -2344,6 +2534,24 @@ export function FileExplorerPanel({
         </div>
       </div>
 
+      {canNavigate && (
+        <FolderBar ref={folderBarRef} root={root} target={provider === "ssh" ? sshTargetValue : null}
+          projectFolder={projectFolder} terminalPath={terminalPath} places={places}
+          onNavigate={(path, entries) => {
+            if (provider === "ssh") lastPollTimeRef.current.set(path, Date.now());
+            const state = { entries, error: null, loading: false };
+            if (path === root) {
+              setDirStateByPath((prev) => ({ ...prev, [path]: state }));
+              return;
+            }
+            // Reuse the validated listing on the initial paint of the new root.
+            setExpandedDirs(new Set([path]));
+            setDirStateByPath({ [path]: state });
+            lastRevealPathRef.current = activeFilePath;
+            onNavigateFolder?.({ root: path, expandedDirs: [path], scrollTop: 0, dirStateByPath: { [path]: state } });
+          }}
+        />
+      )}
       <div
         className={[
           "fileExplorerList",
@@ -2353,8 +2561,14 @@ export function FileExplorerPanel({
           .join(" ")}
         role="tree"
         ref={listRef}
+        onMouseEnter={onPrefetchEditor}
       >
-        {visibleItems.length === 0 ? (
+        {!root && sshRootError ? (
+          <div className="fileExplorerRow fileExplorerMeta fileExplorerRootError" role="alert">
+            <span className="fileExplorerRootErrorText" title={sshRootError}>Could not open remote files: {sshRootError}</span>
+            <button type="button" className="btnSmall" onClick={onRetrySshRoot}>Retry</button>
+          </div>
+        ) : visibleItems.length === 0 ? (
           <div className="empty">No files.</div>
         ) : (
           (() => {
@@ -2478,6 +2692,19 @@ export function FileExplorerPanel({
           >
             Open terminal here
           </button>
+          {canNavigate && contextMenu.entry.isDir && (
+            <>
+              <button type="button" role="menuitem" className="sidebarActionMenuItem" onClick={() => {
+                folderBarRef.current?.open(contextMenu.entry.path);
+                setContextMenu(null);
+              }}>Open as file tree root</button>
+              <button type="button" role="menuitem" className="sidebarActionMenuItem"
+                disabled={!places.enabled} onClick={() => {
+                  places.toggle(contextMenu.entry.path);
+                  setContextMenu(null);
+                }}>{places.pins.includes(contextMenu.entry.path) ? "Unpin folder" : "Pin folder"}</button>
+            </>
+          )}
           {!contextMenu.entry.isDir ? (
             <>
               <button
@@ -2547,7 +2774,12 @@ export function FileExplorerPanel({
                 role="menuitem"
                 onClick={() => {
                   const folder = contextMenu.entry.isDir ? contextMenu.entry.path : dirname(contextMenu.entry.path);
-                  void invoke("open_path_in_file_manager", { path: folder }).catch(() => {});
+                  void invoke("open_path_in_file_manager", { path: folder }).catch((err) => {
+                    showToast({
+                      tone: "error",
+                      message: `Failed to open in file manager: ${String(err)}`,
+                    });
+                  });
                   setContextMenu(null);
                 }}
               >
@@ -2559,7 +2791,12 @@ export function FileExplorerPanel({
                 role="menuitem"
                 onClick={() => {
                   const folder = contextMenu.entry.isDir ? contextMenu.entry.path : dirname(contextMenu.entry.path);
-                  void invoke("open_path_in_vscode", { path: folder }).catch(() => {});
+                  void invoke("open_path_in_vscode", { path: folder }).catch((err) => {
+                    showToast({
+                      tone: "error",
+                      message: `Failed to open in VS Code: ${String(err)}`,
+                    });
+                  });
                   setContextMenu(null);
                 }}
               >

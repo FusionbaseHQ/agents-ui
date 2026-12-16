@@ -32,6 +32,7 @@ const BACKEND_SEARCH_LIMIT = 300;
 const MIN_BACKEND_QUERY_LENGTH = 2;
 const MAX_RESULTS = 80;
 const SAMPLE_CACHE_TTL_MS = 60_000;
+const MAX_CACHED_ROOTS = 12;
 const IGNORED_DIRS = new Set([
   ".git",
   ".hg",
@@ -63,7 +64,7 @@ function sampleCacheKey(provider: "local" | "ssh", root: string, target: string)
 
 function relativePath(rootDir: string, path: string): string {
   const root = rootDir.replace(/\/+$/, "");
-  if (!root || path === root) return path;
+  if (!rootDir || path === root) return path;
   return path.startsWith(`${root}/`) ? path.slice(root.length + 1) : path;
 }
 
@@ -184,6 +185,7 @@ export function WorkspaceFileSearch({
             provider === "ssh"
               ? await invoke<FsEntry[]>("ssh_list_fs_entries", { target, root, path: dir })
               : await invoke<FsEntry[]>("list_fs_entries", { root, path: dir });
+          if (cancelled) return;
 
           const sortedChildren = sortForSearch(children);
           const dirs: FsEntry[] = [];
@@ -234,7 +236,16 @@ export function WorkspaceFileSearch({
           (capped ? " (limited)" : "") +
           (skipped ? " - some folders skipped" : "") +
           ` - type ${MIN_BACKEND_QUERY_LENGTH}+ chars to search all`;
-      sampleCache.set(cacheKey, { entries: finalEntries, status, createdAt: Date.now() });
+      // Each location visited in the tree can now have its own file sample.
+      const now = Date.now();
+      for (const [key, sample] of sampleCache) {
+        if (now - sample.createdAt > SAMPLE_CACHE_TTL_MS) sampleCache.delete(key);
+      }
+      if (sampleCache.size >= MAX_CACHED_ROOTS) {
+        const oldest = sampleCache.keys().next();
+        if (!oldest.done) sampleCache.delete(oldest.value);
+      }
+      sampleCache.set(cacheKey, { entries: finalEntries, status, createdAt: now });
       setSampleEntries(finalEntries);
       setSampleStatus(status);
     })();
@@ -365,17 +376,40 @@ export function WorkspaceFileSearch({
     [onClose, openResult, results.length, selectedIndex],
   );
 
+  const listboxId = React.useId();
   if (!isOpen) return null;
+
+  const activeOptionId =
+    results.length > 0 && selectedIndex >= 0 && selectedIndex < results.length
+      ? `${listboxId}-opt-${selectedIndex}`
+      : undefined;
 
   return (
     <div className="workspaceFileSearchBackdrop" onClick={onClose}>
-      <div className="workspaceFileSearch" onClick={(event) => event.stopPropagation()}>
+      <div
+        className="workspaceFileSearch"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Search workspace files"
+        onClick={(event) => event.stopPropagation()}
+        onKeyDown={(event) => {
+          if (event.key === "Tab") {
+            event.preventDefault();
+            inputRef.current?.focus();
+          }
+        }}
+      >
         <div className="workspaceFileSearchInputRow">
           <Icon name="search" size={15} />
           <input
             {...FILESYSTEM_TEXT_INPUT_PROPS}
             ref={inputRef}
             className="workspaceFileSearchInput"
+            role="combobox"
+            aria-expanded={results.length > 0}
+            aria-controls={listboxId}
+            aria-activedescendant={activeOptionId}
+            aria-autocomplete="list"
             value={query}
             onChange={(event) => setQuery(event.target.value)}
             onCompositionStart={() => {
@@ -397,7 +431,12 @@ export function WorkspaceFileSearch({
         >
           {status}
         </div>
-        <div className="workspaceFileSearchList">
+        <div
+          id={listboxId}
+          className="workspaceFileSearchList"
+          role="listbox"
+          aria-label="Matching files"
+        >
           {results.length === 0 ? (
             <div className="workspaceFileSearchEmpty">
               {query.trim().length >= MIN_BACKEND_QUERY_LENGTH && searchState.loading
@@ -410,7 +449,10 @@ export function WorkspaceFileSearch({
             results.map((item, index) => (
               <button
                 key={item.entry.path}
+                id={`${listboxId}-opt-${index}`}
                 type="button"
+                role="option"
+                aria-selected={index === selectedIndex}
                 className={`workspaceFileSearchItem ${index === selectedIndex ? "workspaceFileSearchItemSelected" : ""}`}
                 onMouseEnter={() => setSelectedIndex(index)}
                 onClick={() => openResult(index)}

@@ -60,17 +60,46 @@ function parseSheet(bytes: Uint8Array, name: string) {
   };
 }
 
+let cachedBytes: Uint8Array | null = null;
+const cachedSheets = new Map<string, ReturnType<typeof parseSheet>>();
+const MAX_CACHED_SHEETS = 8;
+
 self.addEventListener("message", (event: MessageEvent) => {
   const request = event.data as
     | { id: number; type: "sheetNames"; bytes: Uint8Array }
-    | { id: number; type: "sheet"; bytes: Uint8Array; name: string };
+    | { id: number; type: "sheet"; bytes?: Uint8Array; name: string };
 
   try {
     if (request.type === "sheetNames") {
+      cachedBytes = request.bytes;
+      cachedSheets.clear();
       self.postMessage({ id: request.id, ok: true, sheetNames: parseSheetNames(request.bytes) });
       return;
     }
-    self.postMessage({ id: request.id, ok: true, sheet: parseSheet(request.bytes, request.name) });
+    if (request.bytes) {
+      if (cachedBytes !== request.bytes) {
+        cachedBytes = request.bytes;
+        cachedSheets.clear();
+      }
+    }
+    const cached = cachedSheets.get(request.name);
+    if (cached) {
+      cachedSheets.delete(request.name);
+      cachedSheets.set(request.name, cached);
+      self.postMessage({ id: request.id, ok: true, sheet: cached });
+      return;
+    }
+    const bytes = request.bytes ?? cachedBytes;
+    if (!bytes) {
+      throw new Error("Workbook bytes not loaded in worker");
+    }
+    const parsed = parseSheet(bytes, request.name);
+    cachedSheets.set(request.name, parsed);
+    if (cachedSheets.size > MAX_CACHED_SHEETS) {
+      const oldest = cachedSheets.keys().next().value;
+      if (oldest !== undefined) cachedSheets.delete(oldest);
+    }
+    self.postMessage({ id: request.id, ok: true, sheet: parsed });
   } catch (err) {
     self.postMessage({
       id: request.id,

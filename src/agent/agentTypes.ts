@@ -1,4 +1,4 @@
-export type AgentProvider = "claude-code" | "codex" | "terminal";
+export type AgentProvider = "claude-code" | "codex" | "agy" | "terminal";
 export type AgentMode = "chat" | "terminal" | "orchestrate";
 
 // ── Orchestration types ──
@@ -53,7 +53,7 @@ export type AgentToolCall = {
 
 export type AgentConversation = {
   id: string;
-  sessionId: string | null; // claude --resume session ID
+  sessionId: string | null; // claude --resume / codex resume / agy --conversation ID
   messages: AgentMessage[];
   provider: AgentProvider;
   model?: string;

@@ -1,5 +1,6 @@
 const claudeIcon = "/agent-icons/claude-code-icon.png";
 const codexIcon = "/agent-icons/openai-codex-icon.png";
+const agyIcon = "/agent-icons/antigravity-icon.png";
 
 export type ProcessEffect = {
   id: string;
@@ -12,6 +13,13 @@ export type ProcessEffect = {
 export const PROCESS_EFFECTS: ProcessEffect[] = [
   { id: "codex", label: "codex", matchCommands: ["codex"], idleAfterMs: 2000, iconSrc: codexIcon },
   { id: "claude", label: "claude", matchCommands: ["claude"], idleAfterMs: 2000, iconSrc: claudeIcon },
+  {
+    id: "agy",
+    label: "agy",
+    matchCommands: ["agy", "antigravity", "antigravity-cli"],
+    idleAfterMs: 2000,
+    iconSrc: agyIcon,
+  },
 ];
 
 function normalizeCommandToken(token: string): string {
@@ -19,11 +27,32 @@ function normalizeCommandToken(token: string): string {
   return base.toLowerCase().replace(/\.exe$/, "");
 }
 
+const SHELL_COMMAND_WRAPPERS = new Set(["env", "exec", "command", "nohup", "time"]);
+
 function firstToken(commandLine: string): string | null {
   const trimmed = commandLine.trim();
   if (!trimmed) return null;
-  const token = trimmed.split(/\s+/)[0];
-  return normalizeCommandToken(token);
+  const parts = trimmed.split(/\s+/);
+  let i = 0;
+  while (i < parts.length) {
+    const raw = parts[i];
+    // Skip leading shell env assignments like FOO=bar
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(raw)) {
+      i += 1;
+      continue;
+    }
+    const norm = normalizeCommandToken(raw);
+    if (SHELL_COMMAND_WRAPPERS.has(norm)) {
+      i += 1;
+      // Skip wrapper flags like `env -u FOO` or `command -p`
+      while (i < parts.length && parts[i].startsWith("-")) {
+        i += 1;
+      }
+      continue;
+    }
+    return norm;
+  }
+  return normalizeCommandToken(parts[0]);
 }
 
 export function commandTagFromCommandLine(commandLine: string | null | undefined): string | null {

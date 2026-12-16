@@ -10,6 +10,7 @@ pub struct StatusTrayState {
     recent_items: Vec<MenuItem<tauri::Wry>>,
     recent_targets: Mutex<Vec<Option<TrayRecentTarget>>>,
     working_item: Option<MenuItem<tauri::Wry>>,
+    attention_item: Option<MenuItem<tauri::Wry>>,
     sessions_item: Option<MenuItem<tauri::Wry>>,
     project_item: Option<MenuItem<tauri::Wry>>,
     session_item: Option<MenuItem<tauri::Wry>>,
@@ -83,6 +84,18 @@ fn on_menu_event(app: &AppHandle, event: MenuEvent) {
             show_main_window(app);
             crate::display_recovery::request_recovery(app, "native-tray-menu");
         }
+        "tray-attention-next" => {
+            show_main_window(app);
+            let _ = app.emit(
+                EVENT_TRAY_MENU,
+                TrayMenuEventPayload {
+                    id: "attention-next".to_string(),
+                    effect_id: None,
+                    project_id: None,
+                    persist_id: None,
+                },
+            );
+        }
         "tray-new-terminal" => {
             show_main_window(app);
             let _ = app.emit(
@@ -114,6 +127,18 @@ fn on_menu_event(app: &AppHandle, event: MenuEvent) {
                 TrayMenuEventPayload {
                     id: "start-agent".to_string(),
                     effect_id: Some("claude".to_string()),
+                    project_id: None,
+                    persist_id: None,
+                },
+            );
+        }
+        "tray-start-agy" => {
+            show_main_window(app);
+            let _ = app.emit(
+                EVENT_TRAY_MENU,
+                TrayMenuEventPayload {
+                    id: "start-agent".to_string(),
+                    effect_id: Some("agy".to_string()),
                     project_id: None,
                     persist_id: None,
                 },
@@ -159,6 +184,7 @@ impl StatusTrayState {
             recent_items: Vec::new(),
             recent_targets: Mutex::new(vec![None; RECENT_LIMIT]),
             working_item: None,
+            attention_item: None,
             sessions_item: None,
             project_item: None,
             session_item: None,
@@ -197,6 +223,33 @@ impl StatusTrayState {
 
         let mut state = self.recent_targets.lock().map_err(|_| "state poisoned")?;
         *state = targets;
+        Ok(())
+    }
+
+    fn set_attention_counts(&self, waiting_count: u32, done_count: u32) -> Result<(), String> {
+        if let Some(attention_item) = &self.attention_item {
+            let total = waiting_count.saturating_add(done_count);
+            if total == 0 {
+                attention_item
+                    .set_text("Attention queue: clear".to_string())
+                    .map_err(|e| e.to_string())?;
+                attention_item
+                    .set_enabled(false)
+                    .map_err(|e| e.to_string())?;
+            } else {
+                let label = if waiting_count > 0 && done_count > 0 {
+                    format!("Jump to attention ({waiting_count} waiting · {done_count} done)")
+                } else if waiting_count > 0 {
+                    format!("Jump to attention ({waiting_count} waiting)")
+                } else {
+                    format!("Jump to attention ({done_count} done)")
+                };
+                attention_item.set_text(label).map_err(|e| e.to_string())?;
+                attention_item
+                    .set_enabled(true)
+                    .map_err(|e| e.to_string())?;
+            }
+        }
         Ok(())
     }
 
@@ -286,6 +339,10 @@ pub fn build_status_tray(app: &AppHandle) -> Result<StatusTrayState, String> {
         MenuItemBuilder::with_id("tray-recover-display", "Recover display")
             .build(app)
             .map_err(|e| e.to_string())?;
+    let attention_item = MenuItemBuilder::with_id("tray-attention-next", "Attention queue: clear")
+        .enabled(false)
+        .build(app)
+        .map_err(|e| e.to_string())?;
     let new_terminal_item = MenuItemBuilder::with_id("tray-new-terminal", "New terminal")
         .build(app)
         .map_err(|e| e.to_string())?;
@@ -307,6 +364,9 @@ pub fn build_status_tray(app: &AppHandle) -> Result<StatusTrayState, String> {
         .build(app)
         .map_err(|e| e.to_string())?;
     let start_claude_item = MenuItemBuilder::with_id("tray-start-claude", "Start claude")
+        .build(app)
+        .map_err(|e| e.to_string())?;
+    let start_agy_item = MenuItemBuilder::with_id("tray-start-agy", "Start agy")
         .build(app)
         .map_err(|e| e.to_string())?;
     let project_item = MenuItemBuilder::with_id("tray-project", "Project: —")
@@ -339,6 +399,7 @@ pub fn build_status_tray(app: &AppHandle) -> Result<StatusTrayState, String> {
         menu_builder = menu_builder.item(&recover_display_item);
     }
     menu_builder = menu_builder
+        .item(&attention_item)
         .item(&new_terminal_item)
         .separator()
         .item(&recent_header_item);
@@ -351,6 +412,7 @@ pub fn build_status_tray(app: &AppHandle) -> Result<StatusTrayState, String> {
         .separator()
         .item(&start_codex_item)
         .item(&start_claude_item)
+        .item(&start_agy_item)
         .separator()
         .item(&project_item)
         .item(&session_item)
@@ -382,6 +444,7 @@ pub fn build_status_tray(app: &AppHandle) -> Result<StatusTrayState, String> {
         recent_items,
         recent_targets: Mutex::new(vec![None; RECENT_LIMIT]),
         working_item: Some(working_item),
+        attention_item: Some(attention_item),
         sessions_item: Some(sessions_item),
         project_item: Some(project_item),
         session_item: Some(session_item),
@@ -418,4 +481,13 @@ pub fn set_tray_recent_sessions(
     sessions: Vec<TrayRecentSessionInput>,
 ) -> Result<(), String> {
     state.set_recent_sessions(sessions)
+}
+
+#[tauri::command]
+pub fn set_tray_attention_count(
+    state: State<'_, StatusTrayState>,
+    waiting_count: u32,
+    done_count: u32,
+) -> Result<(), String> {
+    state.set_attention_counts(waiting_count, done_count)
 }

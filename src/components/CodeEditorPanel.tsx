@@ -1,4 +1,7 @@
 import "../monaco/monacoEnv";
+import { queueEditorWrite } from "../utils/editorWrites";
+import { tabFileRoot } from "../utils/folders";
+import { createLiveFileProbe } from "../utils/liveFileProbe";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import Editor, { loader } from "@monaco-editor/react";
@@ -14,6 +17,25 @@ import { registerCodeEditorThemes, type CodeEditorThemeId } from "../monaco/edit
 import { closeBrowserNativeView } from "../browser/nativeViewLifecycle";
 
 type MonacoType = typeof import("monaco-editor");
+
+const MONACO_EDITOR_OPTIONS: bundledMonaco.editor.IStandaloneEditorConstructionOptions = {
+  automaticLayout: true,
+  minimap: { enabled: false },
+  scrollBeyondLastLine: false,
+  renderWhitespace: "none",
+  wordWrap: "off",
+  tabSize: 2,
+  fontSize: 12,
+  fontLigatures: true,
+  smoothScrolling: true,
+  folding: true,
+  foldingStrategy: "auto",
+  showFoldingControls: "mouseover",
+  bracketPairColorization: { enabled: true },
+  guides: { bracketPairs: "active", indentation: true },
+  stickyScroll: { enabled: true },
+  "semanticHighlighting.enabled": true,
+};
 
 const REACT_JSX_EXTRA_LIB = `
 declare namespace JSX {
@@ -264,6 +286,7 @@ function normalizeBrowserUrl(input: string): string {
 }
 const isHtmlPath = (path: string) => /\.(x?html?|htm)$/i.test(path);
 type FileProbe = {
+  fileRoot?: string;
   size: number;
   mtimeMs?: number | null;
   kind: "text" | "image" | "binary" | string;
@@ -304,6 +327,10 @@ const VIEW_MODE_OPTIONS: Array<{ value: CodeEditorOpenMode; label: string; detai
 
 export type CodeEditorPersistedTab = {
   path: string;
+  fileRoot?: string;
+  // Kept with the in-memory draft only. A workspace switch must preserve the
+  // original conflict check even if the file changed while the tab was away.
+  loadedMtimeMs?: number;
   dirty: boolean;
   content: string | null;
   viewerKind?: ViewerKind | null;
@@ -324,6 +351,7 @@ export type CodeEditorFsEvent =
 
 type Tab = {
   path: string;
+  fileRoot?: string;
   title: string;
   viewerKind: ViewerKind | null;
   requestedMode: CodeEditorOpenMode;
@@ -839,6 +867,10 @@ export const CodeEditorPanel = React.forwardRef<CodeEditorPanelHandle, CodeEdito
   ref,
 ) {
   const [tabs, setTabs] = React.useState<Tab[]>([]);
+  const tabsRef = React.useRef<Tab[]>([]);
+  const rootForFile = React.useCallback((path: string) => {
+    return tabFileRoot(path, tabsRef.current.find((tab) => tab.path === path)?.fileRoot, rootDir);
+  }, [rootDir]);
   const [activePath, setActivePath] = React.useState<string | null>(null);
   const [saveStatus, setSaveStatus] = React.useState<"idle" | "saving" | "saved" | "error">("idle");
   const [saveError, setSaveError] = React.useState<string | null>(null);
@@ -899,22 +931,22 @@ export const CodeEditorPanel = React.forwardRef<CodeEditorPanelHandle, CodeEdito
     async (path: string): Promise<string> => {
       if (provider === "ssh") {
         if (!sshTargetValue) throw new Error("Missing SSH target.");
-        return await invoke<string>("ssh_read_text_file", { target: sshTargetValue, root: rootDir, path });
+        return await invoke<string>("ssh_read_text_file", { target: sshTargetValue, root: rootForFile(path), path });
       }
-      return await invoke<string>("read_text_file", { root: rootDir, path });
+      return await invoke<string>("read_text_file", { root: rootForFile(path), path });
     },
-    [provider, rootDir, sshTargetValue],
+    [provider, rootForFile, sshTargetValue],
   );
 
   const probeFile = React.useCallback(
     async (path: string): Promise<FileProbe> => {
       if (provider === "ssh") {
         if (!sshTargetValue) throw new Error("Missing SSH target.");
-        return await invoke<FileProbe>("ssh_probe_file", { target: sshTargetValue, root: rootDir, path });
+        return await invoke<FileProbe>("ssh_probe_file", { target: sshTargetValue, root: rootForFile(path), path });
       }
-      return await invoke<FileProbe>("probe_file", { root: rootDir, path });
+      return await invoke<FileProbe>("probe_file", { root: rootForFile(path), path });
     },
-    [provider, rootDir, sshTargetValue],
+    [provider, rootForFile, sshTargetValue],
   );
 
   const readFileRange = React.useCallback<ReadRangeFn>(
@@ -927,33 +959,33 @@ export const CodeEditorPanel = React.forwardRef<CodeEditorPanelHandle, CodeEdito
               if (!sshTargetValue) throw new Error("Missing SSH target.");
               return invoke<ArrayBuffer>("ssh_read_file_range", {
                 target: sshTargetValue,
-                root: rootDir,
+                root: rootForFile(path),
                 path,
                 offset: safeOffset,
                 length: safeLength,
               });
             })()
           : await invoke<ArrayBuffer>("read_file_range", {
-              root: rootDir,
+              root: rootForFile(path),
               path,
               offset: safeOffset,
               length: safeLength,
             });
       return new Uint8Array(buffer);
     },
-    [provider, rootDir, sshTargetValue],
+    [provider, rootForFile, sshTargetValue],
   );
 
   const writeTextFile = React.useCallback(
     async (path: string, content: string): Promise<void> => {
       if (provider === "ssh") {
         if (!sshTargetValue) throw new Error("Missing SSH target.");
-        await invoke("ssh_write_text_file", { target: sshTargetValue, root: rootDir, path, content });
+        await invoke("ssh_write_text_file", { target: sshTargetValue, root: rootForFile(path), path, content });
         return;
       }
-      await invoke("write_text_file", { root: rootDir, path, content });
+      await invoke("write_text_file", { root: rootForFile(path), path, content });
     },
-    [provider, rootDir, sshTargetValue],
+    [provider, rootForFile, sshTargetValue],
   );
 
   const restoredRef = React.useRef(false);
@@ -961,7 +993,6 @@ export const CodeEditorPanel = React.forwardRef<CodeEditorPanelHandle, CodeEdito
   const scheduledOpenRequestRef = React.useRef<string | null>(null);
   const lastWorkspaceTabRequestRef = React.useRef<string | null>(null);
   const scheduledWorkspaceTabRequestRef = React.useRef<string | null>(null);
-  const tabsRef = React.useRef<Tab[]>([]);
   React.useLayoutEffect(() => {
     tabsRef.current = tabs;
   }, [tabs]);
@@ -1060,16 +1091,29 @@ export const CodeEditorPanel = React.forwardRef<CodeEditorPanelHandle, CodeEdito
       }
       const dirty = dirtyPathsRef.current.has(tab.path) || tab.dirty;
       const content = dirty && tab.viewerKind === "text" ? readModelValue(tab.path) ?? "" : null;
-      return [{ path: tab.path, dirty: tab.viewerKind === "text" ? dirty : false, content, viewerKind: tab.viewerKind, locked: tab.locked }];
+      return [{
+        path: tab.path,
+        fileRoot: tab.fileRoot,
+        loadedMtimeMs: dirty ? loadedMtimeRef.current.get(tab.path) : undefined,
+        dirty: tab.viewerKind === "text" && dirty,
+        content,
+        viewerKind: tab.viewerKind,
+        locked: tab.locked,
+      }];
     });
     return { tabs: outTabs, activePath: activePathRef.current };
   }, [readModelValue]);
+
+  const serializeStateRef = React.useRef(serializeState);
+  React.useLayoutEffect(() => {
+    serializeStateRef.current = serializeState;
+  }, [serializeState]);
 
   React.useEffect(() => {
     return () => {
       if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
       try {
-        onPersistStateRef.current(serializeState());
+        onPersistStateRef.current(serializeStateRef.current());
       } catch {
         // Best-effort: preserve editor state when possible.
       }
@@ -1090,7 +1134,7 @@ export const CodeEditorPanel = React.forwardRef<CodeEditorPanelHandle, CodeEdito
       editorRef.current = null;
       monacoRef.current = null;
     };
-  }, [serializeState]);
+  }, []);
 
   const updateTab = React.useCallback((path: string, updater: (tab: Tab) => Tab) => {
     setTabs((prev) => {
@@ -1481,6 +1525,7 @@ export const CodeEditorPanel = React.forwardRef<CodeEditorPanelHandle, CodeEdito
 
           updateTab(normalized, (tab) => ({
             ...tab,
+            fileRoot: tabFileRoot(normalized, probe.fileRoot, tab.fileRoot ?? rootDir),
             viewerKind,
             requestedMode: mode,
             loading: false,
@@ -1529,14 +1574,16 @@ export const CodeEditorPanel = React.forwardRef<CodeEditorPanelHandle, CodeEdito
       }
 
       openPathsRef.current.add(normalized);
-      const nextTabs = [...tabsRef.current, emptyTab(normalized, mode)];
+      const tab = emptyTab(normalized, mode);
+      tab.fileRoot = rootDir;
+      const nextTabs = [...tabsRef.current, tab];
       tabsRef.current = nextTabs;
       setTabs(nextTabs);
       setActivePath(normalized);
       activePathRef.current = normalized;
       await reload();
     },
-    [ensureModel, probeFile, readTextFile, setEditorModel, updateTab],
+    [ensureModel, probeFile, readTextFile, rootDir, setEditorModel, updateTab],
   );
 
   // Open a new embedded-browser tab. The page runs in a native child WKWebView
@@ -1614,7 +1661,7 @@ export const CodeEditorPanel = React.forwardRef<CodeEditorPanelHandle, CodeEdito
           if (!sshTargetValue) throw new Error("Missing SSH target.");
           localPath = await invoke<string>("ssh_download_to_temp", {
             target: sshTargetValue,
-            root: rootDir,
+            root: rootForFile(path),
             remotePath: path,
           });
         }
@@ -1625,7 +1672,7 @@ export const CodeEditorPanel = React.forwardRef<CodeEditorPanelHandle, CodeEdito
         setSaveStatus("error");
       }
     },
-    [openBrowserTab, provider, rootDir, sshTargetValue],
+    [openBrowserTab, provider, rootForFile, sshTargetValue],
   );
 
   React.useEffect(() => {
@@ -1652,6 +1699,7 @@ export const CodeEditorPanel = React.forwardRef<CodeEditorPanelHandle, CodeEdito
       }
       return {
         path: it.path,
+        fileRoot: tabFileRoot(it.path, it.fileRoot, rootDir),
         title: basename(it.path),
         viewerKind: it.dirty && it.content != null ? "text" : null,
         requestedMode:
@@ -1683,6 +1731,7 @@ export const CodeEditorPanel = React.forwardRef<CodeEditorPanelHandle, CodeEdito
     for (const tab of persistedTabs) {
       if (!tab.dirty) continue;
       if (tab.content == null) continue;
+      if (tab.loadedMtimeMs != null) loadedMtimeRef.current.set(tab.path, tab.loadedMtimeMs);
       ensureModel(tab.path, tab.content);
     }
 
@@ -1697,7 +1746,7 @@ export const CodeEditorPanel = React.forwardRef<CodeEditorPanelHandle, CodeEdito
     setActivePath(desiredActive);
     activePathRef.current = desiredActive;
     if (desiredActive && !isBrowserPath(desiredActive)) void openFile(desiredActive);
-  }, [ensureModel, openFile, persistedState]);
+  }, [ensureModel, openFile, persistedState, rootDir]);
 
   React.useEffect(() => {
     if (!openFileRequest) return;
@@ -1894,6 +1943,7 @@ export const CodeEditorPanel = React.forwardRef<CodeEditorPanelHandle, CodeEdito
         model.dispose();
       }
       dirtyPathsRef.current.delete(path);
+      loadedMtimeRef.current.delete(path);
       openPathsRef.current.delete(path);
       pendingContentRef.current.delete(path);
 
@@ -1938,6 +1988,7 @@ export const CodeEditorPanel = React.forwardRef<CodeEditorPanelHandle, CodeEdito
           model.dispose();
         }
         dirtyPathsRef.current.delete(p);
+        loadedMtimeRef.current.delete(p);
         openPathsRef.current.delete(p);
         pendingContentRef.current.delete(p);
       }
@@ -1982,58 +2033,55 @@ export const CodeEditorPanel = React.forwardRef<CodeEditorPanelHandle, CodeEdito
   );
 
   const performWrite = React.useCallback(
-    async (path: string, model: import("monaco-editor").editor.ITextModel) => {
-      setSaveStatus("saving");
-      setSaveError(null);
-      try {
-        await writeTextFile(path, model.getValue());
-        dirtyPathsRef.current.delete(path);
-        updateTab(path, (tab) => ({ ...tab, dirty: false }));
-        // Re-read mtime so this write isn't later mistaken for an external edit.
+    (path: string, model: import("monaco-editor").editor.ITextModel, overwrite = false) => {
+      return queueEditorWrite(model, () => modelForPath(path), async ({ contents, isCurrentModel, isCurrentRevision }) => {
+        if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
+        setSaveStatus("saving");
+        setSaveError(null);
         try {
+          if (!overwrite) {
+            const probe = await probeFile(path);
+            if (!isCurrentModel()) return;
+            if ((probe.mtimeMs ?? 0) > (loadedMtimeRef.current.get(path) ?? 0)) {
+              setSaveConflictPath(path);
+              setSaveStatus("idle");
+              return;
+            }
+          }
+          await writeTextFile(path, contents);
+          if (!isCurrentModel()) return;
           const probe = await probeFile(path);
-          loadedMtimeRef.current.set(path, probe.mtimeMs ?? loadedMtimeRef.current.get(path) ?? 0);
-        } catch {
-          /* mtime refresh is best-effort */
+          if (!isCurrentModel()) return;
+          loadedMtimeRef.current.set(path, probe.mtimeMs ?? 0);
+          // The completion belongs to this snapshot, never to newer edits.
+          if (!isCurrentRevision()) {
+            setSaveStatus("idle");
+            return;
+          }
+          dirtyPathsRef.current.delete(path);
+          updateTab(path, (tab) => ({ ...tab, dirty: false }));
+          setSaveStatus("saved");
+          saveTimerRef.current = window.setTimeout(() => setSaveStatus("idle"), 1200);
+        } catch (err) {
+          if (!isCurrentModel()) return;
+          setSaveStatus("error");
+          setSaveError(err instanceof Error ? err.message : String(err));
+          saveTimerRef.current = window.setTimeout(() => setSaveStatus("idle"), 2500);
+        } finally {
+          if (!isCurrentModel() && activePathRef.current === path) setSaveStatus("idle");
         }
-        setSaveStatus("saved");
-        if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
-        saveTimerRef.current = window.setTimeout(() => setSaveStatus("idle"), 1200);
-      } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        setSaveStatus("error");
-        setSaveError(message);
-        if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
-        saveTimerRef.current = window.setTimeout(() => setSaveStatus("idle"), 2500);
-      }
+      });
     },
-    [probeFile, updateTab, writeTextFile],
+    [modelForPath, probeFile, updateTab, writeTextFile],
   );
 
   const saveActive = React.useCallback(async () => {
     const path = activePathRef.current;
-    if (!path) return;
-    const tab = tabsRef.current.find((t) => t.path === path);
-    if (tab?.viewerKind !== "text") return;
-    if (!dirtyPathsRef.current.has(path)) return;
-
+    if (!path || !dirtyPathsRef.current.has(path)) return;
+    if (tabsRef.current.find((t) => t.path === path)?.viewerKind !== "text") return;
     const model = modelForPath(path);
-    if (!model) return;
-
-    // Guard against silently clobbering an edit made on disk (e.g. by an agent)
-    // since we loaded the file.
-    try {
-      const probe = await probeFile(path);
-      const loaded = loadedMtimeRef.current.get(path) ?? 0;
-      if ((probe.mtimeMs ?? 0) > loaded) {
-        setSaveConflictPath(path);
-        return;
-      }
-    } catch {
-      /* if the freshness check fails, fall through to the write */
-    }
-    await performWrite(path, model);
-  }, [modelForPath, performWrite, probeFile]);
+    if (model) await performWrite(path, model);
+  }, [modelForPath, performWrite]);
 
   const requestCloseEditor = React.useCallback(() => {
     if (dirtyPathsRef.current.size > 0) {
@@ -2043,13 +2091,16 @@ export const CodeEditorPanel = React.forwardRef<CodeEditorPanelHandle, CodeEdito
     onCloseEditor();
   }, [onCloseEditor]);
 
-  const beforeMount = React.useCallback((monaco: MonacoType) => {
+  const beforeMount = React.useCallback(() => {
+    // The loader above installs the bundled instance, including TypeScript services.
+    const monaco = bundledMonaco;
     configureTypeScriptDefaults(monaco);
     registerCodeEditorThemes(monaco);
   }, []);
 
   const onMount = React.useCallback(
-    (editor: import("monaco-editor").editor.IStandaloneCodeEditor, monaco: MonacoType) => {
+    (editor: import("monaco-editor").editor.IStandaloneCodeEditor) => {
+      const monaco = bundledMonaco;
       editorRef.current = editor;
       monacoRef.current = monaco;
       configureTypeScriptDefaults(monaco);
@@ -2118,7 +2169,7 @@ export const CodeEditorPanel = React.forwardRef<CodeEditorPanelHandle, CodeEdito
           const next = prev.map((tab) => {
           const nextPath = transformPath(tab.path);
           if (nextPath === tab.path) return tab;
-          return { ...tab, path: nextPath, title: basename(nextPath) };
+          return { ...tab, path: nextPath, title: basename(nextPath), fileRoot: tab.fileRoot && transformPath(tab.fileRoot) };
           });
           tabsRef.current = next;
           return next;
@@ -2132,6 +2183,9 @@ export const CodeEditorPanel = React.forwardRef<CodeEditorPanelHandle, CodeEdito
       const nextDirtyPaths = new Set<string>();
       for (const p of dirtyPathsRef.current) nextDirtyPaths.add(transformPath(p));
       dirtyPathsRef.current = nextDirtyPaths;
+      loadedMtimeRef.current = new Map(
+        Array.from(loadedMtimeRef.current, ([path, mtime]) => [transformPath(path), mtime]),
+      );
 
       if (pendingContentRef.current.size > 0) {
         const nextPending = new Map<string, string>();
@@ -2199,6 +2253,7 @@ export const CodeEditorPanel = React.forwardRef<CodeEditorPanelHandle, CodeEdito
 
       openPathsRef.current = new Set(Array.from(openPathsRef.current).filter((p) => !shouldClose(p)));
       dirtyPathsRef.current = new Set(Array.from(dirtyPathsRef.current).filter((p) => !shouldClose(p)));
+      loadedMtimeRef.current = new Map(Array.from(loadedMtimeRef.current).filter(([p]) => !shouldClose(p)));
       loadNonceByPathRef.current = new Map(Array.from(loadNonceByPathRef.current).filter(([p]) => !shouldClose(p)));
 
       if (pendingContentRef.current.size > 0) {
@@ -2683,24 +2738,7 @@ export const CodeEditorPanel = React.forwardRef<CodeEditorPanelHandle, CodeEdito
               keepCurrentModel
               defaultLanguage="plaintext"
               defaultPath="inmemory://model/initial"
-              options={{
-                automaticLayout: true,
-                minimap: { enabled: false },
-                scrollBeyondLastLine: false,
-                renderWhitespace: "none",
-                wordWrap: "off",
-                tabSize: 2,
-                fontSize: 12,
-                fontLigatures: true,
-                smoothScrolling: true,
-                folding: true,
-                foldingStrategy: "auto",
-                showFoldingControls: "mouseover",
-                bracketPairColorization: { enabled: true },
-                guides: { bracketPairs: "active", indentation: true },
-                stickyScroll: { enabled: true },
-                "semanticHighlighting.enabled": true,
-              }}
+              options={MONACO_EDITOR_OPTIONS}
             />
           </div>
         ) : null}
@@ -2822,8 +2860,8 @@ export const CodeEditorPanel = React.forwardRef<CodeEditorPanelHandle, CodeEdito
         ) : null}
 
         {saveStatus === "error" && saveError ? (
-          <div className="codeEditorSaveError" role="status" title={saveError}>
-            Failed to save.
+          <div className="codeEditorSaveError" role="alert" title={saveError}>
+            Failed to save: {saveError.length > 140 ? `${saveError.slice(0, 140)}…` : saveError}
           </div>
         ) : null}
       </div>
@@ -2889,7 +2927,7 @@ export const CodeEditorPanel = React.forwardRef<CodeEditorPanelHandle, CodeEdito
           setSaveConflictPath(null);
           if (!path) return;
           const model = modelForPath(path);
-          if (model) void performWrite(path, model);
+          if (model) void performWrite(path, model, true);
         }}
       />
       {tabMenu ? (
@@ -3136,6 +3174,7 @@ function ByteViewer({ path, size, readRange }: { path: string; size: number; rea
   const listRef = React.useRef<HTMLDivElement | null>(null);
   const cacheRef = React.useRef<Map<number, { bytes: Uint8Array; lastUsed: number }>>(new Map());
   const pendingRef = React.useRef<Set<number>>(new Set());
+  const failedRef = React.useRef<Set<number>>(new Set());
   const cacheBytesRef = React.useRef(0);
   const [version, setVersion] = React.useState(0);
   const [scrollTop, setScrollTop] = React.useState(0);
@@ -3187,10 +3226,25 @@ function ByteViewer({ path, size, readRange }: { path: string; size: number; rea
     return item.bytes;
   }, []);
 
+  React.useEffect(() => {
+    cacheRef.current.clear();
+    pendingRef.current.clear();
+    failedRef.current.clear();
+    cacheBytesRef.current = 0;
+    setError(null);
+    setVersion((v) => v + 1);
+  }, [path, size]);
+
   const readChunk = React.useCallback(
     async (start: number) => {
       if (start >= size) return;
-      if (cacheRef.current.has(start) || pendingRef.current.has(start)) return;
+      if (
+        cacheRef.current.has(start) ||
+        pendingRef.current.has(start) ||
+        failedRef.current.has(start)
+      ) {
+        return;
+      }
       pendingRef.current.add(start);
       setVersion((v) => v + 1);
       try {
@@ -3213,6 +3267,7 @@ function ByteViewer({ path, size, readRange }: { path: string; size: number; rea
           cacheBytesRef.current -= removed?.bytes.length ?? 0;
         }
       } catch (err) {
+        failedRef.current.add(start);
         setError(err instanceof Error ? err.message : String(err));
       } finally {
         pendingRef.current.delete(start);
@@ -3223,13 +3278,14 @@ function ByteViewer({ path, size, readRange }: { path: string; size: number; rea
   );
 
   React.useEffect(() => {
+    if (error) return;
     const firstByte = startIndex * bytesPerRow;
     const lastByte = Math.min(size, endIndex * bytesPerRow);
     const firstChunk = Math.floor(firstByte / RANGE_CHUNK_BYTES) * RANGE_CHUNK_BYTES;
     for (let start = firstChunk; start < lastByte; start += RANGE_CHUNK_BYTES) {
       void readChunk(start);
     }
-  }, [endIndex, readChunk, size, startIndex, version]);
+  }, [endIndex, error, readChunk, size, startIndex]);
 
   const byteAt = React.useCallback(
     (offset: number): number | null => {
@@ -3252,6 +3308,13 @@ function ByteViewer({ path, size, readRange }: { path: string; size: number; rea
     setInspectOffset(parsed);
   }, [jumpValue, totalRows]);
 
+  const findSeqRef = React.useRef(0);
+  React.useEffect(() => {
+    return () => {
+      findSeqRef.current += 1;
+    };
+  }, [path, size]);
+
   const findFrom = React.useCallback(
     async (fromOffset: number) => {
       const needle = parseByteNeedle(findValue, findMode);
@@ -3259,14 +3322,17 @@ function ByteViewer({ path, size, readRange }: { path: string; size: number; rea
         setFindStatus(findMode === "hex" ? "Enter hex bytes" : "Enter text");
         return;
       }
+      const seq = ++findSeqRef.current;
       setFindBusy(true);
       setFindStatus(null);
       try {
         let offset = Math.max(0, fromOffset);
         let overlap = new Uint8Array(0);
         while (offset < size) {
+          if (findSeqRef.current !== seq) return;
           const reqLen = Math.min(RANGE_CHUNK_BYTES, size - offset);
           const bytes = await readRange(path, offset, reqLen);
+          if (findSeqRef.current !== seq) return;
           const combined = overlap.length ? concatBytes([overlap, bytes]) : bytes;
           const found = indexOfBytes(combined, needle, 0);
           if (found >= 0) {
@@ -3281,12 +3347,17 @@ function ByteViewer({ path, size, readRange }: { path: string; size: number; rea
           offset = offset + bytes.length;
           if (bytes.length === 0 || bytes.length < reqLen) break;
         }
+        if (findSeqRef.current !== seq) return;
         findNextOffsetRef.current = 0;
         setFindStatus("No match");
       } catch (err) {
-        setFindStatus(err instanceof Error ? err.message : String(err));
+        if (findSeqRef.current === seq) {
+          setFindStatus(err instanceof Error ? err.message : String(err));
+        }
       } finally {
-        setFindBusy(false);
+        if (findSeqRef.current === seq) {
+          setFindBusy(false);
+        }
       }
     },
     [findMode, findValue, path, readRange, size],
@@ -3458,7 +3529,7 @@ function parseByteNeedle(value: string, mode: "hex" | "text"): Uint8Array | null
   return out;
 }
 
-const LIVE_FILE_WATCH_DEBOUNCE_MS = 350;
+const LIVE_FILE_WATCH_INTERVAL_MS = 350;
 const SSH_FOLLOW_POLL_MS = 1_500;
 const FOLLOW_BOTTOM_EPSILON_PX = 48;
 
@@ -3562,15 +3633,6 @@ function LargeTextViewer({
     setFollowStatus(null);
   }, [path, resetIndexToSize]);
 
-  const probeForUpdates = React.useCallback(async () => {
-    try {
-      const probe = await probeFile(path);
-      applyLiveSize(probe.size);
-    } catch (err) {
-      setFollowStatus(err instanceof Error ? err.message : String(err));
-    }
-  }, [applyLiveSize, path, probeFile]);
-
   React.useEffect(() => {
     const el = listRef.current;
     if (!el) return;
@@ -3614,44 +3676,72 @@ function LargeTextViewer({
   }, [followEnabled, indexState.lines, indexState.totalLines, liveSize, totalRows]);
 
   React.useEffect(() => {
-    if (!followEnabled || provider !== "local") return;
+    if (!followEnabled) return;
+
+    const probe = createLiveFileProbe(
+      async () => (await probeFile(path)).size,
+      applyLiveSize,
+      setFollowStatus,
+    );
+    if (provider === "ssh") {
+      let interval: number | null = null;
+      const handleVisibility = () => {
+        if (interval !== null) window.clearInterval(interval);
+        interval = null;
+        if (document.hidden) return;
+        void probe.refresh();
+        interval = window.setInterval(probe.refresh, SSH_FOLLOW_POLL_MS);
+      };
+      document.addEventListener("visibilitychange", handleVisibility);
+      handleVisibility();
+      return () => {
+        probe.dispose();
+        document.removeEventListener("visibilitychange", handleVisibility);
+        if (interval !== null) window.clearInterval(interval);
+      };
+    }
 
     const watcherId = `live-file-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     const watchRoot = dirname(path);
     let stopped = false;
-    let debounceTimer: number | null = null;
+    let probeTimer: number | null = null;
     let unlisten: (() => void) | null = null;
 
     const scheduleProbe = () => {
-      if (document.hidden || stopped) return;
-      if (debounceTimer !== null) window.clearTimeout(debounceTimer);
-      debounceTimer = window.setTimeout(() => {
-        debounceTimer = null;
-        void probeForUpdates();
-      }, LIVE_FILE_WATCH_DEBOUNCE_MS);
+      // Keep the first deadline so a continuously appended log still advances.
+      if (document.hidden || stopped || probeTimer !== null) return;
+      probeTimer = window.setTimeout(() => {
+        probeTimer = null;
+        void probe.refresh();
+      }, LIVE_FILE_WATCH_INTERVAL_MS);
     };
 
     const setup = async () => {
       try {
         await invoke("start_fs_watcher", { watcherId, root: watchRoot });
-        if (stopped) return;
+        if (stopped) {
+          invoke("stop_fs_watcher", { watcherId }).catch(() => {});
+          return;
+        }
         const stopListening = await listen<{ path: string; watcherId: string }>("fs-changed", (event) => {
           if (event.payload.watcherId !== watcherId) return;
           scheduleProbe();
         });
         if (stopped) {
           stopListening();
+          invoke("stop_fs_watcher", { watcherId }).catch(() => {});
           return;
         }
         unlisten = stopListening;
-        void probeForUpdates();
+        void probe.refresh();
       } catch (err) {
+        void invoke("stop_fs_watcher", { watcherId }).catch(() => {});
         if (!stopped) setFollowStatus(err instanceof Error ? err.message : String(err));
       }
     };
 
     const handleVisibility = () => {
-      if (!document.hidden) void probeForUpdates();
+      if (!document.hidden) void probe.refresh();
     };
 
     document.addEventListener("visibilitychange", handleVisibility);
@@ -3659,50 +3749,13 @@ function LargeTextViewer({
 
     return () => {
       stopped = true;
+      probe.dispose();
       document.removeEventListener("visibilitychange", handleVisibility);
-      if (debounceTimer !== null) window.clearTimeout(debounceTimer);
+      if (probeTimer !== null) window.clearTimeout(probeTimer);
       if (unlisten) unlisten();
       invoke("stop_fs_watcher", { watcherId }).catch(() => {});
     };
-  }, [followEnabled, path, probeForUpdates, provider]);
-
-  React.useEffect(() => {
-    if (!followEnabled || provider !== "ssh") return;
-
-    let stopped = false;
-    let interval: number | null = null;
-
-    const tick = () => {
-      if (stopped || document.hidden) return;
-      void probeForUpdates();
-    };
-
-    const start = () => {
-      if (interval !== null || document.hidden) return;
-      tick();
-      interval = window.setInterval(tick, SSH_FOLLOW_POLL_MS);
-    };
-
-    const stop = () => {
-      if (interval === null) return;
-      window.clearInterval(interval);
-      interval = null;
-    };
-
-    const handleVisibility = () => {
-      if (document.hidden) stop();
-      else start();
-    };
-
-    document.addEventListener("visibilitychange", handleVisibility);
-    start();
-
-    return () => {
-      stopped = true;
-      document.removeEventListener("visibilitychange", handleVisibility);
-      stop();
-    };
-  }, [followEnabled, probeForUpdates, provider]);
+  }, [followEnabled, path, probeFile, applyLiveSize, provider]);
 
   React.useEffect(() => {
     let cancelled = false;
@@ -3780,6 +3833,18 @@ function LargeTextViewer({
     return checkpoints[Math.max(0, hi)] ?? { line: 0, offset: 0 };
   }, []);
 
+  // Small LRU cache of decoded & line-split 1 MiB chunks so scrolling row-by-row
+  // within a chunk slices an existing array in O(1) instead of re-decoding UTF-8
+  // and re-splitting 1 MiB on every scroll position change.
+  const decodedChunkCacheRef = React.useRef<
+    Map<string, { lines: string[]; eof: boolean; byteLength: number }>
+  >(new Map());
+  const utf8DecoderRef = React.useRef<TextDecoder | null>(null);
+
+  React.useEffect(() => {
+    decodedChunkCacheRef.current.clear();
+  }, [path, cacheGeneration]);
+
   React.useEffect(() => {
     if (error) return;
     if (!indexState.done && startIndex > indexState.lines) {
@@ -3791,16 +3856,35 @@ function LargeTextViewer({
       const checkpoint = findCheckpoint(startIndex);
       try {
         const length = Math.max(0, Math.min(MAX_RANGE_BYTES, liveSize - checkpoint.offset));
-        const result = await readChunk(readRange, path, checkpoint.offset, length, cacheGeneration);
-        if (cancelled) return;
-        const bytes = result.bytes;
-        const decoded = new TextDecoder("utf-8").decode(bytes);
-        const rawLines = decoded.split("\n").map((line) => (line.endsWith("\r") ? line.slice(0, -1) : line));
+        const cacheKey = `${cacheGeneration}:${checkpoint.offset}:${length}`;
+        let cached = decodedChunkCacheRef.current.get(cacheKey);
+        if (cached) {
+          // refresh LRU order
+          decodedChunkCacheRef.current.delete(cacheKey);
+          decodedChunkCacheRef.current.set(cacheKey, cached);
+        } else {
+          const result = await readChunk(readRange, path, checkpoint.offset, length, cacheGeneration);
+          if (cancelled) return;
+          const bytes = result.bytes;
+          if (!utf8DecoderRef.current) utf8DecoderRef.current = new TextDecoder("utf-8");
+          const decoded = utf8DecoderRef.current.decode(bytes);
+          const rawLines = decoded.split("\n");
+          for (let i = 0; i < rawLines.length; i++) {
+            const l = rawLines[i];
+            if (l.endsWith("\r")) rawLines[i] = l.slice(0, -1);
+          }
+          cached = { lines: rawLines, eof: result.eof, byteLength: bytes.length };
+          decodedChunkCacheRef.current.set(cacheKey, cached);
+          if (decodedChunkCacheRef.current.size > 4) {
+            const oldestKey = decodedChunkCacheRef.current.keys().next().value;
+            if (oldestKey !== undefined) decodedChunkCacheRef.current.delete(oldestKey);
+          }
+        }
         const skip = Math.max(0, startIndex - checkpoint.line);
         setWindowLines({
           baseLine: checkpoint.line + skip,
-          lines: rawLines.slice(skip, skip + Math.max(32, endIndex - startIndex + 32)),
-          partial: !result.eof && checkpoint.offset + bytes.length < liveSize,
+          lines: cached.lines.slice(skip, skip + Math.max(32, endIndex - startIndex + 32)),
+          partial: !cached.eof && checkpoint.offset + cached.byteLength < liveSize,
         });
       } catch (err) {
         if (!cancelled) setError(err instanceof Error ? err.message : String(err));
@@ -3823,10 +3907,18 @@ function LargeTextViewer({
     scrollToLine(Math.max(0, parsed - 1));
   }, [lineInput, scrollToLine]);
 
+  const searchSeqRef = React.useRef(0);
+  React.useEffect(() => {
+    return () => {
+      searchSeqRef.current += 1;
+    };
+  }, [path]);
+
   const findFromLine = React.useCallback(
     async (minLine: number) => {
       const needle = new TextEncoder().encode(query);
       if (needle.length === 0) return;
+      const seq = ++searchSeqRef.current;
       setSearchBusy(true);
       setSearchStatus(null);
       try {
@@ -3835,8 +3927,10 @@ function LargeTextViewer({
         let line = start.line;
         let overlap = new Uint8Array(0);
         while (offset < liveSize) {
+          if (searchSeqRef.current !== seq) return;
           const reqLen = Math.min(RANGE_CHUNK_BYTES, liveSize - offset);
           const bytes = await readRange(path, offset, reqLen);
+          if (searchSeqRef.current !== seq) return;
           const combined = overlap.length ? concatBytes([overlap, bytes]) : bytes;
           const baseLine = line - countNewlines(overlap);
           let from = 0;
@@ -3857,12 +3951,17 @@ function LargeTextViewer({
           offset = offset + bytes.length;
           if (bytes.length === 0 || bytes.length < reqLen) break;
         }
+        if (searchSeqRef.current !== seq) return;
         lastMatchLineRef.current = -1;
         setSearchStatus("No match");
       } catch (err) {
-        setSearchStatus(err instanceof Error ? err.message : String(err));
+        if (searchSeqRef.current === seq) {
+          setSearchStatus(err instanceof Error ? err.message : String(err));
+        }
       } finally {
-        setSearchBusy(false);
+        if (searchSeqRef.current === seq) {
+          setSearchBusy(false);
+        }
       }
     },
     [caseInsensitive, findCheckpoint, liveSize, path, query, readRange, scrollToLine],
@@ -3928,20 +4027,10 @@ function LargeTextViewer({
           type="button"
           className={`btnSmall ${followEnabled ? "pdfViewerFitActive" : ""}`}
           onClick={() => {
-            setFollowEnabled((prev) => {
-              const next = !prev;
-              if (next) {
-                stickToBottomRef.current = true;
-                setFollowPaused(false);
-                setFollowStatus("Watching");
-                void probeForUpdates();
-              } else {
-                stickToBottomRef.current = false;
-                setFollowPaused(false);
-                setFollowStatus(null);
-              }
-              return next;
-            });
+            stickToBottomRef.current = !followEnabled;
+            setFollowPaused(false);
+            setFollowStatus(followEnabled ? null : "Watching");
+            setFollowEnabled(!followEnabled);
           }}
         >
           {followEnabled ? "Following" : "Follow"}

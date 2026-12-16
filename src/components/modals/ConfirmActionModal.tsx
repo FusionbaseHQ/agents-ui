@@ -3,6 +3,7 @@ import { Modal } from "../../ui";
 
 type ConfirmActionModalProps = {
   isOpen: boolean;
+  className?: string;
   title: string;
   message: React.ReactNode;
   confirmLabel?: string;
@@ -16,6 +17,7 @@ type ConfirmActionModalProps = {
 /** The one confirm dialog: title + message + cancel/confirm (optionally destructive). */
 export function ConfirmActionModal({
   isOpen,
+  className,
   title,
   message,
   confirmLabel = "Confirm",
@@ -30,6 +32,7 @@ export function ConfirmActionModal({
   return (
     <Modal
       top
+      className={className}
       title={title}
       onClose={() => {
         if (busy) return;

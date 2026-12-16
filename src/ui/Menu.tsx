@@ -23,6 +23,8 @@ type MenuProps = {
   items: MenuEntry[];
   onClose: () => void;
   minWidth?: number;
+  above?: boolean;
+  className?: string;
   /** aria-label for the menu. */
   label?: string;
 };
@@ -38,7 +40,7 @@ function isSelectable(e: MenuEntry): e is Extract<MenuEntry, { onSelect: () => v
  * it is a drop-in replacement for the hand-rolled sidebar menus.
  */
 export function Menu(props: MenuProps) {
-  const { anchor, items, onClose, minWidth, label } = props;
+  const { anchor, items, onClose, minWidth, label, above, className } = props;
   const ref = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState({ left: anchor.x, top: anchor.y });
   const selectableIdx = useMemo(
@@ -54,11 +56,11 @@ export function Menu(props: MenuProps) {
     const r = el.getBoundingClientRect();
     const pad = 8;
     let left = anchor.x;
-    let top = anchor.y;
+    let top = above ? Math.max(pad, anchor.y - r.height) : anchor.y;
     if (left + r.width > window.innerWidth - pad) left = Math.max(pad, window.innerWidth - r.width - pad);
     if (top + r.height > window.innerHeight - pad) top = Math.max(pad, window.innerHeight - r.height - pad);
     setPos({ left, top });
-  }, [anchor.x, anchor.y, items.length]);
+  }, [anchor.x, anchor.y, items.length, above]);
 
   useEffect(() => {
     const el = ref.current;
@@ -74,6 +76,12 @@ export function Menu(props: MenuProps) {
       window.removeEventListener("resize", onClose);
     };
   }, [onClose]);
+
+  useLayoutEffect(() => {
+    if (cursor < 0) return;
+    const index = selectableIdx.indexOf(cursor);
+    ref.current?.querySelectorAll<HTMLElement>('[role="menuitem"]:not(:disabled)')[index]?.scrollIntoView({ block: "nearest" });
+  }, [cursor, selectableIdx]);
 
   const move = (delta: number) => {
     if (!selectableIdx.length) return;
@@ -113,7 +121,7 @@ export function Menu(props: MenuProps) {
 
   const menu = (
     <div
-      className="wsMenu"
+      className={className ? `wsMenu ${className}` : "wsMenu"}
       role="menu"
       aria-label={label}
       tabIndex={-1}

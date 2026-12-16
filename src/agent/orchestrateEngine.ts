@@ -1,5 +1,6 @@
 import type { AgentMessage, Plan, PlanTask, AgentSettings, AgentLaunchSettings } from "./agentTypes";
 import { invoke } from "@tauri-apps/api/core";
+import { CODEX_MODELS, codexModel } from "./codexModels";
 
 // ── Plan generation prompt ──
 
@@ -22,8 +23,8 @@ Output ONLY valid JSON (no markdown fences, no explanation) in this format:
 Rules:
 - Each task should be independently executable by a coding agent in a terminal
 - Use "dependencies" to specify task IDs that must complete first (e.g. ["1", "2"])
-- "assignee" must be "claude-code" or "codex"
-- "model" is optional. For claude-code: "fable", "opus", "sonnet", "haiku". For codex: "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-5.5", "gpt-5.3-codex", "gpt-5.3-codex-spark"
+- "assignee" must be "claude-code", "codex", or "agy"
+- "model" is optional. For claude-code: "fable", "opus", "sonnet", "haiku", "opusplan". For codex: ${CODEX_MODELS.map(({ value }) => JSON.stringify(value)).join(", ")}. For agy: omit for default or pass a valid agy model slug such as "gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen", "gemini-pro-orchestrator-neon", "claude-opus-5-5", or "claude-sonnet-5-5".
 - Keep tasks focused — each should take a single agent session
 - Minimize dependencies to maximize parallelism
 - 2-8 tasks is typical for most goals
@@ -63,17 +64,45 @@ function extractJson(text: string): string | null {
     try { JSON.parse(fenceMatch[1]); return fenceMatch[1]; } catch { /* continue */ }
   }
 
-  // Try 3: find the first { ... } block that looks like our plan
-  const start = text.indexOf("{");
-  if (start >= 0) {
+  // Try 3: find the first balanced { ... } block while respecting JSON strings/escapes
+  let searchFrom = 0;
+  while (searchFrom < text.length) {
+    const start = text.indexOf("{", searchFrom);
+    if (start < 0) break;
     let depth = 0;
+    let inString = false;
+    let escaped = false;
+    let foundEnd = -1;
     for (let i = start; i < text.length; i++) {
-      if (text[i] === "{") depth++;
-      else if (text[i] === "}") depth--;
-      if (depth === 0) {
-        const candidate = text.slice(start, i + 1);
-        try { JSON.parse(candidate); return candidate; } catch { /* continue */ }
+      const ch = text[i];
+      if (inString) {
+        if (escaped) {
+          escaped = false;
+        } else if (ch === "\\") {
+          escaped = true;
+        } else if (ch === "\"") {
+          inString = false;
+        }
+        continue;
       }
+      if (ch === "\"") {
+        inString = true;
+      } else if (ch === "{") {
+        depth++;
+      } else if (ch === "}") {
+        depth--;
+        if (depth === 0) {
+          foundEnd = i;
+          break;
+        }
+      }
+    }
+    if (foundEnd >= 0) {
+      const candidate = text.slice(start, foundEnd + 1);
+      try { JSON.parse(candidate); return candidate; } catch { /* continue */ }
+      searchFrom = start + 1;
+    } else {
+      break;
     }
   }
 
@@ -106,7 +135,12 @@ export function parsePlanFromOutput(messages: AgentMessage[]): PlanTask[] | null
         description: t.description || "",
         dependencies: Array.isArray(t.dependencies) ? t.dependencies.map(String) : [],
         status: "pending" as const,
-        assignee: t.assignee === "codex" ? ("codex" as const) : ("claude-code" as const),
+        assignee:
+          t.assignee === "codex"
+            ? ("codex" as const)
+            : t.assignee === "agy"
+              ? ("agy" as const)
+              : ("claude-code" as const),
         model: t.model || undefined,
         terminalSessionId: null,
         resultFilePath: null,
@@ -127,17 +161,77 @@ export function parsePlanFromOutput(messages: AgentMessage[]): PlanTask[] | null
 // ── Status recomputation ──
 
 export function recomputeTaskStatuses(tasks: PlanTask[]): PlanTask[] {
-  return tasks.map((task) => {
-    if (task.status !== "pending" && task.status !== "blocked") return task;
-    const allDepsDone = task.dependencies.every(
-      (id) => tasks.find((t) => t.id === id)?.status === "done",
-    );
-    const anyDepFailed = task.dependencies.some(
-      (id) => tasks.find((t) => t.id === id)?.status === "failed",
-    );
-    if (anyDepFailed) return { ...task, status: "failed" as const, error: "Dependency failed" };
-    return { ...task, status: allDepsDone ? ("ready" as const) : ("blocked" as const) };
-  });
+  const byId = new Map(tasks.map((t) => [t.id, t]));
+  // Detect missing dependencies and dependency cycles up front so blocked tasks never deadlock.
+  const visiting = new Set<string>();
+  const visited = new Set<string>();
+  const cyclic = new Set<string>();
+
+  const dfs = (id: string, stack: string[]) => {
+    if (visited.has(id)) return;
+    visiting.add(id);
+    stack.push(id);
+    const task = byId.get(id);
+    if (task) {
+      for (const depId of task.dependencies) {
+        if (!byId.has(depId)) continue;
+        if (visiting.has(depId)) {
+          const cycleStart = stack.indexOf(depId);
+          for (let i = Math.max(0, cycleStart); i < stack.length; i++) {
+            cyclic.add(stack[i]);
+          }
+          cyclic.add(depId);
+        } else if (!visited.has(depId)) {
+          dfs(depId, stack);
+        }
+      }
+    }
+    stack.pop();
+    visiting.delete(id);
+    visited.add(id);
+  };
+
+  for (const t of tasks) {
+    dfs(t.id, []);
+  }
+
+  let current = tasks;
+  // Iterate to a fixed point so transitive failures (A -> B -> C) propagate in one call.
+  for (let pass = 0; pass <= tasks.length; pass++) {
+    let changed = false;
+    const statusMap = new Map(current.map((t) => [t.id, t.status]));
+    const next = current.map((task) => {
+      if (task.status !== "pending" && task.status !== "blocked") return task;
+
+      const missingDep = task.dependencies.find((id) => !statusMap.has(id));
+      if (missingDep) {
+        changed = true;
+        return { ...task, status: "failed" as const, error: `Missing dependency: ${missingDep}` };
+      }
+      if (cyclic.has(task.id)) {
+        changed = true;
+        return { ...task, status: "failed" as const, error: "Cyclic dependency" };
+      }
+
+      const anyDepFailed = task.dependencies.some((id) => statusMap.get(id) === "failed");
+      if (anyDepFailed) {
+        changed = true;
+        return { ...task, status: "failed" as const, error: "Dependency failed" };
+      }
+
+      const allDepsDone = task.dependencies.every((id) => statusMap.get(id) === "done");
+      const targetStatus = allDepsDone ? ("ready" as const) : ("blocked" as const);
+      if (targetStatus !== task.status) {
+        changed = true;
+        return { ...task, status: targetStatus };
+      }
+      return task;
+    });
+    current = next;
+    if (!changed) break;
+  }
+
+  return current;
 }
 
 // ── Context building for downstream tasks ──
@@ -187,14 +281,24 @@ export async function dispatchTask(
   const prompt = buildTaskPrompt(taskWithPath, plan);
 
   const launchSettings: AgentLaunchSettings = {
-    provider: task.assignee === "codex" ? "codex" : "claude-code",
+    provider:
+      task.assignee === "codex"
+        ? "codex"
+        : task.assignee === "agy"
+          ? "agy"
+          : "claude-code",
     model: task.model,
     effort: settings.effort,
   };
 
   // Get the interactive terminal command (no -p, no --output-format)
   const command: string = await invoke("get_agent_terminal_command", {
-    provider: launchSettings.provider === "codex" ? "codex" : null,
+    provider:
+      launchSettings.provider === "codex"
+        ? "codex"
+        : launchSettings.provider === "agy"
+          ? "agy"
+          : null,
     extraArgs: buildExtraArgs(launchSettings),
   });
 
@@ -212,13 +316,21 @@ export async function dispatchTask(
   return { sessionId, resultPath: rfp };
 }
 
+function agyModelSupportsEffort(model: string | undefined): boolean {
+  const trimmed = model?.trim().toLowerCase() ?? "";
+  if (!trimmed) return false;
+  if (trimmed.includes("orchestrator")) return false;
+  if (/-(?:low|medium|high|xhigh|max)$/.test(trimmed)) return false;
+  return true;
+}
+
 function buildExtraArgs(settings: AgentLaunchSettings): string[] {
   const args: string[] = [];
-  const model = settings.provider === "codex" ? settings.model || "gpt-5.6-sol" : settings.model;
+  const model = settings.provider === "codex" ? codexModel(settings.model) : settings.model;
   if (model) {
     args.push("--model", model);
   }
-  if (settings.effort) {
+  if (settings.effort && (settings.provider !== "agy" || agyModelSupportsEffort(model))) {
     args.push("--effort", settings.effort);
   }
   return args;

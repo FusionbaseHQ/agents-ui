@@ -9,12 +9,17 @@ type Props = {
 };
 
 class MessageErrorBoundary extends React.Component<
-  { children: React.ReactNode; fallback: string },
+  { children: React.ReactNode; fallback: string; resetKey: unknown },
   { error: Error | null }
 > {
   state: { error: Error | null } = { error: null };
   static getDerivedStateFromError(error: Error) {
     return { error };
+  }
+  componentDidUpdate(prevProps: { children: React.ReactNode; fallback: string; resetKey: unknown }) {
+    if (this.state.error && prevProps.resetKey !== this.props.resetKey) {
+      this.setState({ error: null });
+    }
   }
   render() {
     if (this.state.error) {
@@ -119,7 +124,7 @@ function ToolCallCard({ tc }: { tc: AgentToolCall }) {
   );
 }
 
-const AgentMessageInner = React.memo(function AgentMessageInner({ message }: Props) {
+function AgentMessageInner({ message }: Props) {
   if (message.role === "system") {
     return (
       <div className="agentMessage agentMessage-system">
@@ -151,15 +156,18 @@ const AgentMessageInner = React.memo(function AgentMessageInner({ message }: Pro
       })}
     </div>
   );
-});
+}
 
-export function AgentMessageView({ message }: Props) {
+export const AgentMessageView = React.memo(function AgentMessageView({ message }: Props) {
   return (
-    <MessageErrorBoundary fallback={message.content || "[Message render error]"}>
+    <MessageErrorBoundary
+      fallback={message.content || "[Message render error]"}
+      resetKey={message}
+    >
       <AgentMessageInner message={message} />
     </MessageErrorBoundary>
   );
-}
+});
 
 /** Typing indicator shown while the agent is processing. */
 export function AgentTypingIndicator() {

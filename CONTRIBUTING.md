@@ -29,8 +29,7 @@ npm run tauri dev
 ### Build
 
 ```bash
-npm run build
-npm run tauri build
+bash scripts/build-macos.sh
 ```
 
 ### Rust checks (backend)

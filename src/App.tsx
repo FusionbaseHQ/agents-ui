@@ -17,9 +17,7 @@ import {
   type ProcessEffect,
 } from "./processEffects";
 import { shortenPathSmart } from "./pathDisplay";
-import { SlidePanel } from "./SlidePanel";
 import { PanelErrorBoundary } from "./ErrorBoundary";
-import { CommandPalette } from "./CommandPalette";
 import { QuickPromptsSection } from "./components/QuickPromptsSection";
 import {
   WorkspaceSidebar,
@@ -31,6 +29,7 @@ import { TerminalPane, type TerminalPaneSession } from "./components/TerminalPan
 import { Icon } from "./components/Icon";
 import { ActivityCenter, type ActivityCenterItem } from "./components/ActivityCenter";
 import { FileExplorerPanel, type FileExplorerPersistedState } from "./components/FileExplorerPanel";
+import { tabFileRoot } from "./utils/folders";
 import {
   FILESYSTEM_TEXT_INPUT_PROPS,
   armImeSubmitSuppression,
@@ -39,9 +38,12 @@ import {
   isImeCompositionKey,
   isShortcutAllowedWhileEditing,
 } from "./components/filesystemInput";
-import { WorkspaceFileSearch } from "./components/WorkspaceFileSearch";
 import { EDITOR_THEME_BY_UI_THEME } from "./monaco/editorThemes";
-import { TabSymbolIcon, normalizeTabSymbolValue } from "./tabSymbols";
+import { normalizeTabSymbolValue } from "./tabSymbols";
+import { RecentSessionBar, type RecentSessionBarHandle } from "./components/RecentSessionBar";
+import {
+  canSwitchTo, rememberSession, resolveRecents, savedRecents, setRecentTabDismissed, type RecentSessionKey,
+} from "./utils/recentSessions";
 import type {
   CodeEditorFsEvent,
   CodeEditorOpenFileRequest,
@@ -51,12 +53,10 @@ import type {
   CodeEditorWorkspaceSnapshot,
   CodeEditorWorkspaceTab,
 } from "./components/CodeEditorPanel";
-import { AgentShortcutsModal } from "./components/AgentShortcutsModal";
-import { parseStreamLine, type ParsedUpdate } from "./agent/agentStreamParser";
+import { AgentStreamParser, type ParsedUpdate } from "./agent/agentStreamParser";
 import { loadAgentSettings } from "./agent/agentStorage";
 import type { AgentLaunchSettings } from "./agent/agentTypes";
 import { NewSessionModal, type NewSessionModalHandle, type NewSessionSubmitData } from "./components/modals/NewSessionModal";
-import { ShellPickerModal } from "./components/modals/ShellPickerModal";
 import {
   type ShellChoice,
   type ShellInfo,
@@ -86,10 +86,7 @@ import {
   checkForUpdatesSilently,
   parseGithubRepo,
 } from "./stores/updates";
-import {
-  PersistentSessionsModal,
-  type PersistentSessionsModalItem,
-} from "./components/modals/PersistentSessionsModal";
+import type { PersistentSessionsModalItem } from "./components/modals/PersistentSessionsModal";
 import {
   ProjectModal,
   type ProjectModalFocus,
@@ -99,25 +96,93 @@ import {
 import { ApplyAssetModal } from "./components/modals/ApplyAssetModal";
 import { ConfirmActionModal } from "./components/modals/ConfirmActionModal";
 import { ShortcutsModal } from "./components/modals/ShortcutsModal";
-import { SettingsModal } from "./components/modals/SettingsModal";
 import { WelcomePane } from "./components/WelcomePane";
 import { SessionTimeline } from "./components/SessionTimeline";
 import { NewSessionFlow, type NewSessionFlowItem } from "./components/modals/NewSessionFlow";
-import { matchBinding } from "./keymap";
+import { KEY_BINDINGS, formatCombo, matchBinding } from "./keymap";
 import { ToastHost, showToast, EmptyState, Modal } from "./ui";
+import { AttentionQueueButton } from "./components/AttentionQueueButton";
+import {
+  classifyTerminalNeedsInput,
+  clearSessionAttention,
+  getAttentionSnapshot,
+  getWorkingDurationMs,
+  markSessionWorking,
+  removeSessionAttention,
+  setSessionAttention,
+  type AttentionLevel,
+} from "./stores/attention";
+import { hasLockedContent, unlockContent } from "./utils/lockedContent";
+import { RecordingStarts } from "./utils/recordingStarts";
+import { isTerminalBehind, TerminalOutputQueue, writeTerminalText } from "./utils/terminalOutput";
+import { AgentIdleTimers } from "./utils/agentIdleTimers";
+import {
+  shouldPersistSession, temporaryCommand, temporaryDestinations, temporaryPath,
+  type TemporaryTerminal, type TerminalDestination,
+} from "./utils/temporaryTerminals";
+import { isWithinLocalFolder, localWorkspaceRoot, projectIdFromWorkspaceKey } from "./utils/workspaceFiles";
+import type { SessionWorktreeInfo, WorktreeLaunchTarget } from "./components/modals/WorktreeModal";
+import { clearAllAgentsUiLocalStorage, safeStorageSetItem } from "./utils/appStorage";
+import {
+  buildSshAgentCommandAtRemoteDir,
+  buildSshCommandAtRemoteDir,
+  ensureSshKeepAliveOptions,
+  isAbsoluteSshPath,
+  isSshCommandLine,
+  migrateLegacySshTarget,
+  normalizeAbsoluteSshPath,
+  sshTargetFromCommandLine,
+  sshTargetFromSessionName,
+} from "./utils/sshCommands";
 import { PathPickerModal } from "./components/modals/PathPickerModal";
 import { UpdateModal } from "./components/modals/UpdateModal";
-import {
-  SshManagerModal,
-  type SshConnectData,
-  type SshHistoryEntry,
-  type SshHostEntry,
+import type {
+  SshConnectData,
+  SshHistoryEntry,
+  SshHostEntry,
 } from "./components/modals/SshManagerModal";
+
+let codeEditorPreloaded = false;
+function preloadCodeEditorPanel() {
+  if (codeEditorPreloaded) return;
+  codeEditorPreloaded = true;
+  void import("./components/CodeEditorPanel").catch(() => {
+    codeEditorPreloaded = false;
+  });
+}
 
 const LazyCodeEditorPanel = React.lazy(() => import("./components/CodeEditorPanel"));
 const LazyAgentPanel = React.lazy(() =>
   import("./agent/AgentPanel").then((module) => ({ default: module.AgentPanel })),
 );
+const LazyCommandPalette = React.lazy(() =>
+  import("./CommandPalette").then((module) => ({ default: module.CommandPalette })),
+);
+const LazySlidePanel = React.lazy(() =>
+  import("./SlidePanel").then((module) => ({ default: module.SlidePanel })),
+);
+const LazyWorkspaceFileSearch = React.lazy(() =>
+  import("./components/WorkspaceFileSearch").then((module) => ({ default: module.WorkspaceFileSearch })),
+);
+const LazySettingsModal = React.lazy(() =>
+  import("./components/modals/SettingsModal").then((module) => ({ default: module.SettingsModal })),
+);
+const LazyShellPickerModal = React.lazy(() =>
+  import("./components/modals/ShellPickerModal").then((module) => ({ default: module.ShellPickerModal })),
+);
+const LazySshManagerModal = React.lazy(() =>
+  import("./components/modals/SshManagerModal").then((module) => ({ default: module.SshManagerModal })),
+);
+const LazyPersistentSessionsModal = React.lazy(() =>
+  import("./components/modals/PersistentSessionsModal").then((module) => ({ default: module.PersistentSessionsModal })),
+);
+const LazyAgentShortcutsModal = React.lazy(() =>
+  import("./components/AgentShortcutsModal").then((module) => ({ default: module.AgentShortcutsModal })),
+);
+const LazyWorktreeModal = React.lazy(() =>
+  import("./components/modals/WorktreeModal").then((module) => ({ default: module.WorktreeModal })),
+);
+const AGENT_PANEL_ATTENTION_ID = "__agent_panel__";
 
 type Project = {
   id: string;
@@ -155,6 +220,8 @@ type PersistedWorkspacesV1 = {
   projectWorkspace: Record<string, string>;
 };
 
+const localDeviceLabel = /Mac/.test(navigator.platform) ? "This Mac" : "Local";
+
 type SessionInfo = {
   id: string;
   persistId?: string | null;
@@ -188,6 +255,7 @@ type BackendSessionAttachment = {
 type RendererListenerReady = {
   rendererId: string;
   sessions: SessionReplaySnapshot[];
+  temporarySessions?: [SessionInfo, TemporaryTerminal][];
   exits: Array<SessionReplaySnapshot & SessionInfo & { exitCode?: number | null }>;
   exitsTruncated: boolean;
 };
@@ -197,6 +265,7 @@ type RendererListenerTicket = {
 };
 
 type Session = SessionInfo & {
+  temporary?: TemporaryTerminal;
   projectId: string;
   persistId: string;
   persistent: boolean;
@@ -207,6 +276,9 @@ type Session = SessionInfo & {
   restoreCommand?: string | null;
   sshTarget: string | null;
   sshRootDir: string | null;
+  /** Only a live terminal directory report, never the local cwd used to spawn ssh. */
+  sshReportedCwd?: string | null;
+  worktree?: SessionWorktreeInfo | null;
   lastRecordingId?: string | null;
   recordingActive?: boolean;
   cwd: string | null;
@@ -225,6 +297,7 @@ type Session = SessionInfo & {
   nextReconnectAt?: number | null;
   disconnectReason?: string | null;
   manualReconnectAvailable?: boolean;
+  worktreeUnavailable?: boolean;
   /** Ephemeral native attachment metadata; persistence serializers ignore it. */
   backendAttachment?: BackendSessionAttachment;
 };
@@ -233,6 +306,7 @@ type WorkspaceView = {
   projectId: string;
   fileExplorerOpen: boolean;
   fileExplorerRootDir: string | null;
+  browsedFromWorktree?: string;
   fileExplorerPersistedState: FileExplorerPersistedState | null;
   codeEditorOpen: boolean;
   codeEditorRootDir: string | null;
@@ -298,9 +372,7 @@ type SystemHealthDisplayItem = {
   value: string;
   title: string;
 };
-type RecentSessionKey = { projectId: string; persistId: string };
 type TrayRecentSession = { label: string; projectId: string; persistId: string };
-type OutputQueueBySession = Map<string, string[]>;
 type SessionRestoreProgress = { remaining: number; total: number };
 type UiTheme =
   | "dawn"
@@ -336,18 +408,12 @@ const DEFAULT_UI_THEME: UiTheme = "midnight";
 const SHORTCUT_HINT_REAPPEAR_DELAY_MS = 15_000;
 const MAX_SSH_HISTORY = 10;
 
+const OUTPUT_FRAME_TIMEOUT_MS = 250;
 const MAX_PENDING_SESSIONS = 32;
 const MAX_PENDING_CHUNKS_PER_SESSION = 200;
-const MAX_OUTPUT_QUEUE_CHUNKS_PER_SESSION = 64;
 const MAX_PENDING_SEQUENCED_OUTPUT_BYTES_PER_SESSION = 512 * 1024;
 const PTY_REPLAY_TRUNCATED_NOTICE =
   "\r\n\x1b[33m[terminal output replay truncated; oldest output was discarded while the renderer was unavailable]\x1b[0m\r\n";
-// Byte cap for output deferred for a hidden session. The terminal keeps 5000
-// lines of scrollback (~1.25 MB of typical text), so anything beyond the
-// newest few MiB could never survive switch-in anyway — dropping the oldest
-// overflow bounds memory during background floods (`yes`, runaway logs) and
-// keeps switch-in fast, with no reachable scrollback lost.
-const MAX_DEFERRED_OUTPUT_BYTES_PER_SESSION = 4 * 1024 * 1024;
 const SSH_RECONNECT_BASE_MS = 1000;
 const SSH_RECONNECT_MAX_MS = 30_000;
 const SSH_RECONNECT_MAX_ATTEMPTS = 6;
@@ -371,7 +437,8 @@ const CPR_RESPONSE_RE = /\x1b\[\d{1,4};\d{1,4}R/;
 const CPR_RESPONSE_RE_GLOBAL = /\x1b\[\d{1,4};\d{1,4}R/g;
 const COMMAND_ACTIVITY_IDLE_MS = 3_000;
 
-const DEFAULT_AGENT_SHORTCUT_IDS = ["codex", "claude"];
+const DEFAULT_AGENT_SHORTCUT_IDS = ["codex", "claude", "agy"];
+const STORAGE_MIGRATED_AGY_SHORTCUT_KEY = "agents-ui-migrated-agy-shortcut-v2";
 const DEFAULT_WORKSPACE_EDITOR_WIDTH = 520;
 const DEFAULT_WORKSPACE_FILE_TREE_WIDTH = 320;
 const DEFAULT_AGENT_PANEL_WIDTH = 420;
@@ -635,16 +702,6 @@ async function copyToClipboard(text: string): Promise<boolean> {
   }
 }
 
-function shellEscapePosix(value: string): string {
-  let out = "'";
-  for (const ch of value) {
-    if (ch === "'") out += "'\"'\"'";
-    else out += ch;
-  }
-  out += "'";
-  return out;
-}
-
 function basenamePath(input: string): string {
   // Backslash is a valid POSIX filename character. Treat it as a separator
   // only when the value is unambiguously a Windows drive or UNC path, and
@@ -664,6 +721,7 @@ function formatCommandTokenLabel(token: string): string {
   if (!normalized) return "Shell";
 
   const known: Record<string, string> = {
+    agy: "AGY",
     bash: "Shell",
     bun: "Bun",
     bunx: "Bunx",
@@ -820,72 +878,6 @@ function isProjectSsh(project: Project | null | undefined): boolean {
   return Boolean(project?.sshTarget?.trim());
 }
 
-function buildSshCommandAtRemoteDir(input: {
-  baseCommandLine: string | null;
-  target: string;
-  remoteDir: string;
-}): string {
-  const target = input.target.trim();
-  const remoteDir = input.remoteDir;
-  const base = input.baseCommandLine?.trim() ?? "";
-
-  const parts = base && isSshCommandLine(base) ? base.split(/\s+/).filter(Boolean) : [];
-  const program = parts[0] ?? "ssh";
-
-  // Best-effort reuse of SSH options from the current session's command line.
-  // IMPORTANT: Never assume the last token is the target; SSH commands may already include a remote command.
-  const idxTarget = parts.findIndex((p) => p === target);
-  const optionsRaw = idxTarget > 0 ? parts.slice(1, idxTarget) : [];
-  const options = optionsRaw.filter(
-    (tok) => tok !== "-N" && tok !== "-n" && tok !== "-f" && tok !== "-T" && tok !== "-t" && tok !== "-tt",
-  );
-
-  const script = `cd -- "$1" 2>/dev/null || echo "cd failed: $1" >&2; exec "\${SHELL:-sh}"`;
-  const remoteCommand = `sh -lc ${shellEscapePosix(script)} -- ${shellEscapePosix(remoteDir)}`;
-  // IMPORTANT: pass the remote command as a *single* ssh argument so remote quoting survives.
-  const remoteCommandArg = shellEscapePosix(remoteCommand);
-
-  return ensureSshKeepAliveOptions([program, ...options, "-t", target, remoteCommandArg].join(" ")) ?? "ssh";
-}
-
-// Build an SSH command that opens the project's remote host, cd's into the
-// project's remote root dir, runs an agent (claude/codex/…) in the user's
-// interactive shell (so PATH from the shell rc is available), and drops back to
-// an interactive shell when the agent exits — i.e. the SSH equivalent of the
-// local "quick start an agent" flow.
-function buildSshAgentCommandAtRemoteDir(input: {
-  target: string;
-  remoteDir: string;
-  agentCommand: string;
-}): string {
-  const target = input.target.trim();
-  const remoteDir = input.remoteDir;
-  const agentCommand = input.agentCommand.trim();
-  // Literal text for the remote shell to expand (NOT interpolated locally).
-  const SH = "${SHELL:-sh}";
-  const cdPart = remoteDir
-    ? `cd -- ${shellEscapePosix(remoteDir)} 2>/dev/null || echo ${shellEscapePosix(
-        `cd failed: ${remoteDir}`,
-      )} >&2; `
-    : "";
-  // Runs inside the remote interactive shell ($SHELL -ic): cd, run agent, fall
-  // back to an interactive shell when it exits.
-  const innerScript = `${cdPart}${agentCommand}; exec "${SH}"`;
-  const remoteCommand = `"${SH}" -ic ${shellEscapePosix(innerScript)}`;
-  return (
-    ensureSshKeepAliveOptions(`ssh -t ${target} ${shellEscapePosix(remoteCommand)}`) ??
-    `ssh ${target}`
-  );
-}
-
-function isSshCommandLine(commandLine: string | null | undefined): boolean {
-  const trimmed = commandLine?.trim() ?? "";
-  if (!trimmed) return false;
-  const token = trimmed.split(/\s+/)[0];
-  const base = token.split(/[\\/]/).pop() ?? token;
-  return base.toLowerCase().replace(/\.exe$/, "") === "ssh";
-}
-
 function shouldTrackLaunchCommandAsRunning(
   commandLine: string | null | undefined,
   persistent: boolean,
@@ -909,149 +901,6 @@ function shouldTrackLaunchCommandAsRunning(
     "screen",
     "zellij",
   ]).has(token);
-}
-
-function hasSshOption(parts: string[], keyLower: string): boolean {
-  for (let i = 1; i < parts.length; i += 1) {
-    const token = parts[i];
-    const tokenLower = token.toLowerCase();
-    if (tokenLower.startsWith("-o")) {
-      if (tokenLower === "-o") {
-        const value = (parts[i + 1] ?? "").trim().toLowerCase();
-        if (value.startsWith(`${keyLower}=`)) return true;
-        i += 1;
-        continue;
-      }
-      const value = token.slice(2).trim().toLowerCase();
-      if (value.startsWith(`${keyLower}=`)) return true;
-    }
-  }
-  return false;
-}
-
-function ensureSshKeepAliveOptions(commandLine: string | null | undefined): string | null {
-  const trimmed = commandLine?.trim() ?? "";
-  if (!trimmed) return null;
-  if (!isSshCommandLine(trimmed)) return trimmed;
-
-  const parts = trimmed.split(/\s+/).filter(Boolean);
-  if (parts.length === 0) return trimmed;
-
-  // Keep the connection alive across brief network pauses (Wi-Fi power-save when
-  // the display turns off, VPN re-handshakes, roaming) so the session doesn't
-  // drop and force a reconnect. A probe every 15s keeps the server's idle timer
-  // and any NAT/firewall state fresh; tolerating 6 missed probes (~90s of
-  // silence) survives moderate pauses. A full system sleep takes the network
-  // down for minutes and will still drop — the auto-reconnect on exit covers
-  // that. Bumping CountMax also slows detection of a truly-dead link, which is
-  // an acceptable trade now that reconnect is automatic.
-  const inject: string[] = [];
-  if (!hasSshOption(parts, "serveraliveinterval")) inject.push("-o", "ServerAliveInterval=15");
-  if (!hasSshOption(parts, "serveralivecountmax")) inject.push("-o", "ServerAliveCountMax=6");
-  if (!hasSshOption(parts, "tcpkeepalive")) inject.push("-o", "TCPKeepAlive=yes");
-  if (inject.length === 0) return trimmed;
-
-  return [parts[0], ...inject, ...parts.slice(1)].join(" ");
-}
-
-// ssh(1) options that consume an argument (`-p 22` or `-p22`).
-const SSH_OPTIONS_WITH_ARGUMENT = new Set("BbcDEeFIiJLlmOoPpQRSWw".split(""));
-
-/**
- * Derive the file-browser target from an `ssh ...` command line: the first
- * non-option token is the destination (everything after it is the remote
- * command, e.g. `ssh host tmux attach`). A port or login name given as an
- * option is folded into an `ssh://user@host:port` destination so the file
- * browser reaches the same server as the terminal.
- */
-function sshTargetFromCommandLine(commandLine: string | null | undefined): string | null {
-  const trimmed = commandLine?.trim() ?? "";
-  if (!trimmed) return null;
-  if (!isSshCommandLine(trimmed)) return null;
-  const parts = trimmed.split(/\s+/);
-  let destination: string | null = null;
-  const options: { port: string | null; user: string | null } = { port: null, user: null };
-  for (let i = 1; i < parts.length; i += 1) {
-    const token = parts[i];
-    if (token === "--") {
-      destination = parts[i + 1] ?? null;
-      break;
-    }
-    if (token.startsWith("-") && token.length > 1) {
-      for (let j = 1; j < token.length; j += 1) {
-        const flag = token[j];
-        if (!SSH_OPTIONS_WITH_ARGUMENT.has(flag)) continue;
-        const inline = token.slice(j + 1);
-        const value = inline || parts[i + 1] || "";
-        if (!inline) i += 1;
-        if (flag === "p") options.port = value;
-        else if (flag === "l") options.user = value;
-        else if (flag === "o") {
-          const match = /^(\w+)\s*=?\s*(.*)$/.exec(value);
-          const key = match?.[1]?.toLowerCase();
-          if (key === "port" && match?.[2]) options.port = match[2];
-          else if (key === "user" && match?.[2]) options.user = match[2];
-        }
-        break;
-      }
-      continue;
-    }
-    destination = token;
-    break;
-  }
-  if (!destination) return null;
-  if (/^ssh:\/\//i.test(destination)) return destination;
-  const at = destination.lastIndexOf("@");
-  const host = at >= 0 ? destination.slice(at + 1) : destination;
-  const login = at >= 0 ? destination.slice(0, at) : options.user;
-  const port = options.port;
-  if (!host) return null;
-  if (port && /^\d+$/.test(port) && port !== "22") {
-    const bracketedHost = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
-    return `ssh://${login ? `${login}@` : ""}${bracketedHost}:${port}`;
-  }
-  return login ? `${login}@${host}` : host;
-}
-
-/**
- * Sessions created before the command-line parser above stored the *last*
- * token of the ssh command as their target (e.g. "attach" for
- * `ssh host tmux attach`, "host" for `ssh -p 2222 host`). Upgrade exactly those
- * stored values; explicit targets never equal the legacy guess and are kept.
- */
-function migrateLegacySshTarget(
-  stored: string | null | undefined,
-  commandLine: string | null | undefined,
-): { target: string | null; migrated: boolean } {
-  const trimmedStored = stored?.trim() || null;
-  const trimmedCommand = commandLine?.trim() ?? "";
-  if (!trimmedStored || !isSshCommandLine(trimmedCommand)) return { target: trimmedStored, migrated: false };
-  const parts = trimmedCommand.split(/\s+/);
-  const legacy = parts[parts.length - 1]?.trim() || null;
-  const current = sshTargetFromCommandLine(trimmedCommand);
-  if (legacy && current && trimmedStored === legacy && current !== legacy) {
-    return { target: current, migrated: true };
-  }
-  return { target: trimmedStored, migrated: false };
-}
-
-/** Remote roots must be absolute; "~", "~/x" and relative paths need resolving. */
-function isAbsoluteSshPath(path: string | null | undefined): path is string {
-  return typeof path === "string" && path.startsWith("/");
-}
-
-function normalizeAbsoluteSshPath(path: string): string {
-  const collapsed = path.replace(/\/+/g, "/");
-  return collapsed.length > 1 ? collapsed.replace(/\/$/, "") : collapsed;
-}
-
-function sshTargetFromSessionName(name: string | null | undefined): string | null {
-  const trimmed = name?.trim() ?? "";
-  if (!trimmed) return null;
-  if (!/^ssh\s+/i.test(trimmed)) return null;
-  const remainder = trimmed.replace(/^ssh\s+/i, "");
-  const target = remainder.split(":")[0]?.trim() ?? "";
-  return target ? target : null;
 }
 
 function isSshSession(session: {
@@ -1157,28 +1006,12 @@ function buildSystemHealthDisplay(stats: SystemHealthStats | null): SystemHealth
 // Self-contained so the 5s poll re-renders only this span, not the whole App
 // (setSystemHealthStats used to live at App's top level, re-running every memo
 // in the 11k-line component on each tick).
-const SystemHealthIndicator = React.memo(function SystemHealthIndicator(props: {
-  hydrated: boolean;
-  sessionId: string | null;
-  isSsh: boolean;
-  sshTarget: string | null;
-  connectionState: string;
+const SystemHealthIndicator = React.memo(function SystemHealthIndicator({ target }: {
+  target: string | null;
 }) {
-  const { hydrated, sessionId, isSsh, sshTarget, connectionState } = props;
   const [stats, setStats] = useState<SystemHealthStats | null>(null);
 
   useEffect(() => {
-    if (!hydrated || !sessionId) {
-      setStats(null);
-      return;
-    }
-
-    const target = sshTarget?.trim() ?? "";
-    if (isSsh && (!target || connectionState !== "connected")) {
-      setStats(null);
-      return;
-    }
-
     let cancelled = false;
     let inFlight = false;
     let interval: number | null = null;
@@ -1187,7 +1020,7 @@ const SystemHealthIndicator = React.memo(function SystemHealthIndicator(props: {
       if (cancelled || inFlight) return;
       inFlight = true;
       try {
-        const next = isSsh
+        const next = target
           ? await invoke<SystemHealthStats | null>("ssh_system_health_stats", { target })
           : await invoke<SystemHealthStats | null>("system_health_stats");
         if (!cancelled) {
@@ -1231,7 +1064,7 @@ const SystemHealthIndicator = React.memo(function SystemHealthIndicator(props: {
       stopPolling();
       document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [connectionState, sessionId, isSsh, sshTarget, hydrated]);
+  }, [target]);
 
   const items = useMemo(() => buildSystemHealthDisplay(stats), [stats]);
   if (items.length === 0) return null;
@@ -1380,7 +1213,7 @@ function envVarsForProjectId(
   const envId = project?.environmentId ?? null;
   if (!envId) return null;
   const env = environments.find((e) => e.id === envId) ?? null;
-  if (!env) return null;
+  if (!env || hasLockedContent(env)) return null;
   const vars = parseEnvContentToVars(env.content);
   return Object.keys(vars).length ? vars : null;
 }
@@ -1442,6 +1275,7 @@ type PersistedSession = {
   restoreCommand?: string | null;
   sshTarget?: string | null;
   sshRootDir?: string | null;
+  worktree?: SessionWorktreeInfo | null;
   lastRecordingId?: string | null;
   cwd: string | null;
   persistent?: boolean;
@@ -1466,10 +1300,15 @@ type PersistedStateV1 = {
   agentShortcutIds?: string[];
 };
 
+function hasLockedItems(state: PersistedStateV1): boolean {
+  return Boolean(state.assets?.some(hasLockedContent) || state.environments?.some(hasLockedContent));
+}
+
 type PersistedStateMetaV1 = {
   schemaVersion: number;
   environmentCount: number;
   encryptedEnvironmentCount: number;
+  encryptedAssetCount?: number;
   secureStorageMode?: SecureStorageMode;
 };
 
@@ -1556,6 +1395,7 @@ function toPersistedSession(session: Session): PersistedSession {
     restoreCommand: session.restoreCommand ?? null,
     sshTarget: session.sshTarget ?? null,
     sshRootDir: session.sshRootDir ?? null,
+    worktree: session.worktree ?? null,
     lastRecordingId: session.lastRecordingId ?? null,
     cwd: session.cwd,
     persistent: session.persistent,
@@ -1574,6 +1414,8 @@ function persistedSessionEquals(a: PersistedSession, b: PersistedSession): boole
     (a.restoreCommand ?? null) === (b.restoreCommand ?? null) &&
     (a.sshTarget ?? null) === (b.sshTarget ?? null) &&
     (a.sshRootDir ?? null) === (b.sshRootDir ?? null) &&
+    (a.worktree?.path ?? null) === (b.worktree?.path ?? null) &&
+    (a.worktree?.branch ?? null) === (b.worktree?.branch ?? null) &&
     (a.lastRecordingId ?? null) === (b.lastRecordingId ?? null) &&
     a.cwd === b.cwd &&
     Boolean(a.persistent) === Boolean(b.persistent) &&
@@ -1716,13 +1558,20 @@ function loadPersistedSplitViews(): SplitView[] {
   }
 }
 
+const notifyLocalStorageQuotaExceeded = () => {
+  showToast({
+    tone: "error",
+    message: "Browser storage is full — some layout/UI preferences could not be saved.",
+  });
+};
+
 function persistSplitViews(views: SplitView[]) {
-  try {
-    const payload: SplitViewsStorageV1 = { schemaVersion: 1, views: views.slice(0, 60) };
-    localStorage.setItem(STORAGE_SPLIT_VIEWS_KEY, JSON.stringify(payload));
-  } catch {
-    // Best-effort.
-  }
+  const payload: SplitViewsStorageV1 = { schemaVersion: 1, views: views.slice(0, 60) };
+  safeStorageSetItem(
+    STORAGE_SPLIT_VIEWS_KEY,
+    JSON.stringify(payload),
+    notifyLocalStorageQuotaExceeded,
+  );
 }
 
 function loadLegacyProjectState(): { projects: Project[]; activeProjectId: string } | null {
@@ -1782,22 +1631,13 @@ type StoredWorkspaceViewV1 = {
   projectId: string;
   fileExplorerOpen?: boolean;
   fileExplorerRootDir?: string | null;
+  browsedFromWorktree?: string;
   fileExplorerPersistedState?: FileExplorerPersistedState | null;
   codeEditorOpen?: boolean;
   codeEditorRootDir?: string | null;
   codeEditorActiveFilePath?: string | null;
   codeEditorPersistedState?: CodeEditorPersistedState | null;
 };
-
-function projectIdFromWorkspaceKey(workspaceKey: string): string | null {
-  const key = workspaceKey.trim();
-  if (!key) return null;
-  if (!key.startsWith("ssh:")) return key;
-  const rest = key.slice("ssh:".length);
-  const idx = rest.indexOf(":");
-  if (idx <= 0) return null;
-  return rest.slice(0, idx);
-}
 
 function coerceFileExplorerPersistedState(
   value: unknown,
@@ -1845,11 +1685,11 @@ function coerceCodeEditorPersistedState(value: unknown): CodeEditorPersistedStat
         rec.viewerKind === "xlsx"
           ? rec.viewerKind
           : null;
-      return { path, viewerKind };
+      return { path, viewerKind, fileRoot: tabFileRoot(path, rec.fileRoot ?? rec.sshRoot, "") || undefined };
     })
     .filter((it) => Boolean(it.path))
     .slice(0, 40)
-    .map(({ path, viewerKind }) => ({ path, dirty: false, content: null, viewerKind }));
+    .map((tab) => ({ ...tab, dirty: false, content: null }));
 
   if (tabs.length === 0) return null;
 
@@ -1918,6 +1758,7 @@ function loadWorkspaceViewStorageV1(): WorkspaceViewStorageV1 | null {
         projectId,
         fileExplorerOpen: typeof rec.fileExplorerOpen === "boolean" ? rec.fileExplorerOpen : undefined,
         fileExplorerRootDir,
+        browsedFromWorktree: typeof rec.browsedFromWorktree === "string" ? rec.browsedFromWorktree : undefined,
         fileExplorerPersistedState: coerceFileExplorerPersistedState(
           rec.fileExplorerPersistedState,
           fileExplorerRootDir ?? codeEditorRootDir,
@@ -1945,9 +1786,9 @@ function buildWorkspaceViewStorageV1(
   const entries: Array<[string, StoredWorkspaceViewV1]> = [];
   for (const [workspaceKey, view] of Object.entries(workspaceViewByKey)) {
     if (!view) continue;
-    if (!shouldPersistWorkspaceView(view)) continue;
+    if (workspaceKey.startsWith("temporary:") || !shouldPersistWorkspaceView(view)) continue;
 
-    const projectId = projectIdFromWorkspaceKey(workspaceKey) ?? view.projectId;
+    const projectId = view.projectId || projectIdFromWorkspaceKey(workspaceKey);
     if (!projectId || !validProjectIds.has(projectId)) continue;
 
     const rootOverride = view.fileExplorerRootDir ?? view.codeEditorRootDir ?? null;
@@ -1957,6 +1798,7 @@ function buildWorkspaceViewStorageV1(
         projectId,
         fileExplorerOpen: view.fileExplorerOpen,
         fileExplorerRootDir: view.fileExplorerRootDir ?? null,
+        browsedFromWorktree: view.browsedFromWorktree,
         fileExplorerPersistedState: sanitizeFileExplorerPersistedStateForStorage(
           view.fileExplorerPersistedState,
           rootOverride,
@@ -1975,13 +1817,23 @@ function buildWorkspaceViewStorageV1(
   return { schemaVersion: 1, views: Object.fromEntries(entries) };
 }
 
+// The backend runs saves on a thread pool. Number them so that an older
+// snapshot arriving late cannot replace a newer one.
+const saveWriter = makeId();
+let saveRevision = 0;
+function savePersistedState(state: unknown): Promise<void> {
+  return invoke("save_persisted_state", { state, writer: saveWriter, revision: ++saveRevision });
+}
+
 async function createSession(input: {
+  temporary?: TemporaryTerminal;
   projectId: string;
   name?: string;
   launchCommand?: string | null;
   restoreCommand?: string | null;
   sshTarget?: string | null;
   sshRootDir?: string | null;
+  worktree?: SessionWorktreeInfo | null;
   lastRecordingId?: string | null;
   cwd?: string | null;
   envVars?: Record<string, string> | null;
@@ -2005,7 +1857,7 @@ async function createSession(input: {
   const launchCommand = ensureSshKeepAliveOptions(launchCommandRaw);
   const trimmedRestoreCommand = (input.restoreCommand ?? "").trim();
   const restoreCommandRaw = trimmedRestoreCommand ? trimmedRestoreCommand : null;
-  const restoreCommand = ensureSshKeepAliveOptions(restoreCommandRaw)
+  const restoreCommand = input.temporary ? null : ensureSshKeepAliveOptions(restoreCommandRaw)
     ?? (persistent ? null : launchCommand);
   const explicitSshTarget = input.sshTarget?.trim() || null;
   const commandForDetection = launchCommand ?? restoreCommand;
@@ -2027,7 +1879,10 @@ async function createSession(input: {
     command: commandForDetection,
     name: sessionName,
   });
+  if (input.worktree && isSshSession) throw new Error("SSH worktrees are unavailable in this version.");
   const attachment = await invoke<SessionAttachResult>("create_session", {
+    temporary: input.temporary,
+    worktree: input.worktree ?? null,
     name: sessionName,
     command: launchCommand,
     cwd: input.cwd ?? null,
@@ -2062,6 +1917,8 @@ async function createSession(input: {
     restoreCommand,
     sshTarget,
     sshRootDir,
+    temporary: input.temporary,
+    worktree: input.worktree ?? null,
     lastRecordingId: input.lastRecordingId ?? null,
     recordingActive: false,
     cwd: info.cwd ?? input.cwd ?? null,
@@ -2096,7 +1953,9 @@ async function detachSession(id: string): Promise<void> {
 }
 
 function agentProviderLabel(provider: string | undefined): string {
-  return provider === "codex" ? "Codex" : "Claude Code";
+  if (provider === "codex") return "Codex";
+  if (provider === "agy") return "Antigravity";
+  return "Claude Code";
 }
 
 function buildSessionAgentPrompt(projectId: string, projectTitle: string | null | undefined, instruction: string): string {
@@ -2127,7 +1986,7 @@ function buildSessionAgentPrompt(projectId: string, projectTitle: string | null 
       "Naming constraints:",
       "- Keep names in Title Case.",
       "- Prefer 2 to 4 words and keep names under 28 characters.",
-      "- Avoid generic names like Terminal, Shell, Session, Codex, Claude, Working, or Untitled.",
+      "- Avoid generic names like Terminal, Shell, Session, Codex, Claude, AGY, Antigravity, Working, or Untitled.",
       "- If a session is empty, ambiguous, or already clearly named, leave it unchanged.",
       ...safety,
       "",
@@ -2164,7 +2023,7 @@ function buildSessionAgentPrompt(projectId: string, projectTitle: string | null 
       "Naming constraints:",
       "- Keep names in Title Case.",
       "- Prefer 2 to 4 words and keep names under 28 characters.",
-      "- Avoid generic names like Terminal, Shell, Session, Codex, Claude, Working, or Untitled.",
+      "- Avoid generic names like Terminal, Shell, Session, Codex, Claude, AGY, Antigravity, Working, or Untitled.",
       "- If a session is empty, ambiguous, or already clearly named, leave it unchanged.",
       "",
       "Ordering guidelines:",
@@ -2235,7 +2094,6 @@ export default function App() {
   const [activityCenterAutoOpenSource, setActivityCenterAutoOpenSource] = useState<"auto-rename" | null>(
     null,
   );
-  const activityCenterMenuRef = useRef<HTMLDivElement | null>(null);
   // Shells domain lives in src/stores/shells.ts (App.tsx decomposition).
   const { detectedShells, shellsLoading, appDefaultShell } = useShellsStore();
   const [activeId, setActiveId] = useState<string | null>(null);
@@ -2279,18 +2137,6 @@ export default function App() {
       unlisten?.();
     };
   }, []);
-  useEffect(() => {
-    if (!activityCenterOpen) return;
-    const handlePointerDown = (event: MouseEvent) => {
-      const target = event.target;
-      if (!(target instanceof Node)) return;
-      if (activityCenterMenuRef.current?.contains(target)) return;
-      setActivityCenterOpen(false);
-      setActivityCenterAutoOpenSource(null);
-    };
-    document.addEventListener("mousedown", handlePointerDown);
-    return () => document.removeEventListener("mousedown", handlePointerDown);
-  }, [activityCenterOpen]);
 
   const [activeSplitViewId, setActiveSplitViewId] = useState<string | null>(null);
   const activeSplitViewIdRef = useRef(activeSplitViewId);
@@ -2317,7 +2163,7 @@ export default function App() {
     return { secondaryId, direction: activeSplitView.direction, ratio: activeSplitView.ratio };
   }, [activeId, activeSplitView]);
   const splitPaneRef = useRef<typeof splitPane>(null);
-  useEffect(() => {
+  useLayoutEffect(() => {
     splitPaneRef.current = splitPane;
   }, [splitPane]);
   const [hydrated, setHydrated] = useState(false);
@@ -2334,7 +2180,11 @@ export default function App() {
         activeWorkspaceId,
         projectWorkspace,
       };
-      localStorage.setItem(STORAGE_WORKSPACES_KEY, JSON.stringify(payload));
+      safeStorageSetItem(
+        STORAGE_WORKSPACES_KEY,
+        JSON.stringify(payload),
+        notifyLocalStorageQuotaExceeded,
+      );
     } catch {
       // Best-effort.
     }
@@ -2412,9 +2262,11 @@ export default function App() {
   const [replayShowAll, setReplayShowAll] = useState(false);
   const [replayFlowExpanded, setReplayFlowExpanded] = useState<Record<string, boolean>>({});
   const replayNextItemRef = useRef<HTMLDivElement | null>(null);
+  const [temporaryClose, setTemporaryClose] = useState<{ id: string; message: string; ssh: boolean } | null>(null);
   const [recordPromptOpen, setRecordPromptOpen] = useState(false);
   const [recordPromptName, setRecordPromptName] = useState("");
   const [recordPromptSessionId, setRecordPromptSessionId] = useState<string | null>(null);
+  const recordingStarts = useRef(new RecordingStarts());
   const [recordingsOpen, setRecordingsOpen] = useState(false);
   const [recordingsLoading, setRecordingsLoading] = useState(false);
   const [recordingsError, setRecordingsError] = useState<string | null>(null);
@@ -2440,6 +2292,9 @@ export default function App() {
   const [applyAssetApplying, setApplyAssetApplying] = useState(false);
   const [applyAssetError, setApplyAssetError] = useState<string | null>(null);
   const [persistenceDisabledReason, setPersistenceDisabledReason] = useState<string | null>(null);
+  const persistencePausedRef = useRef(false);
+  const loadFailedRef = useRef(false);
+  const lockedItemsRef = useRef(false);
   const [secureStorageMode, setSecureStorageMode] = useState<SecureStorageMode | null>(null);
   const [secureStorageSettingsOpen, setSecureStorageSettingsOpen] = useState(false);
   const [secureStorageSettingsMode, setSecureStorageSettingsMode] =
@@ -2470,12 +2325,16 @@ export default function App() {
       if (!Array.isArray(parsed)) return [];
       return parsed
         .filter(
-          (entry): entry is { projectId: string; persistId: string } =>
+          (entry): entry is { projectId: string; persistId: string; dismissed?: unknown } =>
             Boolean(entry) &&
             typeof (entry as { projectId?: unknown }).projectId === "string" &&
             typeof (entry as { persistId?: unknown }).persistId === "string",
         )
-        .map((entry) => ({ projectId: entry.projectId, persistId: entry.persistId }))
+        .map((entry): RecentSessionKey => ({
+          projectId: entry.projectId,
+          persistId: entry.persistId,
+          ...(entry.dismissed === true ? { dismissed: true } : {}),
+        }))
         .slice(0, 50);
     } catch {
       return [];
@@ -2497,8 +2356,7 @@ export default function App() {
   const [workspaceFileSearchOpen, setWorkspaceFileSearchOpen] = useState(false);
   // Simple dialog open/closed state lives in src/stores/dialogs.ts.
   const dialogs = useDialogsStore();
-  // Tab-strip drag-reorder indicator (drop target + side).
-  const [tabDrop, setTabDrop] = useState<{ id: string; position: "before" | "after" } | null>(null);
+  const recentBarRef = useRef<RecentSessionBarHandle>(null);
   // Portal host inside the terminal pane for terminal-scoped overlays.
   const [terminalOverlayHost, setTerminalOverlayHost] = useState<HTMLDivElement | null>(null);
   const terminalOverlayRef = useCallback((el: HTMLDivElement | null) => setTerminalOverlayHost(el), []);
@@ -2549,7 +2407,7 @@ export default function App() {
       );
       return {
         projectId,
-        fileExplorerOpen: true,
+        fileExplorerOpen: Boolean(projectId),
         fileExplorerRootDir: null,
         fileExplorerPersistedState: null,
         codeEditorOpen: false,
@@ -2568,7 +2426,11 @@ export default function App() {
 
   const activeWorkspaceKey = useMemo(() => {
     const active = sessions.find((s) => s.id === activeId) ?? null;
-    if (!active) return activeProjectId;
+    if (active?.temporary) return `temporary:${active.persistId}`;
+    const projectTarget = !active?.worktree && projects.find((p) => p.id === activeProjectId)?.sshTarget?.trim();
+    const projectKey = projectTarget ? `ssh:${activeProjectId}:${projectTarget}` : activeProjectId;
+    if (!active) return projectKey;
+    const wtSuffix = active.worktree?.path ? `:wt:${active.worktree.path}` : "";
     const isSsh =
       Boolean((active.sshTarget ?? "").trim()) ||
       isSshCommandLine(active.launchCommand ?? active.restoreCommand ?? null);
@@ -2577,16 +2439,18 @@ export default function App() {
         active.sshTarget?.trim() ||
         sshTargetFromCommandLine(active.launchCommand ?? active.restoreCommand ?? null) ||
         "";
-      if (target) return `ssh:${active.projectId}:${target}`;
-      return `ssh:${active.projectId}:${active.persistId}`;
+      if (target) return `ssh:${active.projectId}:${target}${wtSuffix}`;
+      return `ssh:${active.projectId}:${active.persistId}${wtSuffix}`;
     }
-    return active.projectId;
-  }, [activeId, activeProjectId, sessions]);
+    return projectTarget ? projectKey : `${active.projectId}${wtSuffix}`;
+  }, [activeId, activeProjectId, projects, sessions]);
 
   const activeWorkspaceView = useMemo(() => {
-    return workspaceViewByKey[activeWorkspaceKey] ?? createInitialWorkspaceView(activeProjectId);
+    return workspaceViewByKey[activeWorkspaceKey] ?? createInitialWorkspaceView(activeWorkspaceKey.startsWith("temporary:") ? "" : activeProjectId);
   }, [activeProjectId, activeWorkspaceKey, createInitialWorkspaceView, workspaceViewByKey]);
 
+  const workspaceViewsRef = useRef(workspaceViewByKey);
+  useLayoutEffect(() => { workspaceViewsRef.current = workspaceViewByKey; }, [workspaceViewByKey]);
   const activeWorkspaceKeyRef = useRef(activeWorkspaceKey);
   const activeWorkspaceViewRef = useRef(activeWorkspaceView);
   useEffect(() => {
@@ -2597,7 +2461,9 @@ export default function App() {
   const updateWorkspaceViewForKey = useCallback(
     (key: string, projectId: string, updater: (prev: WorkspaceView) => WorkspaceView) => {
       setWorkspaceViewByKey((prev) => {
-        const current = prev[key] ?? createInitialWorkspaceView(projectId);
+        // Editor unmounts and pending folder requests can finish after close.
+        if (key.startsWith("temporary:") && !sessionsRef.current.some((s) => s.temporary && `temporary:${s.persistId}` === key)) return prev;
+        const current = prev[key] ?? createInitialWorkspaceView(key.startsWith("temporary:") ? "" : projectId);
         const next = updater(current);
         if (next === current) return prev;
         return { ...prev, [key]: next };
@@ -2622,6 +2488,7 @@ export default function App() {
   }, [activeWorkspaceView.treeWidth]);
 
   useEffect(() => {
+    if (activeWorkspaceKey.startsWith("temporary:")) return;
     try {
       localStorage.setItem(
         workspaceEditorWidthStorageKey(activeProjectId),
@@ -2630,9 +2497,10 @@ export default function App() {
     } catch {
       // Best-effort.
     }
-  }, [activeProjectId, activeWorkspaceView.editorWidth, workspaceEditorWidthStorageKey]);
+  }, [activeProjectId, activeWorkspaceView.editorWidth, workspaceEditorWidthStorageKey, activeWorkspaceKey]);
 
   useEffect(() => {
+    if (activeWorkspaceKey.startsWith("temporary:")) return;
     try {
       localStorage.setItem(
         workspaceFileTreeWidthStorageKey(activeProjectId),
@@ -2641,7 +2509,7 @@ export default function App() {
     } catch {
       // Best-effort.
     }
-  }, [activeProjectId, activeWorkspaceView.treeWidth, workspaceFileTreeWidthStorageKey]);
+  }, [activeProjectId, activeWorkspaceView.treeWidth, workspaceFileTreeWidthStorageKey, activeWorkspaceKey]);
 
   // Persist agent panel width
   useEffect(() => {
@@ -2733,8 +2601,8 @@ export default function App() {
   const handleTerminalRegistryChanged = useCallback(() => {
     setTerminalSearchSessions((prev) => (prev.size === 0 ? prev : new Set(prev)));
   }, []);
-  const outputQueueRef = useRef<OutputQueueBySession>(new Map());
-  const outputFlushRafRef = useRef<number | null>(null);
+  const [outputQueue] = useState(() => new TerminalOutputQueue());
+  const outputFlushRef = useRef<{ frame: number; timer: number } | null>(null);
   const pendingSequencedOutputRef = useRef<Map<string, PendingPtySequenceBuffer>>(new Map());
   const attachedPtyIdsRef = useRef<Set<string>>(new Set());
   const lastPtySequenceRef = useRef<Map<string, number>>(new Map());
@@ -2749,6 +2617,7 @@ export default function App() {
   const sessionByIdRef = useRef<Map<string, Session>>(new Map());
   const pendingAgentWorkingRef = useRef<Set<string>>(new Set());
   const hydratedRef = useRef<boolean>(hydrated);
+  const recentSessionsRef = useRef<Session[]>([]);
   const activeIdRef = useRef<string | null>(null);
   const projectsRef = useRef<Project[]>(projects);
   const environmentsRef = useRef<EnvironmentConfig[]>(environments);
@@ -2760,6 +2629,14 @@ export default function App() {
   activeWorkspaceIdRef.current = activeWorkspaceId;
   const workspacesRef = useRef<Workspace[]>(workspaces);
   workspacesRef.current = workspaces;
+  const quickStartImplRef = useRef<
+    (preset: { id: string; title: string; command: string | null }, projectIdArg?: string) => Promise<void>
+  >(async () => {});
+  const quickStart = useCallback(
+    (preset: { id: string; title: string; command: string | null }, projectIdArg?: string) =>
+      quickStartImplRef.current(preset, projectIdArg),
+    [],
+  );
   const reconnectTimersRef = useRef<Map<string, number>>(new Map());
   const reconnectInFlightRef = useRef<Set<string>>(new Set());
   const healthCheckInFlightRef = useRef(false);
@@ -2799,7 +2676,7 @@ export default function App() {
   const urgentPersistenceRef = useRef(false);
   const workspaceViewSaveTimerRef = useRef<number | null>(null);
   const pendingWorkspaceViewSaveRef = useRef<WorkspaceViewStorageV1 | null>(null);
-  const agentIdleTimersRef = useRef<Map<string, number>>(new Map());
+  const [agentIdleTimers] = useState(() => new AgentIdleTimers());
   const commandActivityTimersRef = useRef<Map<string, number>>(new Map());
   const agentWorkingMapRef = useRef<Map<string, boolean>>(new Map());
   const keyHandlerStateRef = useRef({
@@ -2816,15 +2693,20 @@ export default function App() {
     applyAssetRequest: null as ApplyAssetRequest | null,
     applyAssetApplying: false,
     replayOpen: false,
+    temporaryCloseOpen: false,
     recordPromptOpen: false,
     recordingsOpen: false,
     secureStorageSettingsOpen: false,
+    secureStorageSettingsBusy: false,
     promptsOpen: false,
     promptEditorOpen: false,
     environmentsOpen: false,
     environmentEditorOpen: false,
     assetEditorOpen: false,
+    worktreeModalOpen: false,
     commandPaletteOpen: false,
+    workspaceFileSearchOpen: false,
+    activeWorkspaceFileRoot: "",
     slidePanelOpen: false,
     slidePanelTab: "prompts" as string,
     prompts: [] as Prompt[],
@@ -2848,14 +2730,26 @@ export default function App() {
     });
   }, []);
 
+  const pausePersistence = useCallback((reason: string, loadFailed = false) => {
+    persistencePausedRef.current = true;
+    if (loadFailed) loadFailedRef.current = true;
+    pendingSaveRef.current = null;
+    pendingWorkspaceViewSaveRef.current = null;
+    setPersistenceDisabledReason(reason);
+  }, []);
+
   const flushPendingSave = useCallback(() => {
+    if (persistencePausedRef.current) return;
     if (saveTimerRef.current !== null) {
       window.clearTimeout(saveTimerRef.current);
       saveTimerRef.current = null;
     }
     const state = pendingSaveRef.current;
     if (state) {
-      void invoke("save_persisted_state", { state }).catch(() => {});
+      void savePersistedState(state).catch((err) => {
+        const msg = formatError(err);
+        showToast({ tone: "error", message: `Failed to save app state: ${msg}` });
+      });
       pendingSaveRef.current = null;
     }
   }, []);
@@ -2908,12 +2802,8 @@ export default function App() {
   }, []);
 
   const clearAgentIdleTimer = useCallback((id: string) => {
-    const existing = agentIdleTimersRef.current.get(id);
-    if (existing !== undefined) {
-      window.clearTimeout(existing);
-      agentIdleTimersRef.current.delete(id);
-    }
-  }, []);
+    agentIdleTimers.delete(id);
+  }, [agentIdleTimers]);
 
   const clearCommandActivityTimer = useCallback((id: string) => {
     const existing = commandActivityTimersRef.current.get(id);
@@ -2942,23 +2832,212 @@ export default function App() {
     });
   }, []);
 
+  const [worktreeModalProjectId, setWorktreeModalProjectId] = useState<string | null>(null);
+
+  const readTerminalTailLines = useCallback((sessionId: string, count = 25): string => {
+    const entry = registry.current.get(sessionId);
+    if (!entry) return "";
+    const buf = entry.term.buffer.active;
+    const start = Math.max(0, buf.length - count);
+    const lines: string[] = [];
+    for (let i = start; i < buf.length; i += 1) {
+      const line = buf.getLine(i);
+      if (line) lines.push(line.translateToString(true));
+    }
+    return lines.join("\n");
+  }, []);
+
+  const attentionMetaForSession = useCallback((sessionId: string) => {
+    const s = sessionsRef.current.find((x) => x.id === sessionId) ?? null;
+    const p = s ? projectsRef.current.find((pr) => pr.id === s.projectId) ?? null : null;
+    return {
+      session: s,
+      sessionName: s?.name ?? null,
+      projectTitle: s?.temporary ? "Temporary" : p?.title ?? null,
+      isForegroundSession: activeIdRef.current === sessionId,
+      windowFocused: typeof document !== "undefined" ? document.hasFocus() : false,
+    };
+  }, []);
+
   const scheduleAgentWorkingSync = useCallback(() => {
     if (agentWorkingSyncTimerRef.current !== null) return;
-    agentWorkingSyncTimerRef.current = window.setTimeout(syncAgentWorkingToState, 500);
+    agentWorkingSyncTimerRef.current = window.setTimeout(syncAgentWorkingToState, 120);
   }, [syncAgentWorkingToState]);
 
-  const scheduleAgentIdle = useCallback((id: string, effectId: string | null) => {
-    clearAgentIdleTimer(id);
-    if (!effectId) return;
-    const effect = getProcessEffectById(effectId);
-    const idleAfterMs = effect?.idleAfterMs ?? 2000;
-    const timeout = window.setTimeout(() => {
-      agentIdleTimersRef.current.delete(id);
-      agentWorkingMapRef.current.set(id, false);
-      scheduleAgentWorkingSync();
-    }, idleAfterMs);
-    agentIdleTimersRef.current.set(id, timeout);
-  }, [clearAgentIdleTimer, scheduleAgentWorkingSync]);
+  const onAgentIdle = useCallback((id: string) => {
+    agentWorkingMapRef.current.set(id, false);
+    scheduleAgentWorkingSync();
+
+    // Tier-3 attention classification on working -> quiet transition after a
+    // meaningful run (>= 3s) so quick echoes don't spam the queue.
+    const runMs = getWorkingDurationMs(id);
+    if (runMs >= 3_000) {
+      const classify = () => {
+        if (agentWorkingMapRef.current.get(id)) return;
+        const meta = attentionMetaForSession(id);
+        if (!meta.session || meta.session.exited || meta.session.closing) return;
+        const tail = readTerminalTailLines(id, 25);
+        const classified = classifyTerminalNeedsInput(tail);
+        setSessionAttention(id, classified.needsInput ? "needs_input" : "done", {
+          reason: classified.snippet,
+          source: "heuristic",
+          sessionName: meta.sessionName,
+          projectTitle: meta.projectTitle,
+          isForegroundSession: meta.isForegroundSession,
+          windowFocused: meta.windowFocused,
+        });
+      };
+      // The question may still be queued or unparsed, mostly in a background
+      // tab or a hidden window. Read the screen once it is there.
+      const term = registry.current.get(id)?.term;
+      if (term) {
+        writeTerminalText(term, outputQueue.take(id));
+        term.write("", classify);
+      } else {
+        classify();
+      }
+    } else {
+      clearSessionAttention(id, ["working"]);
+    }
+  }, [attentionMetaForSession, outputQueue, readTerminalTailLines, scheduleAgentWorkingSync]);
+
+  const handleTerminalUserInput = useCallback((id: string) => {
+    clearSessionAttention(id, ["needs_input", "error", "done"]);
+  }, []);
+
+  const handleTerminalBell = useCallback((id: string) => {
+    const meta = attentionMetaForSession(id);
+    if (!meta.session || meta.session.exited || meta.session.closing) return;
+    const tail = readTerminalTailLines(id, 20);
+    const classified = classifyTerminalNeedsInput(tail);
+    const isAgent = Boolean(meta.session.effectId);
+    const level: AttentionLevel =
+      classified.needsInput || isAgent ? "needs_input" : "done";
+    setSessionAttention(id, level, {
+      reason: classified.snippet,
+      source: "bell",
+      sessionName: meta.sessionName,
+      projectTitle: meta.projectTitle,
+      isForegroundSession: meta.isForegroundSession,
+      windowFocused: meta.windowFocused,
+    });
+  }, [attentionMetaForSession, readTerminalTailLines]);
+
+  const handleTerminalNotification = useCallback((id: string, message: string) => {
+    const meta = attentionMetaForSession(id);
+    if (!meta.session || meta.session.exited || meta.session.closing) return;
+    const classified = classifyTerminalNeedsInput(message);
+    setSessionAttention(id, classified.needsInput ? "needs_input" : "done", {
+      reason: message,
+      source: "osc",
+      sessionName: meta.sessionName,
+      projectTitle: meta.projectTitle,
+      isForegroundSession: meta.isForegroundSession,
+      windowFocused: meta.windowFocused,
+    });
+  }, [attentionMetaForSession]);
+
+  const handleCommandFinished = useCallback(
+    (id: string, exitCode: number, durationMs: number | null, command: string | null) => {
+      const meta = attentionMetaForSession(id);
+      if (!meta.session || meta.session.exited || meta.session.closing) return;
+      if (exitCode !== 0 && (!meta.isForegroundSession || !meta.windowFocused || (durationMs ?? 0) >= 2_000)) {
+        setSessionAttention(id, "error", {
+          reason: command ? `${command} (exit ${exitCode})` : `Command exited with code ${exitCode}`,
+          source: "exit",
+          sessionName: meta.sessionName,
+          projectTitle: meta.projectTitle,
+          isForegroundSession: meta.isForegroundSession,
+          windowFocused: meta.windowFocused,
+        });
+      } else if (exitCode === 0 && (durationMs ?? 0) >= 5_000) {
+        setSessionAttention(id, "done", {
+          reason: command ? `Finished: ${command}` : "Command finished",
+          source: "exit",
+          sessionName: meta.sessionName,
+          projectTitle: meta.projectTitle,
+          isForegroundSession: meta.isForegroundSession,
+          windowFocused: meta.windowFocused,
+        });
+      }
+    },
+    [attentionMetaForSession],
+  );
+
+  const resolveAttentionSession = useCallback((sessionId: string) => {
+    if (sessionId === AGENT_PANEL_ATTENTION_ID) {
+      return {
+        id: AGENT_PANEL_ATTENTION_ID,
+        name: "Agent Panel",
+        projectId: activeProjectIdRef.current,
+        projectTitle: projectsRef.current.find((p) => p.id === activeProjectIdRef.current)?.title ?? "Workspace",
+      };
+    }
+    const s = sessionsRef.current.find((x) => x.id === sessionId) ?? null;
+    if (!s || s.closing) return null;
+    const p = projectsRef.current.find((pr) => pr.id === s.projectId) ?? null;
+    return {
+      id: s.id,
+      name: s.name,
+      projectId: s.projectId,
+      projectTitle: s.temporary ? "Temporary" : p?.title ?? "Project",
+    };
+  }, []);
+
+  // Change the workspace, project and terminal in a single render. Previews
+  // never come through here, so keyboard cycling cannot change the file tree.
+  const selectSessionById = useCallback((sessionId: string) => {
+    const session = sessionByIdRef.current.get(sessionId);
+    if (!session || session.closing || closingSessions.current.has(sessionId)) return;
+    // The focus-change effect keeps the most recent entry as it is, including
+    // a removed shortcut. Choosing the terminal always brings it back.
+    setRecentSessionKeys((prev) => setRecentTabDismissed(prev, session, false));
+    if (!session.temporary) {
+      const workspaceId = projectWorkspaceRef.current[session.projectId];
+      if (workspaceId) setActiveWorkspaceId(workspaceId);
+      setActiveProjectId(session.projectId);
+    }
+    setActiveSplitViewId(null);
+    setActiveId(sessionId);
+    requestAnimationFrame(() => {
+      if (activeIdRef.current === sessionId && !anyDialogOpen()) registry.current.get(sessionId)?.term.focus();
+    });
+  }, []);
+
+  const jumpToAttentionSession = useCallback((sessionId: string) => {
+    if (sessionId === AGENT_PANEL_ATTENTION_ID) {
+      setAgentPanelOpen(true);
+      clearSessionAttention(AGENT_PANEL_ATTENTION_ID, ["done", "error"]);
+      return;
+    }
+    const target = sessionsRef.current.find((s) => s.id === sessionId) ?? null;
+    if (!target) {
+      removeSessionAttention(sessionId);
+      return;
+    }
+    selectSessionById(target.id);
+    clearSessionAttention(target.id, ["done", "error"]);
+  }, [selectSessionById]);
+
+  const jumpToNextAttention = useCallback(() => {
+    const queue = getAttentionSnapshot().queue;
+    if (queue.length === 0) return;
+    const index = queue.findIndex((e) => e.sessionId === activeIdRef.current);
+    const next = queue[(index + 1) % queue.length];
+    if (next) jumpToAttentionSession(next.sessionId);
+  }, [jumpToAttentionSession]);
+
+  // Auto-clear low-priority `done` badges once the user views that session
+  // in a focused window for >1.2s (keep `needs_input` until input or dismiss).
+  useEffect(() => {
+    if (!activeId) return;
+    const t = window.setTimeout(() => {
+      if (typeof document !== "undefined" && document.hasFocus()) {
+        clearSessionAttention(activeId, ["done"]);
+      }
+    }, 1_200);
+    return () => window.clearTimeout(t);
+  }, [activeId]);
 
   const scheduleRunningCommandActivityTimeout = useCallback((id: string) => {
     clearCommandActivityTimer(id);
@@ -3025,135 +3104,52 @@ export default function App() {
     pendingData.current.set(id, buffer);
   }, []);
 
-  const flushQueuedOutput = useCallback((preferredActiveId?: string | null) => {
-    if (outputQueueRef.current.size === 0) return;
-    const queue = outputQueueRef.current;
-    outputQueueRef.current = new Map();
-    const activeId = preferredActiveId === undefined ? activeIdRef.current : preferredActiveId;
-    const secondaryId = splitPaneRef.current?.secondaryId ?? null;
-    const visibleCount = (activeId && queue.has(activeId) ? 1 : 0) + (secondaryId && secondaryId !== activeId && queue.has(secondaryId) ? 1 : 0);
-    const hiddenCount = Math.max(1, queue.size - visibleCount);
-    const PER_HIDDEN_SESSION_BUDGET = 32 * 1024;
-    let hiddenBudget = Math.min(hiddenCount * PER_HIDDEN_SESSION_BUDGET, 256 * 1024);
-
-    const requeueDeferredChunks = (id: string, chunks: string[]) => {
-      if (!chunks.length) return;
-      const existing = outputQueueRef.current.get(id) ?? [];
-      let merged = chunks.concat(existing);
-
-      // Bound deferred bytes by dropping the OLDEST chunks (ordering here is
-      // oldest → newest). Without this, the count cap below still allows one
-      // ever-growing merged tail string during a background flood.
-      let totalBytes = 0;
-      for (const chunk of merged) totalBytes += chunk.length;
-      let start = 0;
-      while (totalBytes > MAX_DEFERRED_OUTPUT_BYTES_PER_SESSION && start < merged.length - 1) {
-        totalBytes -= merged[start].length;
-        start += 1;
-      }
-      if (start > 0) merged = merged.slice(start);
-
-      if (merged.length <= MAX_OUTPUT_QUEUE_CHUNKS_PER_SESSION) {
-        outputQueueRef.current.set(id, merged);
-        return;
-      }
-      const head = merged.slice(0, MAX_OUTPUT_QUEUE_CHUNKS_PER_SESSION - 1);
-      const tail = merged.slice(MAX_OUTPUT_QUEUE_CHUNKS_PER_SESSION - 1).join("");
-      outputQueueRef.current.set(id, [...head, tail]);
-    };
-
-    const flushAllChunks = (id: string, chunks: string[]) => {
-      if (closingSessions.current.has(id) || chunks.length === 0) return;
-      const text = chunks.length === 1 ? chunks[0] : chunks.join("");
+  const flushQueuedOutput = useCallback(() => {
+    if (!outputQueue.size) return;
+    outputQueue.flush(activeIdRef.current, splitPaneRef.current?.secondaryId ?? null, (id, text) => {
+      if (closingSessions.current.has(id)) return;
       const entry = registry.current.get(id);
-      if (entry) {
-        // One write() per flush rather than per chunk: the VT stream parser
-        // sees the identical byte sequence, but with a single WriteBuffer
-        // entry/exit transition instead of N.
-        entry.term.write(text);
-        return;
-      }
-      pushPendingData(id, text);
-    };
-
-    if (activeId && queue.size === 1) {
-      const activeChunks = queue.get(activeId);
-      if (activeChunks) {
-        flushAllChunks(activeId, activeChunks);
-        return;
-      }
-    }
-
-    const flushHiddenChunksWithBudget = (id: string, chunks: string[]) => {
-      if (closingSessions.current.has(id) || chunks.length === 0) return;
+      if (entry) writeTerminalText(entry.term, text);
+      else pushPendingData(id, text);
+    }, (id) => {
       const entry = registry.current.get(id);
-      if (!entry) {
-        const text = chunks.length === 1 ? chunks[0] : chunks.join("");
-        pushPendingData(id, text);
-        return;
-      }
-      if (hiddenBudget <= 0) {
-        requeueDeferredChunks(id, chunks);
-        return;
-      }
+      return entry ? isTerminalBehind(entry.term) : false;
+    });
+  }, [outputQueue, pushPendingData]);
 
-      let consumedChars = 0;
-      let consumedCount = 0;
-      while (consumedCount < chunks.length) {
-        const chunk = chunks[consumedCount];
-        if (consumedChars > 0 && consumedChars + chunk.length > hiddenBudget) break;
-        consumedChars += chunk.length;
-        consumedCount += 1;
-        if (consumedChars >= hiddenBudget) break;
-      }
+  const cancelOutputFlush = useCallback(() => {
+    const pending = outputFlushRef.current;
+    if (!pending) return;
+    window.cancelAnimationFrame(pending.frame);
+    window.clearTimeout(pending.timer);
+    outputFlushRef.current = null;
+  }, []);
 
-      if (consumedCount === 0) {
-        consumedCount = 1;
-        consumedChars = chunks[0].length;
-      }
-
-      const visible = chunks.slice(0, consumedCount);
-      const deferred = chunks.slice(consumedCount);
-      entry.term.write(visible.length === 1 ? visible[0] : visible.join(""));
-      hiddenBudget -= consumedChars;
-      if (deferred.length > 0) {
-        requeueDeferredChunks(id, deferred);
-      }
-    };
-
-    if (activeId) {
-      const activeChunks = queue.get(activeId);
-      if (activeChunks) {
-        flushAllChunks(activeId, activeChunks);
-        queue.delete(activeId);
-      }
-    }
-
-    if (secondaryId && secondaryId !== activeId) {
-      const secondaryChunks = queue.get(secondaryId);
-      if (secondaryChunks) {
-        flushAllChunks(secondaryId, secondaryChunks);
-        queue.delete(secondaryId);
-      }
-    }
-
-    for (const [id, chunks] of queue) {
-      if (id === activeId || id === secondaryId) continue;
-      flushHiddenChunksWithBudget(id, chunks);
-    }
-  }, [pushPendingData]);
-
-  const scheduleOutputFlush = useCallback(() => {
-    if (outputFlushRafRef.current !== null) return;
+  const scheduleOutputFlush = useCallback(function schedule() {
+    if (outputFlushRef.current !== null) return;
     const flush = () => {
-      outputFlushRafRef.current = null;
+      // A late pre-wake callback must not clear a newer flush's reservation.
+      if (outputFlushRef.current !== pending) return;
+      cancelOutputFlush();
       flushQueuedOutput();
-      if (outputQueueRef.current.size > 0) {
-        outputFlushRafRef.current = window.requestAnimationFrame(flush);
-      }
+      if (outputQueue.size) schedule();
     };
-    outputFlushRafRef.current = window.requestAnimationFrame(flush);
-  }, [flushQueuedOutput]);
+    // WebKit stops animation frames while the window is hidden or covered.
+    // Keep parsing on a timer so agents can still ask for attention.
+    const pending = {
+      frame: window.requestAnimationFrame(flush),
+      timer: window.setTimeout(flush, OUTPUT_FRAME_TIMEOUT_MS),
+    };
+    outputFlushRef.current = pending;
+  }, [cancelOutputFlush, flushQueuedOutput, outputQueue]);
+
+  const resumeQueuedOutput = useCallback(() => {
+    // A scheduled frame is not proof that WebKit will deliver it after display
+    // sleep. Keep the buffered text and drain it without waiting for new input.
+    cancelOutputFlush();
+    flushQueuedOutput();
+    if (outputQueue.size) scheduleOutputFlush();
+  }, [cancelOutputFlush, flushQueuedOutput, outputQueue, scheduleOutputFlush]);
 
   const skipEscapeSequence = (data: string, start: number): number => {
     const next = data[start];
@@ -3190,7 +3186,6 @@ export default function App() {
 
   const hasMeaningfulOutput = (data: string): boolean => {
     let visibleNonWhitespace = 0;
-    let hasAlphaNum = false;
 
     let i = 0;
     while (i < data.length) {
@@ -3219,19 +3214,37 @@ export default function App() {
 
       visibleNonWhitespace += 1;
       if (visibleNonWhitespace >= 2) return true;
-      // ASCII digit / letter via code ranges (no regex, no allocation).
-      if ((cc >= 0x30 && cc <= 0x39) || (cc >= 0x41 && cc <= 0x5a) || (cc >= 0x61 && cc <= 0x7a)) hasAlphaNum = true;
+      // ASCII digit / letter or Unicode CLI spinner/progress glyphs (Braille
+      // spinners ⠋..⠏, quadrant spinners, star/asterisk spinners) so single-char
+      // TUI spinner updates while an agent is thinking keep the working pulse live.
+      if (
+        (cc >= 0x30 && cc <= 0x39) ||
+        (cc >= 0x41 && cc <= 0x5a) ||
+        (cc >= 0x61 && cc <= 0x7a) ||
+        (cc >= 0x2800 && cc <= 0x28ff) ||
+        (cc >= 0x25d0 && cc <= 0x25d3) ||
+        (cc >= 0x25f0 && cc <= 0x25f7) ||
+        (cc >= 0x2720 && cc <= 0x274f)
+      ) {
+        return true;
+      }
 
       i += 1;
     }
-    return hasAlphaNum;
+    return false;
   };
 
   function markAgentWorkingFromOutput(id: string, data: string) {
     if (!hydratedRef.current) return;
     const session = sessionByIdRef.current.get(id);
     if (!session) return;
-    if (!session.effectId || session.exited || session.closing) return;
+    if (session.exited || session.closing) return;
+    const effectiveEffectId =
+      session.effectId ??
+      (session.launchCommand
+        ? detectProcessEffect({ command: session.launchCommand, name: session.name })?.id ?? null
+        : null);
+    if (!effectiveEffectId) return;
     if (session.connectionState === "reconnecting" || session.connectionState === "disconnected") {
       return;
     }
@@ -3242,19 +3255,19 @@ export default function App() {
     if (lastResizeAt !== undefined && Date.now() - lastResizeAt < RESIZE_OUTPUT_SUPPRESS_MS) {
       return;
     }
-    if (!hasMeaningfulOutput(data)) return;
-
     // Persistent sessions (zellij) can emit background output even when "idle".
     // Avoid re-activating a background persistent session unless it's already marked working
     // (or it's the visible active tab).
     const currentWorking = agentWorkingMapRef.current.get(id) ?? false;
     if (session.persistent && !currentWorking && activeIdRef.current !== id) return;
+    if (!hasMeaningfulOutput(data)) return;
 
     if (!currentWorking) {
       agentWorkingMapRef.current.set(id, true);
+      markSessionWorking(id, "heuristic");
       scheduleAgentWorkingSync();
     }
-    scheduleAgentIdle(id, session.effectId);
+    agentIdleTimers.schedule(id, getProcessEffectById(effectiveEffectId)?.idleAfterMs ?? 2000, onAgentIdle);
   }
 
   const clearReconnectTimer = useCallback((id: string) => {
@@ -3273,7 +3286,7 @@ export default function App() {
     agentWorkingMapRef.current.delete(id);
     lastResizeAtRef.current.delete(id);
     pendingData.current.delete(id);
-    outputQueueRef.current.delete(id);
+    outputQueue.delete(id);
     pendingSequencedOutputRef.current.delete(id);
     attachedPtyIdsRef.current.delete(id);
     lastPtySequenceRef.current.delete(id);
@@ -3332,21 +3345,7 @@ export default function App() {
 
     markSessionAliveFromOutput(id);
     markAgentWorkingFromOutput(id, text);
-    const queue = outputQueueRef.current.get(id) ?? [];
-    if (queue.length === 0) {
-      queue.push(text);
-    } else if (queue.length >= MAX_OUTPUT_QUEUE_CHUNKS_PER_SESSION) {
-      const last = queue[queue.length - 1];
-      if (last.length >= 64 * 1024) {
-        queue.shift();
-        queue.push(text);
-      } else {
-        queue[queue.length - 1] += text;
-      }
-    } else {
-      queue.push(text);
-    }
-    outputQueueRef.current.set(id, queue);
+    outputQueue.push(id, text);
     scheduleOutputFlush();
   };
 
@@ -3445,6 +3444,9 @@ export default function App() {
       if (!Number.isSafeInteger(event.sequence) || event.sequence <= lastSequence) continue;
       lastSequence = event.sequence;
       lastPtySequenceRef.current.set(session.id, lastSequence);
+    // Release consumed replay buffers so up to 512 KiB per restored session
+    // does not stay pinned in React state for the lifetime of the session.
+    attachment.replay.length = 0;
       deliverPtyOutputText(session.id, event.data);
     }
     lastSequence = Math.max(
@@ -3453,6 +3455,9 @@ export default function App() {
       attachment.replayThroughSequence,
     );
     lastPtySequenceRef.current.set(session.id, lastSequence);
+    // Release consumed replay buffers so up to 512 KiB per restored session
+    // does not stay pinned in React state for the lifetime of the session.
+    attachment.replay.length = 0;
     pendingSequencedOutputRef.current.delete(session.id);
     rendererReplaySnapshotsRef.current.delete(session.id);
     attachedPtyIdsRef.current.add(session.id);
@@ -3478,8 +3483,11 @@ export default function App() {
     return sshTargetFromCommandLine(active.launchCommand ?? active.restoreCommand ?? null);
   }, [active]);
 
-  const activeHealthSessionId = active?.id ?? null;
-  const activeHealthConnectionState = active?.connectionState ?? "connected";
+  // Stats belong to the host. A tab switch on the same host should not start
+  // a fresh local sampler or another SSH command.
+  const healthTarget = activeIsSsh ? activeSshTarget?.trim() || null : null;
+  const showHealth = hydrated && active && !active.worktreeUnavailable &&
+    (!activeIsSsh || (healthTarget !== null && (active.connectionState ?? "connected") === "connected"));
 
   // Resolve the remote root for the active SSH workspace. Deliberately keyed on
   // stable primitives, not the `active` session object: that object changes on
@@ -3507,8 +3515,8 @@ export default function App() {
   }, [activeRootConnectionState, retryActiveSshRoot]);
   useEffect(() => {
     const curProject = projectByIdRef.current.get(activeProjectId) ?? null;
-    const projectSsh = isProjectSsh(curProject);
-    if (!activeIsSsh && !projectSsh) return;
+    const projectSsh = !active?.temporary && !active?.worktree && isProjectSsh(curProject);
+    if (active?.worktreeUnavailable || (!activeIsSsh && !projectSsh)) return;
     if (activeRootSessionUnavailable && !projectSsh) return;
     if (!activeWorkspaceView.fileExplorerOpen && !activeWorkspaceView.codeEditorOpen) return;
 
@@ -3522,7 +3530,7 @@ export default function App() {
 
     const workspaceKey = activeWorkspaceKey;
     const projectId = activeProjectId;
-    const requested = currentRoot || activeRootSessionSshRootDir || curProject?.sshRemotePath || "";
+    const requested = currentRoot || activeRootSessionSshRootDir || (projectSsh && curProject?.sshRemotePath) || "";
     const applyRoot = (root: string) => {
       updateWorkspaceViewForKey(workspaceKey, projectId, (prev) => {
         const existing = prev.fileExplorerRootDir ?? prev.codeEditorRootDir ?? "";
@@ -3575,6 +3583,9 @@ export default function App() {
     activeIsSsh,
     activeProjectId,
     activeRootConnectionState,
+    active?.temporary,
+    active?.worktree,
+    active?.worktreeUnavailable,
     activeRootSessionId,
     activeRootSessionSshRootDir,
     activeRootSessionUnavailable,
@@ -3601,13 +3612,10 @@ export default function App() {
     (path: string, mode: CodeEditorOpenFileRequest["mode"] = "auto") => {
       updateActiveWorkspaceView((prev) => {
         const project = projectByIdRef.current.get(activeProjectId) ?? null;
-        const isSshWorkspace = activeIsSsh || isProjectSsh(project);
-        const root =
-          prev.codeEditorRootDir ??
-          prev.fileExplorerRootDir ??
-          (!isSshWorkspace ? project?.basePath : null) ??
-          (!isSshWorkspace ? active?.cwd : null) ??
-          "";
+        const isSshWorkspace = activeIsSsh || (!active?.temporary && !active?.worktree && isProjectSsh(project));
+        const root = isSshWorkspace
+          ? prev.codeEditorRootDir ?? prev.fileExplorerRootDir
+          : localWorkspaceRoot(active, prev, project?.basePath);
         if (!root) return prev;
         return {
           ...prev,
@@ -3619,7 +3627,7 @@ export default function App() {
         };
       });
     },
-    [active?.cwd, activeIsSsh, activeProjectId, updateActiveWorkspaceView],
+    [active, activeIsSsh, activeProjectId, updateActiveWorkspaceView],
   );
 
   const handleRenameWorkspacePath = useCallback(
@@ -3769,7 +3777,7 @@ export default function App() {
 
   // The file tree, editor and file search must agree on where files live: an
   // SSH project browses the remote host even while a local session is active.
-  const activeWorkspaceIsSsh = activeIsSsh || isProjectSsh(activeProject);
+  const activeWorkspaceIsSsh = activeIsSsh || (!active?.temporary && !active?.worktree && isProjectSsh(activeProject));
   const activeWorkspaceSshTarget = activeWorkspaceIsSsh
     ? activeSshTarget ?? activeProject?.sshTarget?.trim() ?? null
     : null;
@@ -3777,39 +3785,49 @@ export default function App() {
   // relative project paths are expanded by the root-resolution effect first.
   const activeSshWorkspaceRoot = useMemo(() => {
     const candidate =
+      (activeIsSsh ? active?.worktree?.path : null) ??
       activeWorkspaceView.codeEditorRootDir ??
       activeWorkspaceView.fileExplorerRootDir ??
       (activeIsSsh ? active?.sshRootDir : null) ??
-      activeProject?.sshRemotePath ??
+      (active?.temporary ? null : activeProject?.sshRemotePath) ??
       "";
     return isAbsoluteSshPath(candidate) ? candidate : "";
   }, [
     active?.sshRootDir,
+    active?.temporary,
+    active?.worktree?.path,
     activeIsSsh,
     activeProject?.sshRemotePath,
     activeWorkspaceView.codeEditorRootDir,
     activeWorkspaceView.fileExplorerRootDir,
   ]);
 
-  const activeWorkspaceFileRoot = useMemo(
-    () =>
-      activeWorkspaceIsSsh
-        ? activeSshWorkspaceRoot
-        : activeWorkspaceView.fileExplorerRootDir ??
-          activeWorkspaceView.codeEditorRootDir ??
-          activeProject?.basePath ??
-          active?.cwd ??
-          "",
-    [
-      active?.cwd,
-      activeProject?.basePath,
-      activeSshWorkspaceRoot,
-      activeWorkspaceIsSsh,
-      activeWorkspaceView.codeEditorRootDir,
-      activeWorkspaceView.fileExplorerRootDir,
-    ],
-  );
+  const activeWorkspaceFileRoot = active?.worktreeUnavailable
+    ? ""
+    : activeWorkspaceIsSsh
+      ? activeSshWorkspaceRoot
+      : localWorkspaceRoot(active, activeWorkspaceView, activeProject?.basePath);
 
+  const navigateFileTree = useCallback((tree: FileExplorerPersistedState) => {
+    if (activeWorkspaceIsSsh) retryActiveSshRoot();
+    updateActiveWorkspaceView((prev) => {
+      // Older saved tabs predate per-file roots. Anchor them before changing
+      // the workspace even when the editor is currently closed.
+      const editor = prev.codeEditorPersistedState;
+      return {
+        ...prev,
+        fileExplorerRootDir: tree.root,
+        browsedFromWorktree: activeWorkspaceIsSsh ? undefined : active?.worktree?.path,
+        codeEditorRootDir: tree.root,
+        fileExplorerPersistedState: tree,
+        codeEditorPersistedState: editor && {
+          ...editor,
+          tabs: editor.tabs.map((tab) => tab.fileRoot || tab.viewerKind === "browser"
+            ? tab : { ...tab, fileRoot: activeWorkspaceFileRoot }),
+        },
+      };
+    });
+  }, [active?.worktree?.path, activeWorkspaceFileRoot, activeWorkspaceIsSsh, retryActiveSshRoot, updateActiveWorkspaceView]);
 
   const projectSessions = useMemo(
     () => sortProjectSessionsForSidebar(sessions, activeProjectId),
@@ -3836,6 +3854,8 @@ export default function App() {
         })),
     [projects, projectWorkspace, activeWorkspaceId],
   );
+
+  const temporarySessions = useMemo(() => sessions.filter((s) => s.temporary && !s.closing), [sessions]);
 
   // Sorted sessions per project for the active workspace's tree.
   const sessionsByProject = useMemo(() => {
@@ -3908,7 +3928,7 @@ export default function App() {
       const immediate = Boolean(options?.immediate);
       const base = sessionByIdRef.current.get(id) ?? null;
       if (!base) return;
-      if (base.closing) return;
+      if (base.closing || base.worktreeUnavailable) return;
       if (!isSshSession(base)) return;
       if (base.manualReconnectAvailable && !manual) return;
       if (!manual && reconnectTimersRef.current.has(id)) return;
@@ -3981,12 +4001,10 @@ export default function App() {
           const restoreCommand = current.persistent
             ? baseCommand
             : ensureSshKeepAliveOptions(current.restoreCommand ?? baseCommand);
-          const cwd =
-            current.cwd ??
-            projectByIdRef.current.get(current.projectId)?.basePath ??
-            homeDirRef.current ??
-            null;
-          const envVars = envVarsForProjectId(
+          const cwd = current.temporary
+            ? homeDirRef.current
+            : current.cwd ?? projectByIdRef.current.get(current.projectId)?.basePath ?? homeDirRef.current;
+          const envVars = current.temporary ? null : envVarsForProjectId(
             current.projectId,
             projectsRef.current,
             environmentsRef.current,
@@ -3994,11 +4012,13 @@ export default function App() {
 
           const createdRaw = await createSession({
             projectId: current.projectId,
+            temporary: current.temporary,
             name: current.name,
             launchCommand,
             restoreCommand,
             sshTarget: current.sshTarget,
             sshRootDir: current.sshRootDir,
+            worktree: current.worktree,
             lastRecordingId: current.lastRecordingId ?? null,
             cwd,
             envVars,
@@ -4053,6 +4073,7 @@ export default function App() {
               restoreCommand: previous.restoreCommand ?? created.restoreCommand,
               sshTarget: previous.sshTarget ?? created.sshTarget,
               sshRootDir: previous.sshRootDir ?? created.sshRootDir,
+              sshReportedCwd: null,
               lastRecordingId: previous.lastRecordingId ?? created.lastRecordingId,
               symbol: previous.symbol,
               // Keep an explicit agent classification (e.g. an SSH-wrapped
@@ -4072,7 +4093,21 @@ export default function App() {
             return next;
           });
 
-          lastActiveByProject.current.set(current.projectId, created.id);
+          if (!current.temporary) lastActiveByProject.current.set(current.projectId, created.id);
+          setSplitViews((prev) => {
+            let changed = false;
+            const next = prev.map((v) => {
+              if (v.aId !== id && v.bId !== id && v.lastFocusedId !== id) return v;
+              changed = true;
+              return {
+                ...v,
+                aId: v.aId === id ? created.id : v.aId,
+                bId: v.bId === id ? created.id : v.bId,
+                lastFocusedId: v.lastFocusedId === id ? created.id : v.lastFocusedId,
+              };
+            });
+            return changed ? next : prev;
+          });
           setActiveId((prevActive) => (prevActive === id ? created.id : prevActive));
         } catch (err) {
           const message = formatError(err);
@@ -4183,6 +4218,7 @@ export default function App() {
                 name: s.name,
                 persistent: true,
                 persistId: s.persistId,
+                worktree: s.worktree,
                 cwd: s.cwd,
                 envVars: envVarsForProjectId(s.projectId, projectsRef.current, environmentsRef.current),
                 createdAt: s.createdAt,
@@ -4270,6 +4306,8 @@ export default function App() {
         // terminals retain just one deferred request until activation.
         try { entry.recoverCanvas({ force, source, generation }); } catch { console.warn("[agents-ui] Failed to recover canvas for session", id); }
       }
+      // These probes run on timers even if a pre-sleep animation frame stalled.
+      resumeQueuedOutput();
     };
 
     const scheduleCanvasRecovery = (
@@ -4518,9 +4556,9 @@ export default function App() {
       }
       unlistenResumed?.();
     };
-  }, [hydrated]);
+  }, [hydrated, resumeQueuedOutput]);
 
-  const addSessionWithProjectSafeActivation = useCallback((session: Session) => {
+  const addSessionWithProjectSafeActivation = useCallback((session: Session, activate = true) => {
     setSessionsSync((prev) => {
       if (prev.some((s) => s.id === session.id)) {
         if (import.meta.env.DEV) {
@@ -4532,6 +4570,12 @@ export default function App() {
     });
     if ((session.runningCommand ?? "").trim()) {
       scheduleRunningCommandActivityTimeout(session.id);
+    }
+    if (session.temporary) {
+      if (!activate) return;
+      setActiveSplitViewId(null);
+      setActiveId(session.id);
+      return;
     }
     if (activeProjectIdRef.current === session.projectId) {
       setActiveId(session.id);
@@ -4547,10 +4591,39 @@ export default function App() {
     flushPendingSave();
   }, [scheduleRunningCommandActivityTimeout, flushPendingSave]);
 
+  const openTemporaryTerminal = useCallback(async (destination: TerminalDestination) => {
+    try {
+      const sourceId = activeIdRef.current;
+      const projectId = activeProjectIdRef.current;
+      const { sshTarget, path } = destination;
+      const cwd = sshTarget || path === "~" ? homeDirRef.current : path;
+      const temporary = { ...destination, createdAt: Date.now() };
+      const session = await createSession({
+        projectId: "", // Global session, never assigned to the project behind it.
+        temporary,
+        createdAt: temporary.createdAt,
+        name: sshTarget || localDeviceLabel,
+        cwd,
+        launchCommand: temporaryCommand(destination),
+        sshTarget,
+        sshRootDir: sshTarget ? path : null,
+        shellChoice: sshTarget ? null : appDefaultShell,
+      });
+      const stillHere = sourceId === activeIdRef.current && projectId === activeProjectIdRef.current;
+      addSessionWithProjectSafeActivation(applyPendingExit(session), stillHere);
+    } catch (err) {
+      reportErrorRef.current("Could not open temporary terminal", err);
+    }
+  }, [addSessionWithProjectSafeActivation, appDefaultShell, applyPendingExit]);
+
   const handleOpenTerminalAtPath = useCallback(
     async (path: string, provider: "local" | "ssh", sshTarget: string | null) => {
       const desiredPath = path;
       if (!desiredPath) return;
+      if (active?.temporary) {
+        if (provider === "ssh" && !sshTarget) return;
+        return openTemporaryTerminal({ path: desiredPath, sshTarget: provider === "ssh" ? sshTarget : null });
+      }
 
       const projectId = activeProjectId;
       const envVars = envVarsForProjectId(projectId, projects, environments);
@@ -4561,10 +4634,16 @@ export default function App() {
           showNotice("Working directory must be an existing folder.");
           return;
         }
-        await ensureAutoAssets(validatedCwd, projectId);
+        // The tree may now be outside the project. Don't copy project files
+        // there or attach a new shell to a checkout it doesn't belong to.
+        const worktree = active?.worktree;
+        if (!worktree && isWithinLocalFolder(validatedCwd, activeProject?.basePath)) {
+          await ensureAutoAssets(validatedCwd, projectId);
+        }
         try {
           const createdRaw = await createSession({
             projectId,
+            worktree: isWithinLocalFolder(validatedCwd, worktree?.path) ? worktree : null,
             name: basenamePath(validatedCwd) || undefined,
             cwd: validatedCwd,
             envVars,
@@ -4617,9 +4696,12 @@ export default function App() {
       }
     },
     [
+      openTemporaryTerminal,
+      active?.temporary,
       active?.launchCommand,
       active?.restoreCommand,
       active?.sshRootDir,
+      active?.worktree,
       activeProject?.basePath,
       activeProjectId,
       activeWorkspaceView.codeEditorRootDir,
@@ -4684,22 +4766,18 @@ export default function App() {
     }
   }, [sessions, clearCommandActivityTimer, scheduleRunningCommandActivityTimeout]);
 
-	  useLayoutEffect(() => {
-	    activeIdRef.current = activeId;
-	    if (outputFlushRafRef.current !== null) {
-	      window.cancelAnimationFrame(outputFlushRafRef.current);
-	      outputFlushRafRef.current = null;
-	    }
-    flushQueuedOutput(activeId);
+  useLayoutEffect(() => {
+    activeIdRef.current = activeId;
+    resumeQueuedOutput();
     // Cancel exited-session auto-cleanup if user switches back to it
     if (activeId) {
       const cleanupTimer = exitedCleanupTimers.current.get(activeId);
       if (cleanupTimer !== undefined) {
         window.clearTimeout(cleanupTimer);
-	        exitedCleanupTimers.current.delete(activeId);
-	      }
-	    }
-	  }, [activeId, flushQueuedOutput]);
+        exitedCleanupTimers.current.delete(activeId);
+      }
+    }
+  }, [activeId, splitPane?.secondaryId, resumeQueuedOutput]);
 
   // Split view invariant: while a split view is active, the focused session must be a member.
   // If the user switches to a different session (sidebar click, Ctrl+Tab, etc), exit the split view
@@ -4731,23 +4809,20 @@ export default function App() {
     hydratedRef.current = hydrated;
   }, [hydrated]);
 
-  // ── External Control API bridge ──
-  useEffect(() => {
-    if (!hydrated) return;
-
-    // Shared helpers for recording start/stop (used by both sessions.* and recordings.* methods)
-    async function doStartRecording(sessionId: string, name: string) {
-      const s = sessionsRef.current.find((s) => s.id === sessionId);
-      if (!s) throw new Error("session not found");
-      if (s.recordingActive) throw new Error("recording already active");
-
-      const recordingId = makeId();
-      const effect = getProcessEffectById(s.effectId);
-      const bootstrapCommand =
-        (s.launchCommand ?? null) ||
-        (s.restoreCommand?.trim() ? s.restoreCommand.trim() : null) ||
-        (effect?.matchCommands?.[0] ?? null);
-      const safeId = await invoke<string>("start_session_recording", {
+  // UI and automation share the same ordering for native replies and events.
+  const beginSessionRecording = useCallback(async (sessionId: string, name: string) => {
+    const s = sessionByIdRef.current.get(sessionId);
+    if (!s || s.exited) throw new Error("No running session.");
+    if (s.temporary) throw new Error("Temporary terminals cannot be recorded.");
+    if (s.recordingActive) throw new Error("Recording already active.");
+    const recordingId = makeId();
+    const effect = getProcessEffectById(s.effectId);
+    const bootstrapCommand =
+      (s.launchCommand ?? null) ||
+      (s.restoreCommand?.trim() ? s.restoreCommand.trim() : null) ||
+      (effect?.matchCommands?.[0] ?? null);
+    const safeId = await recordingStarts.current.start(sessionId, recordingId, () =>
+      invoke<string>("start_session_recording", {
         id: s.id,
         recordingId,
         recordingName: name,
@@ -4757,30 +4832,48 @@ export default function App() {
         cwd: s.cwd,
         effectId: s.effectId ?? null,
         bootstrapCommand,
-      });
-      setSessionsSync((prev) =>
-        prev.map((x) =>
-          x.id === sessionId
-            ? { ...x, recordingActive: true, lastRecordingId: safeId }
-            : x,
-        ),
-      );
+      }),
+    );
+    const current = sessionByIdRef.current.get(sessionId);
+    if (!current || current.exited) {
+      throw new Error("Session closed while starting the recording.");
+    }
+    setSessionsSync((prev) =>
+      prev.map((x) =>
+        x.id === sessionId && !x.exited
+          ? { ...x, recordingActive: true, lastRecordingId: safeId }
+          : x,
+      ),
+    );
+    return safeId;
+  }, [setSessionsSync]);
+
+  const endSessionRecording = useCallback(async (sessionId: string) => {
+    const s = sessionByIdRef.current.get(sessionId);
+    if (!s?.recordingActive) throw new Error("No active recording.");
+    try {
+      await invoke("stop_session_recording", { id: s.id });
+    } finally {
+      setSessionsSync((prev) => prev.map((item) =>
+        item.id === sessionId && item.lastRecordingId === s.lastRecordingId
+          ? { ...item, recordingActive: false }
+          : item,
+      ));
+    }
+  }, [setSessionsSync]);
+
+  // ── External Control API bridge ──
+  useEffect(() => {
+    if (!hydrated) return;
+
+    async function doStartRecording(sessionId: string, name: string) {
+      const safeId = await beginSessionRecording(sessionId, name);
       showToast({ tone: "success", message: `Recording started — “${name}”` });
       return { sessionId, recordingId: safeId };
     }
 
     async function doStopRecording(sessionId: string) {
-      const s = sessionsRef.current.find((s) => s.id === sessionId);
-      if (!s) throw new Error("session not found");
-      if (!s.recordingActive) throw new Error("no active recording");
-
-      try {
-        await invoke("stop_session_recording", { id: s.id });
-      } finally {
-        setSessionsSync((prev) =>
-          prev.map((x) => (x.id === sessionId ? { ...x, recordingActive: false } : x)),
-        );
-      }
+      await endSessionRecording(sessionId);
       showToast({ tone: "success", message: "Recording saved." });
       return { sessionId };
     }
@@ -4788,8 +4881,7 @@ export default function App() {
     function activeWorkspaceProvider(): "local" | "ssh" {
       const activeSession = sessionsRef.current.find((s) => s.id === activeIdRef.current) ?? null;
       const project = projectByIdRef.current.get(activeProjectIdRef.current) ?? null;
-      if (activeSession) return isSshSession(activeSession) ? "ssh" : "local";
-      return (project?.sshTarget ?? "").trim() ? "ssh" : "local";
+      return isSshSession(activeSession) || (!activeSession?.temporary && !activeSession?.worktree && isProjectSsh(project)) ? "ssh" : "local";
     }
 
     function activeWorkspaceRoot(): string {
@@ -4797,12 +4889,10 @@ export default function App() {
       const project = projectByIdRef.current.get(activeProjectIdRef.current) ?? null;
       const activeSession = sessionsRef.current.find((s) => s.id === activeIdRef.current) ?? null;
       const provider = activeWorkspaceProvider();
-      const root =
-        view.codeEditorRootDir ??
-        view.fileExplorerRootDir ??
-        (provider === "ssh"
-          ? activeSession?.sshRootDir ?? project?.sshRemotePath ?? ""
-          : project?.basePath ?? activeSession?.cwd ?? "");
+      if (activeSession?.worktreeUnavailable) throw new Error("Worktree is unavailable");
+      const root = provider === "ssh"
+        ? view.codeEditorRootDir ?? view.fileExplorerRootDir ?? activeSession?.sshRootDir ?? project?.sshRemotePath ?? ""
+        : localWorkspaceRoot(activeSession, view, project?.basePath);
       if (provider === "ssh" && !isAbsoluteSshPath(root)) {
         throw new Error("workspace root is not resolved yet");
       }
@@ -5000,7 +5090,10 @@ export default function App() {
       },
       "sessions.close": async (p) => {
         const id = p.id as string;
+        const session = sessionByIdRef.current.get(id);
+        if (session?.temporary && hasTemporaryEdits(session)) throw new Error("Save or discard file changes first.");
         await closeSession(id);
+        if (session?.temporary) removeSessionFromState(id);
         notifyStateChange("sessions.closed", { sessionId: id });
         return null;
       },
@@ -5040,11 +5133,7 @@ export default function App() {
         const id = p.id as string;
         const s = sessionsRef.current.find((s) => s.id === id);
         if (!s) throw new Error("session not found");
-        if (activeProjectIdRef.current !== s.projectId) {
-          setActiveProjectId(s.projectId);
-        }
-        setActiveId(id);
-        setActiveSplitViewId(null);
+        selectSessionById(id);
         notifyStateChange("sessions.activated", { sessionId: id });
         return { activeSessionId: id };
       },
@@ -5068,6 +5157,9 @@ export default function App() {
         return result;
       },
       "sessions.split": (p) => {
+        if ([p.aId, p.bId].some((id) => sessionByIdRef.current.get(id as string)?.temporary)) {
+          throw new Error("Temporary terminals cannot belong to a saved split view.");
+        }
         const sv: SplitView = {
           id: makeId(),
           projectId: p.projectId as string,
@@ -5196,7 +5288,7 @@ export default function App() {
         if (!projectsRef.current.some((pr) => pr.id === id)) throw new Error("project not found");
         setActiveProjectId(id);
         const lastSession = sessionsRef.current.find((s) => s.projectId === id);
-        if (lastSession) setActiveId(lastSession.id);
+        setActiveId(lastSession?.id ?? null);
         notifyStateChange("projects.activated", { projectId: id });
         return { activeProjectId: id };
       },
@@ -5320,13 +5412,17 @@ export default function App() {
         return { sessionId, promptId: prompt.id, mode };
       },
       // ── environments ──
-      "environments.list": () => environmentsRef.current,
+      // List returns metadata only so generic listings do not leak secret values;
+      // callers that need decrypted content must explicitly call `environments.get`.
+      "environments.list": () =>
+        environmentsRef.current.map(({ id, name, createdAt }) => ({ id, name, createdAt })),
       "environments.get": (p) => {
         const env = environmentsRef.current.find((e) => e.id === p.id);
         if (!env) throw new Error("environment not found");
         return env;
       },
       "environments.create": (p) => {
+        if (lockedItemsRef.current) throw new Error("Unlock the saved profile before making changes");
         const id = makeId();
         const env: EnvironmentConfig = {
           id,
@@ -5339,6 +5435,7 @@ export default function App() {
         return env;
       },
       "environments.update": (p) => {
+        if (lockedItemsRef.current) throw new Error("Unlock the saved profile before making changes");
         const id = p.id as string;
         let updated: EnvironmentConfig | null = null;
         setEnvironments((prev) => prev.map((e) => {
@@ -5354,6 +5451,7 @@ export default function App() {
         return updated;
       },
       "environments.delete": (p) => {
+        if (lockedItemsRef.current) throw new Error("Unlock the saved profile before making changes");
         const id = p.id as string;
         setEnvironments((prev) => prev.filter((e) => e.id !== id));
         notifyStateChange("environments.deleted", { environmentId: id });
@@ -5374,6 +5472,7 @@ export default function App() {
         return result;
       },
       "assets.create": (p) => {
+        if (lockedItemsRef.current) throw new Error("Unlock the saved profile before making changes");
         const id = makeId();
         const asset: AssetTemplate = {
           id,
@@ -5388,6 +5487,7 @@ export default function App() {
         return asset;
       },
       "assets.update": (p) => {
+        if (lockedItemsRef.current) throw new Error("Unlock the saved profile before making changes");
         const id = p.id as string;
         let updated: AssetTemplate | null = null;
         setAssets((prev) => prev.map((a) => {
@@ -5405,6 +5505,7 @@ export default function App() {
         return updated;
       },
       "assets.delete": (p) => {
+        if (lockedItemsRef.current) throw new Error("Unlock the saved profile before making changes");
         const id = p.id as string;
         setAssets((prev) => prev.filter((a) => a.id !== id));
         notifyStateChange("assets.deleted", { assetId: id });
@@ -5434,6 +5535,9 @@ export default function App() {
         return pid ? all.filter((sv) => sv.projectId === pid) : all;
       },
       "split_views.create": (p) => {
+        if ([p.aId, p.bId].some((id) => sessionByIdRef.current.get(id as string)?.temporary)) {
+          throw new Error("Temporary terminals cannot belong to a saved split view.");
+        }
         const sv: SplitView = {
           id: makeId(),
           projectId: p.projectId as string,
@@ -5550,15 +5654,13 @@ export default function App() {
         const id = p.sessionId as string;
         const s = sessionsRef.current.find((s) => s.id === id);
         if (!s) throw new Error("session not found");
-        if (activeProjectIdRef.current !== s.projectId) setActiveProjectId(s.projectId);
-        setActiveId(id);
-        setActiveSplitViewId(null);
+        selectSessionById(id);
         notifyStateChange("sessions.activated", { sessionId: id });
         return { activeSessionId: id };
       },
       "ui.navigate_session": (p) => {
         const dir = p.direction as "next" | "prev";
-        const projectSessions = sessionsRef.current.filter((s) => s.projectId === activeProjectIdRef.current);
+        const projectSessions = sessionsRef.current.filter((s) => s.temporary || s.projectId === activeProjectIdRef.current);
         if (projectSessions.length === 0) return { activeSessionId: null };
         const curIdx = projectSessions.findIndex((s) => s.id === activeIdRef.current);
         const nextIdx = dir === "next"
@@ -5571,10 +5673,8 @@ export default function App() {
       },
       "ui.toggle_panel": (p) => {
         const panel = p.panel as "prompts" | "recordings" | "assets";
-        let wasOpen = false;
-        let wasTab = "prompts";
-        setSlidePanelOpen((prev) => { wasOpen = prev; return prev; });
-        setSlidePanelTab((prev) => { wasTab = prev; return prev; });
+        const wasOpen = keyHandlerStateRef.current.slidePanelOpen;
+        const wasTab = keyHandlerStateRef.current.slidePanelTab;
         const explicitOpen = p.open as boolean | undefined;
         const shouldOpen = explicitOpen !== undefined ? explicitOpen : !(wasOpen && wasTab === panel);
         if (shouldOpen) {
@@ -5588,8 +5688,7 @@ export default function App() {
       },
       "ui.command_palette": (p) => {
         const explicitOpen = p.open as boolean | undefined;
-        let wasOpen = false;
-        setCommandPaletteOpen((prev) => { wasOpen = prev; return prev; });
+        const wasOpen = keyHandlerStateRef.current.commandPaletteOpen;
         const shouldOpen = explicitOpen !== undefined ? explicitOpen : !wasOpen;
         setCommandPaletteOpen(shouldOpen);
         notifyStateChange("ui.command_palette_toggled", { open: shouldOpen });
@@ -5684,10 +5783,56 @@ export default function App() {
           exitCode: session.exitCode ?? null,
         };
       },
+      // ── attention queue (CLI hooks / external signals) ──
+      "attention.report": (p) => {
+        const sessionId = (p.sessionId as string | undefined)?.trim() || activeIdRef.current;
+        if (!sessionId) throw new Error("sessionId is required");
+        const rawLevel = ((p.level as string | undefined) || "needs_input").trim().toLowerCase();
+        const level: AttentionLevel =
+          rawLevel === "needs_input" ||
+          rawLevel === "error" ||
+          rawLevel === "done" ||
+          rawLevel === "working" ||
+          rawLevel === "idle"
+            ? rawLevel
+            : "needs_input";
+        const reason = typeof p.reason === "string" ? p.reason : null;
+        const meta = attentionMetaForSession(sessionId);
+        if (!meta.session && sessionId !== AGENT_PANEL_ATTENTION_ID) {
+          throw new Error(`session not found: ${sessionId}`);
+        }
+        setSessionAttention(sessionId, level, {
+          reason,
+          source: "hook",
+          sessionName: meta.sessionName,
+          projectTitle: meta.projectTitle,
+          isForegroundSession: meta.isForegroundSession,
+          windowFocused: meta.windowFocused,
+        });
+        return { ok: true, sessionId, level };
+      },
       // ── app ──
       "app.state": async () => {
-        const state = await invoke("load_persisted_state");
-        return state;
+        const state = await invoke<PersistedStateV1 | null>("load_persisted_state");
+        if (!state) return state;
+        // Redact secret environment and asset contents in generic app state dumps.
+        return {
+          ...state,
+          environments: (state.environments ?? []).map(({ id, name, createdAt }) => ({
+            id,
+            name,
+            createdAt,
+            content: "[redacted]",
+          })),
+          assets: (state.assets ?? []).map(({ id, name, relativePath, createdAt, autoApply }) => ({
+            id,
+            name,
+            relativePath,
+            createdAt,
+            autoApply,
+            content: "[redacted]",
+          })),
+        };
       },
       // ── recordings (bridge-routed start/stop) ──
       "recordings.start": async (p) => {
@@ -5745,7 +5890,7 @@ export default function App() {
     });
     initBridge();
     return () => { destroyBridge(); };
-  }, [hydrated]);
+  }, [hydrated, beginSessionRecording, endSessionRecording]);
 
   useEffect(() => {
     projectsRef.current = projects;
@@ -5767,7 +5912,7 @@ export default function App() {
     const validProjectIds = new Set(projects.map((p) => p.id));
     setSessionsSync((prev) => {
       // Step 1: Remove sessions with invalid projectId.
-      let next = prev.filter((s) => validProjectIds.has(s.projectId));
+      let next = prev.filter((s) => s.temporary || validProjectIds.has(s.projectId));
 
       // Step 2: Deduplicate by persistId + projectId (keep earliest by createdAt).
       const seen = new Map<string, string>(); // key → session.id (winner)
@@ -5793,7 +5938,7 @@ export default function App() {
 
       if (next.length === prev.length) return prev;
       if (import.meta.env.DEV) {
-        const orphaned = prev.filter((s) => !validProjectIds.has(s.projectId));
+        const orphaned = prev.filter((s) => !s.temporary && !validProjectIds.has(s.projectId));
         if (orphaned.length > 0) {
           console.warn(
             `[session cleanup] Removed ${orphaned.length} orphaned session(s):`,
@@ -5824,15 +5969,20 @@ export default function App() {
     s.applyAssetRequest = applyAssetRequest;
     s.applyAssetApplying = applyAssetApplying;
     s.replayOpen = replayOpen;
+    s.temporaryCloseOpen = Boolean(temporaryClose);
     s.recordPromptOpen = recordPromptOpen;
     s.recordingsOpen = recordingsOpen;
     s.secureStorageSettingsOpen = secureStorageSettingsOpen;
+    s.secureStorageSettingsBusy = secureStorageSettingsBusy;
     s.promptsOpen = promptsOpen;
     s.promptEditorOpen = promptEditorOpen;
     s.environmentsOpen = environmentsOpen;
     s.environmentEditorOpen = environmentEditorOpen;
     s.assetEditorOpen = assetEditorOpen;
+    s.worktreeModalOpen = Boolean(worktreeModalProjectId);
     s.commandPaletteOpen = commandPaletteOpen;
+    s.workspaceFileSearchOpen = workspaceFileSearchOpen;
+    s.activeWorkspaceFileRoot = activeWorkspaceFileRoot;
     s.slidePanelOpen = slidePanelOpen;
     s.slidePanelTab = slidePanelTab;
     s.prompts = prompts;
@@ -5842,6 +5992,7 @@ export default function App() {
     if (!activeId) return;
     const s = sessionByIdRef.current.get(activeId);
     if (!s) return;
+    if (s.temporary) return;
     lastActiveByProject.current.set(s.projectId, s.id);
     setActiveSessionByProject((prev) => {
       if (prev[s.projectId] === s.persistId) return prev;
@@ -5865,7 +6016,7 @@ export default function App() {
   const persistedSessionsRef = useRef<PersistedSession[]>([]);
   const persistedSessions = useMemo<PersistedSession[]>(() => {
     const next = sessions
-      .filter((session) => !session.closing)
+      .filter(shouldPersistSession)
       .map(toPersistedSession)
       .sort((a, b) => a.createdAt - b.createdAt);
     const prev = persistedSessionsRef.current;
@@ -5935,7 +6086,8 @@ export default function App() {
   }, [sessions]);
 
   useEffect(() => {
-    if (!hydrated || persistenceDisabledReason) return;
+    // During progressive restore a snapshot would omit the tabs still waiting to launch.
+    if (!hydrated || sessionRestoreProgress || persistenceDisabledReason || persistencePausedRef.current || secureStorageSettingsBusy) return;
     if (saveTimerRef.current !== null) {
       window.clearTimeout(saveTimerRef.current);
     }
@@ -5959,24 +6111,25 @@ export default function App() {
     saveTimerRef.current = window.setTimeout(() => {
       saveTimerRef.current = null;
       const state = pendingSaveRef.current;
-      if (!state) return;
-      void invoke("save_persisted_state", { state }).catch((err) => {
+      if (!state || persistencePausedRef.current) return;
+      pendingSaveRef.current = null;
+      void savePersistedState(state).catch((err) => {
         const msg = formatError(err);
         const lower = msg.toLowerCase();
         if (
           secureStorageMode === "keychain" &&
           (lower.includes("keychain") || lower.includes("keyring"))
         ) {
-          setPersistenceDisabledReason(`Secure storage is locked (changes won’t be saved): ${msg}`);
+          pausePersistence(`Secure storage is locked (changes won’t be saved): ${msg}`);
           return;
         }
         reportError("Failed to save state", err);
       });
     }, saveDelayMs);
-  }, [projects, activeProjectId, activeSessionByProject, persistedSessions, prompts, environments, assets, assetSettings, agentShortcutIds, secureStorageMode, hydrated, persistenceDisabledReason]);
+  }, [projects, activeProjectId, activeSessionByProject, persistedSessions, prompts, environments, assets, assetSettings, agentShortcutIds, secureStorageMode, hydrated, persistenceDisabledReason, secureStorageSettingsBusy, sessionRestoreProgress, pausePersistence]);
 
   useEffect(() => {
-    if (!hydrated) return;
+    if (!hydrated || persistenceDisabledReason) return;
     if (workspaceViewSaveTimerRef.current !== null) {
       window.clearTimeout(workspaceViewSaveTimerRef.current);
     }
@@ -5988,16 +6141,16 @@ export default function App() {
       workspaceViewSaveTimerRef.current = null;
       const state = pendingWorkspaceViewSaveRef.current;
       if (!state) return;
-      try {
-        localStorage.setItem(STORAGE_WORKSPACE_VIEW_BY_KEY, JSON.stringify(state));
-      } catch {
-        // Best-effort.
-      }
+      safeStorageSetItem(
+        STORAGE_WORKSPACE_VIEW_BY_KEY,
+        JSON.stringify(state),
+        notifyLocalStorageQuotaExceeded,
+      );
     }, 500);
-  }, [hydrated, projects, workspaceViewByKey]);
+  }, [persistenceDisabledReason, hydrated, projects, workspaceViewByKey]);
 
   useEffect(() => {
-    if (!hydrated) return;
+    if (!hydrated || persistenceDisabledReason) return;
     try {
       localStorage.setItem(
         STORAGE_PROJECTS_KEY,
@@ -6007,43 +6160,47 @@ export default function App() {
     } catch {
       // Best-effort: localStorage may be unavailable in some contexts.
     }
-  }, [activeProjectId, hydrated, projects]);
+  }, [persistenceDisabledReason, activeProjectId, hydrated, projects]);
+
+  // Keep the live history usable even when saving is paused. Only regular
+  // sessions go to local storage and the native tray.
+  useEffect(() => {
+    if (!hydrated || !activeId) return;
+    const session = sessionByIdRef.current.get(activeId);
+    if (session && !session.closing) setRecentSessionKeys((prev) => rememberSession(prev, session));
+  }, [hydrated, activeId]);
 
   useEffect(() => {
-    if (!hydrated) return;
-    if (!active) return;
-
-    const key: RecentSessionKey = { projectId: active.projectId, persistId: active.persistId };
-    setRecentSessionKeys((prev) => {
-      const head = prev[0] ?? null;
-      if (head && head.projectId === key.projectId && head.persistId === key.persistId) return prev;
-      const next = [
-        key,
-        ...prev.filter((s) => !(s.projectId === key.projectId && s.persistId === key.persistId)),
-      ].slice(0, 50);
-      try {
-        localStorage.setItem(STORAGE_RECENT_SESSIONS_KEY, JSON.stringify(next));
-      } catch {
-        // Best-effort.
-      }
-      return next;
-    });
-  }, [active?.persistId, active?.projectId, hydrated]);
-
-  useEffect(() => {
-    if (!hydrated) return;
+    if (!hydrated || sessionRestoreProgress) return;
+    // During progressive restore many sessions have keys but no live PTY yet.
     const validProjects = new Set(projects.map((p) => p.id));
     setRecentSessionKeys((prev) => {
-      const next = prev.filter((s) => validProjects.has(s.projectId));
-      if (next.length === prev.length) return prev;
-      try {
-        localStorage.setItem(STORAGE_RECENT_SESSIONS_KEY, JSON.stringify(next));
-      } catch {
-        // Best-effort.
-      }
-      return next;
+      const next = prev.filter((key) => key.temporary || validProjects.has(key.projectId));
+      return next.length === prev.length ? prev : next;
     });
-  }, [hydrated, projects]);
+  }, [hydrated, projects, sessionRestoreProgress]);
+
+  const lastSavedRecents = useRef<string | null>(null);
+  useEffect(() => {
+    if (!hydrated || persistenceDisabledReason) return;
+    const serialized = JSON.stringify(savedRecents(recentSessionKeys));
+    if (lastSavedRecents.current === serialized) return;
+    try {
+      localStorage.setItem(STORAGE_RECENT_SESSIONS_KEY, serialized);
+      lastSavedRecents.current = serialized;
+    } catch {
+      // Best-effort.
+    }
+  }, [hydrated, persistenceDisabledReason, recentSessionKeys]);
+
+  const recentSessions = useMemo(
+    () => resolveRecents(sessions, recentSessionKeys, activeId),
+    [sessions, recentSessionKeys, activeId],
+  );
+  const dismissRecentTab = useCallback((key: RecentSessionKey) => {
+    setRecentSessionKeys((prev) => setRecentTabDismissed(prev, key, true));
+  }, []);
+  useLayoutEffect(() => { recentSessionsRef.current = recentSessions; }, [recentSessions]);
 
   const trayStatus = useMemo(() => {
     let runningCount = 0;
@@ -6066,7 +6223,7 @@ export default function App() {
       runningCount,
       sessionsOpen,
       recordingCount,
-      activeProject: activeProject?.title ?? null,
+      activeProject: active?.temporary ? "Temporary" : activeProject?.title ?? null,
       activeSession: active?.name ?? null,
     };
   }, [active?.name, activeProject?.title, sessions, agentWorkingIds]);
@@ -6094,51 +6251,13 @@ export default function App() {
   }, [trayStatus, hydrated]);
 
   const trayRecentSessions = useMemo<TrayRecentSession[]>(() => {
-    const open = sessions.filter(
-      (s) =>
-        !s.exited &&
-        !s.closing &&
-        s.connectionState !== "reconnecting" &&
-        s.connectionState !== "disconnected",
-    );
-    const byKey = new Map<string, Session>();
-    for (const s of open) byKey.set(`${s.projectId}:${s.persistId}`, s);
-
-    const projectTitleById = new Map(
-      projects.map((p) => [p.id, p.title?.trim?.() ? p.title.trim() : p.title]),
-    );
-
-    const out: TrayRecentSession[] = [];
-    const seen = new Set<string>();
-
-    const add = (s: Session) => {
-      const key = `${s.projectId}:${s.persistId}`;
-      if (seen.has(key)) return;
-      seen.add(key);
-      const projectTitle = projectTitleById.get(s.projectId) ?? "—";
-      const rec = s.recordingActive ? " (REC)" : "";
-      const label = `${s.name}${rec} — ${projectTitle}`;
-      out.push({ label, projectId: s.projectId, persistId: s.persistId });
-    };
-
-    if (
-      active &&
-      !active.exited &&
-      !active.closing &&
-      active.connectionState !== "reconnecting" &&
-      active.connectionState !== "disconnected"
-    ) {
-      add(active);
-    }
-
-    for (const key of recentSessionKeys) {
-      const s = byKey.get(`${key.projectId}:${key.persistId}`);
-      if (s) add(s);
-      if (out.length >= 10) break;
-    }
-
-    return out.slice(0, 10);
-  }, [projects, recentSessionKeys, sessions, activeId]);
+    const titles = new Map(projects.map((p) => [p.id, p.title]));
+    return recentSessions.filter((s) => !s.temporary && canSwitchTo(s)).slice(0, 10).map((s) => ({
+      label: `${s.name}${s.recordingActive ? " (REC)" : ""} — ${titles.get(s.projectId) ?? "—"}`,
+      projectId: s.projectId,
+      persistId: s.persistId,
+    }));
+  }, [projects, recentSessions]);
 
   const lastTrayRecentsRef = useRef<string | null>(null);
   useEffect(() => {
@@ -6156,6 +6275,11 @@ export default function App() {
     const action = pendingTrayAction;
     setPendingTrayAction(null);
 
+    if (action.id === "attention-next") {
+      jumpToNextAttention();
+      return;
+    }
+
     if (action.id === "recent-session") {
       const projectId = action.projectId ?? null;
       const persistId = action.persistId ?? null;
@@ -6170,10 +6294,7 @@ export default function App() {
         ) ?? null;
       if (!target) return;
 
-      activeProjectIdRef.current = projectId;
-      activeIdRef.current = target.id;
-      setActiveProjectId(projectId);
-      setActiveId(target.id);
+      selectSessionById(target.id);
       return;
     }
 
@@ -6191,7 +6312,7 @@ export default function App() {
         command: effect.matchCommands[0] ?? effect.label,
       });
     }
-  }, [hydrated, pendingTrayAction, quickStart]);
+  }, [hydrated, pendingTrayAction, quickStart, selectSessionById, jumpToNextAttention]);
 
   useEffect(() => {
     if (!sshManagerOpen) return;
@@ -6205,7 +6326,7 @@ export default function App() {
 
   useEffect(() => {
     if (!hydrated) return;
-    if (secureStoragePromptedRef.current) return;
+    if (persistencePausedRef.current || secureStoragePromptedRef.current) return;
     if (secureStorageMode !== null) return;
     secureStoragePromptedRef.current = true;
     setSecureStorageSettingsError(null);
@@ -6230,6 +6351,7 @@ export default function App() {
       Boolean(ks.confirmDeleteAssetId) ||
       Boolean(ks.applyAssetRequest) ||
       ks.replayOpen ||
+      ks.temporaryCloseOpen ||
       ks.recordPromptOpen ||
       ks.recordingsOpen ||
       ks.secureStorageSettingsOpen ||
@@ -6237,26 +6359,31 @@ export default function App() {
       ks.promptEditorOpen ||
       ks.environmentsOpen ||
       ks.environmentEditorOpen ||
-      ks.assetEditorOpen
+      ks.assetEditorOpen ||
+      ks.worktreeModalOpen
     );
   }, []);
 
-  // What ⌘W and File › Close Tab close: the file viewer's active tab when the
-  // file viewer has focus, otherwise the active session. Nothing while a dialog
-  // is open or a text field has focus, and never the window (see app_menu.rs).
+  // ⌘W and File › Close Tab follow focus in the recent bar and file viewer.
+  // Otherwise close the active session unless a dialog or text field has focus.
   const closeFocusedTab = useCallback(
     (target: Element | null) => {
       const ks = keyHandlerStateRef.current;
       if (ks.commandPaletteOpen || isModalOpen()) return;
+      // Keyboard focus in the shortcuts must never close the underlying terminal.
+      if (target?.closest(".historyBar, .historyMenu")) {
+        target.closest(".historyTab")?.querySelector<HTMLButtonElement>(".historyTabDismiss")?.click();
+        return;
+      }
       if (target?.closest(".codeEditorPanel")) {
         codeEditorPanelRef.current?.closeActiveTab();
         return;
       }
       if (isTextEditingTarget(target)) return;
       const activeId = activeIdRef.current;
-      if (activeId) void onClose(activeId);
+      if (activeId) handleCloseSession(activeId);
     },
-    // onClose reads from refs/state setters internally; safe with []
+    // handleCloseSession reads from refs/state setters internally; safe with [isModalOpen]
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [isModalOpen],
   );
@@ -6272,12 +6399,20 @@ export default function App() {
         pathPickerOpen, confirmDeleteProjectOpen, confirmDeleteRecordingId,
         confirmDeletePromptId, confirmDeleteEnvironmentId, confirmDeleteAssetId,
         applyAssetRequest, replayOpen, recordPromptOpen, recordingsOpen,
-        secureStorageSettingsOpen, promptsOpen, promptEditorOpen,
+        secureStorageSettingsOpen, secureStorageSettingsBusy, promptsOpen, promptEditorOpen,
         environmentsOpen, environmentEditorOpen, assetEditorOpen,
-        commandPaletteOpen, slidePanelOpen, slidePanelTab, prompts,
+        worktreeModalOpen,
+        commandPaletteOpen, workspaceFileSearchOpen, activeWorkspaceFileRoot,
+        slidePanelOpen, slidePanelTab, prompts,
         applyAssetApplying,
       } = ks;
       const modalOpen = isModalOpen();
+      if (e.key === "Escape" && recentBarRef.current?.cancel()) {
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
+      if (!["Tab", "Control", "Shift"].includes(e.key)) recentBarRef.current?.cancel();
 
       const resolveVisibleTerminalSearchTargets = (): string[] => {
         const activeProjectId = activeProjectIdRef.current;
@@ -6286,7 +6421,7 @@ export default function App() {
         const activeSession = activeId ? allSessions.find((s) => s.id === activeId) ?? null : null;
         const inProject = allSessions.filter((s) => s.projectId === activeProjectId);
         const primaryId =
-          (activeSession && activeSession.projectId === activeProjectId ? activeSession.id : null) ??
+          (activeSession && (activeSession.temporary || activeSession.projectId === activeProjectId) ? activeSession.id : null) ??
           inProject.find((s) => !s.closing)?.id ??
           inProject[0]?.id ??
           null;
@@ -6340,6 +6475,10 @@ export default function App() {
       const shortcutTarget = eventTargetElement(e);
       const isEditingText = isTextEditingTarget(shortcutTarget);
       const isCodeEditorTarget = Boolean(shortcutTarget?.closest(".codeEditorPanel"));
+      // Finder's Go to Folder shortcut applies while the tree has focus.
+      // Keep Toggle Agent everywhere else, including terminals.
+      if (binding === "panel.agent" && shortcutTarget?.closest('[data-folder-navigation="true"]')) return;
+      if (e.key === "Escape" && shortcutTarget?.closest(".folderBar")) return;
 
       // ⌘W is always consumed: a key the page leaves unhandled goes to the
       // native menu. Monaco binds it itself (close file tab, CodeEditorPanel).
@@ -6442,6 +6581,12 @@ export default function App() {
 
       if (e.key === "Escape" && modalOpen) {
         e.preventDefault();
+        // The picker owns Escape so it can go back one level first.
+        if (shortcutTarget?.closest(".newSessionFlow")) return;
+        if (keyHandlerStateRef.current.temporaryCloseOpen) {
+          setTemporaryClose(null);
+          return;
+        }
         if (closeTopDialog()) return;
         if (applyAssetRequest) {
           if (applyAssetApplying) return;
@@ -6469,6 +6614,7 @@ export default function App() {
           return;
         }
         if (secureStorageSettingsOpen) {
+          if (secureStorageSettingsBusy) return;
           closeSecureStorageSettings();
           return;
         }
@@ -6521,6 +6667,10 @@ export default function App() {
             setSshManagerOpen(false);
             return;
           }
+          if (worktreeModalOpen) {
+            setWorktreeModalProjectId(null);
+            return;
+          }
           if (newOpen) {
             setNewOpen(false);
             return;
@@ -6531,8 +6681,6 @@ export default function App() {
         if (commandPaletteOpen || modalOpen) return;
         if (!binding) return;
 
-      const activeProjectId = activeProjectIdRef.current;
-      const sessions = sessionsRef.current.filter((s) => s.projectId === activeProjectId);
       const activeId = activeIdRef.current;
 
       const toggleSlidePanel = (tab: "prompts" | "recordings" | "assets" | "timeline") => {
@@ -6547,25 +6695,20 @@ export default function App() {
         });
       };
 
-      const cycleSession = (delta: number) => {
-        if (!sessions.length) return;
-        const idx = sessions.findIndex((s) => s.id === activeId);
-        const next = sessions[(idx + delta + sessions.length) % sessions.length];
-        setActiveId(next.id);
-      };
-
       switch (binding) {
         case "session.new":
           e.preventDefault();
           handleOpenNewSessionFlow();
           return;
         case "session.next":
-          e.preventDefault();
-          cycleSession(1);
-          return;
         case "session.prev":
           e.preventDefault();
-          cycleSession(-1);
+          e.stopPropagation();
+          recentBarRef.current?.cycle(binding === "session.next" ? 1 : -1);
+          return;
+        case "attention.next":
+          e.preventDefault();
+          jumpToNextAttention();
           return;
         case "panel.prompts":
           e.preventDefault();
@@ -6608,10 +6751,26 @@ export default function App() {
       }
     };
 
-		    window.addEventListener("keydown", onKeyDown, true);
-		    return () => window.removeEventListener("keydown", onKeyDown, true);
-        // eslint-disable-next-line react-hooks/exhaustive-deps
-        }, []);
+    const cancelCycle = () => { recentBarRef.current?.cancel(); };
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.key !== "Control") return;
+      if (isModalOpen() || keyHandlerStateRef.current.commandPaletteOpen) cancelCycle();
+      else recentBarRef.current?.commit();
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("keyup", onKeyUp, true);
+    window.addEventListener("blur", cancelCycle);
+    window.addEventListener("pointerdown", cancelCycle, true);
+    document.addEventListener("visibilitychange", cancelCycle);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("keyup", onKeyUp, true);
+      window.removeEventListener("blur", cancelCycle);
+      window.removeEventListener("pointerdown", cancelCycle, true);
+      document.removeEventListener("visibilitychange", cancelCycle);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   useEffect(() => {
     return () => {
@@ -6732,6 +6891,28 @@ export default function App() {
     };
   }, [showNotice]);
 
+  // Clicking a native macOS attention notification brings Agents UI to front
+  // and emits the waiting session ID so we jump directly to that session.
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    let disposed = false;
+    void listen<{ sessionId?: string | null }>("attention-notification-click", (e) => {
+      const sid = e.payload?.sessionId?.trim();
+      if (sid) {
+        jumpToAttentionSession(sid);
+      } else {
+        jumpToNextAttention();
+      }
+    }).then((fn) => {
+      if (disposed) fn();
+      else unlisten = fn;
+    });
+    return () => {
+      disposed = true;
+      if (unlisten) unlisten();
+    };
+  }, [jumpToAttentionSession, jumpToNextAttention]);
+
   const runBackgroundAgentPrompt = useCallback(
     async (
       prompt: string,
@@ -6740,7 +6921,7 @@ export default function App() {
         onOutputLine?: (line: string) => void;
       },
     ) => {
-      let runId: string | null = null;
+      const runId = `bg-agent-${makeId()}`;
       const stderrLines: string[] = [];
       let resolveDone: (() => void) | null = null;
       let rejectDone: ((error: Error) => void) | null = null;
@@ -6793,9 +6974,10 @@ export default function App() {
           rejectDone?.(new Error(stderr || `Agent exited with code ${exitCode}`));
         });
 
-        runId = await invoke<string>("start_agent_prompt", {
+        await invoke<string>("start_agent_prompt", {
           prompt,
           settings,
+          runId,
         });
 
         await completion;
@@ -6823,6 +7005,10 @@ export default function App() {
     if (secureStorageSettingsBusy) return;
     setSecureStorageSettingsError(null);
 
+    if (!hydrated || sessionRestoreProgress || persistencePausedRef.current) {
+      setSecureStorageSettingsError("Finish restoring or unlocking saved data before changing storage.");
+      return;
+    }
     const nextMode = secureStorageSettingsMode;
     if (nextMode === secureStorageMode) {
       setSecureStorageSettingsOpen(false);
@@ -6830,7 +7016,7 @@ export default function App() {
     }
 
     const persistedSessions: PersistedSession[] = sessionsRef.current
-      .filter((s) => !s.closing)
+      .filter(shouldPersistSession)
       .map(toPersistedSession)
       .sort((a, b) => a.createdAt - b.createdAt);
 
@@ -6848,47 +7034,21 @@ export default function App() {
       agentShortcutIds,
     };
 
-    if (nextMode === "plaintext") {
-      setSecureStorageMode("plaintext");
-      setPersistenceDisabledReason(null);
-      try {
-        await invoke("save_persisted_state", { state });
-      } catch (err) {
-        reportError("Failed to save state", err);
-      }
-      setSecureStorageSettingsOpen(false);
-      showNotice(
-        "Secure storage disabled: environments + recordings will be stored unencrypted on disk.",
-        12000,
-      );
-      return;
-    }
-
+    // Cancel a queued snapshot using the previous storage mode.
+    pendingSaveRef.current = null;
     setSecureStorageSettingsBusy(true);
-    showNotice(
-      "macOS Keychain access is needed to enable encryption. You may see 1–2 prompts; choose “Always Allow” to avoid future prompts.",
-      20000,
-    );
-    await new Promise<void>((resolve) => window.requestAnimationFrame(() => resolve()));
-
     try {
-      await invoke("reset_secure_storage");
-      await invoke("prepare_secure_storage");
-
-      await invoke("save_persisted_state", { state });
-      setSecureStorageMode("keychain");
-      setPersistenceDisabledReason(null);
-
-      const refreshed = await invoke<PersistedStateV1 | null>("load_persisted_state").catch(() => null);
-      if (refreshed?.schemaVersion === 1) {
-        setEnvironments(refreshed.environments ?? []);
+      if (nextMode === "keychain") {
+        await invoke("reset_secure_storage");
+        await invoke("prepare_secure_storage");
       }
-
+      if (persistencePausedRef.current) throw new Error("Saving is paused.");
+      await savePersistedState(state);
+      setSecureStorageMode(nextMode);
       setSecureStorageSettingsOpen(false);
-      showNotice(
-        "Secure storage enabled: environments + recording inputs are encrypted at rest (key stored in macOS Keychain).",
-        10000,
-      );
+      showNotice(nextMode === "keychain"
+        ? "Keychain encryption enabled for environments, assets and new recording inputs."
+        : "Environments, assets and new recording inputs will be stored unencrypted.", 10000);
     } catch (err) {
       setSecureStorageSettingsError(formatError(err));
     } finally {
@@ -6897,32 +7057,41 @@ export default function App() {
   }
 
   const retrySecureStorage = useCallback(async () => {
-    if (secureStorageRetryingRef.current) return;
+    if (loadFailedRef.current || secureStorageRetryingRef.current) return;
     secureStorageRetryingRef.current = true;
     setSecureStorageRetrying(true);
     showNotice(
-      "macOS Keychain access is needed to decrypt/encrypt your environments + recordings. Choose \u201CAlways Allow\u201D to avoid future prompts.",
+      "Allow Keychain access to unlock your saved environments and asset templates.",
       20000,
     );
     await new Promise<void>((resolve) => window.requestAnimationFrame(() => resolve()));
     try {
       await invoke("reset_secure_storage");
       await invoke("prepare_secure_storage");
-      setPersistenceDisabledReason(null);
-
-      const refreshed = await invoke<PersistedStateV1 | null>("load_persisted_state").catch(() => null);
-      if (refreshed?.schemaVersion === 1) {
-        setEnvironments(refreshed.environments ?? []);
+      if (lockedItemsRef.current) {
+        const refreshed = await invoke<PersistedStateV1 | null>("load_persisted_state", { unlock: true });
+        if (!refreshed || refreshed.schemaVersion !== 1 || hasLockedItems(refreshed)) {
+          throw new Error("Unable to unlock all saved environments and assets.");
+        }
+        // Validate both collections before committing either one.
+        const unlockedAssets = unlockContent(assets, refreshed.assets ?? []);
+        const unlockedEnvironments = unlockContent(environments, refreshed.environments ?? []);
+        setAssets(unlockedAssets);
+        setEnvironments(unlockedEnvironments);
+        setSecureStorageMode("keychain");
+        lockedItemsRef.current = false;
       }
-
+      if (loadFailedRef.current) return;
+      persistencePausedRef.current = false;
+      setPersistenceDisabledReason(null);
       showNotice("Secure storage unlocked.", 7000);
     } catch (err) {
-      setPersistenceDisabledReason(`Secure storage is locked (changes won't be saved): ${formatError(err)}`);
+      pausePersistence(`Secure storage is locked (changes won't be saved): ${formatError(err)}`);
     } finally {
       secureStorageRetryingRef.current = false;
       setSecureStorageRetrying(false);
     }
-  }, [showNotice]);
+  }, [assets, environments, pausePersistence, showNotice]);
 
   const handleCopySshCommand = useCallback(async (text: string) => {
     const ok = await copyToClipboard(text);
@@ -6961,13 +7130,11 @@ export default function App() {
       const projectId = activeProjectIdRef.current;
       const project = projectByIdRef.current.get(projectId) ?? null;
       const session = sessionsRef.current.find((s) => s.id === activeIdRef.current) ?? null;
-      const isSshWorkspace = isSshSession(session) || isProjectSsh(project);
-      const candidate =
-        view.codeEditorRootDir ??
-        view.fileExplorerRootDir ??
-        (isSshWorkspace ? session?.sshRootDir ?? project?.sshRemotePath : project?.basePath ?? session?.cwd) ??
-        "";
-      const root = isSshWorkspace ? (isAbsoluteSshPath(candidate) ? candidate : "") : candidate;
+      const isSshWorkspace = isSshSession(session) || (!session?.temporary && !session?.worktree && isProjectSsh(project));
+      const candidate = session?.worktree?.path ?? view.codeEditorRootDir ?? view.fileExplorerRootDir ??
+        session?.sshRootDir ?? project?.sshRemotePath ?? "";
+      const root = isSshWorkspace ? (isAbsoluteSshPath(candidate) ? candidate : "")
+        : localWorkspaceRoot(session, view, project?.basePath);
       // The browser tab lives in the file-viewer panel, which needs a
       // workspace root; without one, fall back to the default browser.
       if (!root) {
@@ -7181,7 +7348,7 @@ export default function App() {
 
   const openRecordPrompt = useCallback((sessionId: string) => {
     const s = sessionsRef.current.find((s) => s.id === sessionId);
-    if (!s) return;
+    if (!s || s.temporary) return;
     setRecordPromptSessionId(sessionId);
     setRecordPromptName(defaultRecordingName(s));
     setRecordPromptOpen(true);
@@ -7195,35 +7362,8 @@ export default function App() {
   }
 
   async function startRecording(sessionId: string, name: string) {
-    const s = sessionsRef.current.find((s) => s.id === sessionId);
-    if (!s) return;
-    if (s.recordingActive) return;
-
     try {
-      const recordingId = makeId();
-      const effect = getProcessEffectById(s.effectId);
-      const bootstrapCommand =
-        (s.launchCommand ?? null) ||
-        (s.restoreCommand?.trim() ? s.restoreCommand.trim() : null) ||
-        (effect?.matchCommands?.[0] ?? null);
-      const safeId = await invoke<string>("start_session_recording", {
-        id: s.id,
-        recordingId,
-        recordingName: name,
-        encrypt: secureStorageMode === "keychain",
-        projectId: s.projectId,
-        sessionPersistId: s.persistId,
-        cwd: s.cwd,
-        effectId: s.effectId ?? null,
-        bootstrapCommand,
-      });
-      setSessionsSync((prev) =>
-        prev.map((x) =>
-          x.id === sessionId
-            ? { ...x, recordingActive: true, lastRecordingId: safeId }
-            : x,
-        ),
-      );
+      await beginSessionRecording(sessionId, name);
       void refreshRecordings();
     } catch (err) {
       reportError("Failed to start recording", err);
@@ -7231,20 +7371,12 @@ export default function App() {
   }
 
   const stopRecording = useCallback(async (sessionId: string) => {
-    const s = sessionsRef.current.find((s) => s.id === sessionId);
-    if (!s) return;
-    if (!s.recordingActive) return;
-
     try {
-      await invoke("stop_session_recording", { id: s.id });
+      await endSessionRecording(sessionId);
     } catch (err) {
       reportError("Failed to stop recording", err);
-    } finally {
-      setSessionsSync((prev) =>
-        prev.map((x) => (x.id === sessionId ? { ...x, recordingActive: false } : x)),
-      );
     }
-  }, [reportError]);
+  }, [endSessionRecording, reportError]);
 
   function closeReplayModal() {
     setReplayOpen(false);
@@ -7445,6 +7577,7 @@ export default function App() {
       }
       if (text) await sleep(50);
       await invoke("write_to_session", { id: sessionId, data: "\r", source: "user" });
+      clearSessionAttention(sessionId, ["needs_input", "error", "done"]);
       if (text) onCommandChange(sessionId, text, "input");
     } catch (err) {
       reportError("Failed to send prompt", err);
@@ -7473,7 +7606,7 @@ export default function App() {
     }
 
     const cwd =
-      activeSession?.cwd ?? activeProject?.basePath ?? homeDirRef.current ?? null;
+      (activeSession?.temporary ? null : activeSession?.cwd) ?? activeProject?.basePath ?? homeDirRef.current ?? null;
     try {
       if (cwd) await ensureAutoAssets(cwd, projectId);
       const createdRaw = await createSession({
@@ -7497,7 +7630,7 @@ export default function App() {
     setEnvironmentsOpen(false);
     setEnvironmentEditorId(env?.id ?? null);
     setEnvironmentEditorName(env?.name ?? "");
-    const locked = Boolean((env?.content ?? "").trimStart().startsWith("enc:v1:"));
+    const locked = Boolean(env && hasLockedContent(env));
     setEnvironmentEditorLocked(locked);
     setEnvironmentEditorContent(locked ? "" : env?.content ?? "");
     setEnvironmentEditorOpen(true);
@@ -7514,6 +7647,7 @@ export default function App() {
 
   function saveEnvironmentFromEditor() {
     if (environmentEditorLocked) return;
+    if (lockedItemsRef.current) return showNotice("Unlock the saved profile before saving environments.");
     const name = environmentEditorName.trim();
     if (!name) return;
     const content = environmentEditorContent;
@@ -7531,6 +7665,7 @@ export default function App() {
   }
 
   function requestDeleteEnvironment(id: string) {
+    if (lockedItemsRef.current) return showNotice("Unlock the saved profile before deleting items.");
     setConfirmDeleteEnvironmentId(id);
   }
 
@@ -7551,6 +7686,10 @@ export default function App() {
   }
 
   function openAssetEditor(asset?: AssetTemplate) {
+    if (asset && hasLockedContent(asset)) {
+      showNotice("Unlock this asset in Activity before editing it.");
+      return;
+    }
     assetEditorCompositionRef.current = false;
     setAssetEditorId(asset?.id ?? null);
     setAssetEditorName(asset?.name ?? "");
@@ -7572,6 +7711,7 @@ export default function App() {
   }
 
   function saveAssetFromEditor() {
+    if (lockedItemsRef.current) return showNotice("Unlock the saved profile before saving assets.");
     const name = assetNameRef.current?.value ?? assetEditorName;
     const relativePath = assetPathInputRef.current?.value ?? assetEditorPath;
     if (name.length === 0 || relativePath.length === 0) return;
@@ -7595,6 +7735,7 @@ export default function App() {
   }
 
   function requestDeleteAsset(id: string) {
+    if (lockedItemsRef.current) return showNotice("Unlock the saved profile before deleting items.");
     setConfirmDeleteAssetId(id);
   }
 
@@ -7617,6 +7758,7 @@ export default function App() {
   }
 
   function toggleAssetAutoApply(id: string) {
+    if (lockedItemsRef.current) return showNotice("Unlock the saved profile before changing assets.");
     setAssets((prev) =>
       prev.map((a) => (a.id === id ? { ...a, autoApply: !(a.autoApply ?? true) } : a)),
     );
@@ -7629,6 +7771,7 @@ export default function App() {
   ): Promise<string[]> {
     const dir = baseDir;
     if (!dir) return [];
+    if (templates.some(hasLockedContent)) throw new Error("Unlock assets in Activity before applying them.");
     const payload = templates
       .map((t) => ({
         relativePath: t.relativePath,
@@ -7723,11 +7866,17 @@ export default function App() {
     }
   }
 
-  async function ensureReplayTargetSession(): Promise<string | null> {
-    if (replayTargetSessionId) return replayTargetSessionId;
+  async function ensureReplayTargetSession(): Promise<{ id: string; freshlyBootstrapped: boolean } | null> {
+    if (replayTargetSessionId) {
+      const existing = sessionsRef.current.find((s) => s.id === replayTargetSessionId);
+      if (existing && !existing.exited && !closingSessions.current.has(existing.id)) {
+        return { id: existing.id, freshlyBootstrapped: false };
+      }
+      setReplayTargetSessionId(null);
+    }
 
     const rec = replayRecording;
-    const cwd = rec?.meta?.cwd ?? active?.cwd ?? activeProject?.basePath ?? homeDirRef.current ?? null;
+    const cwd = rec?.meta?.cwd ?? (active?.temporary ? null : active?.cwd) ?? activeProject?.basePath ?? homeDirRef.current ?? null;
     const projectId =
       (rec?.meta?.projectId && projects.some((p) => p.id === rec.meta?.projectId)
         ? rec.meta.projectId
@@ -7760,7 +7909,7 @@ export default function App() {
       setActiveProjectId(projectId);
       setActiveId(created.id);
       setReplayTargetSessionId(created.id);
-      return created.id;
+      return { id: created.id, freshlyBootstrapped: Boolean(bootstrapCommand) };
     } catch (err) {
       reportError("Failed to create replay session", err);
       return null;
@@ -7771,8 +7920,14 @@ export default function App() {
     if (!replaySteps.length) return;
     if (replayIndex >= replaySteps.length) return;
 
-    const targetId = (await ensureReplayTargetSession()) ?? null;
-    if (!targetId) return;
+    const target = await ensureReplayTargetSession();
+    if (!target) return;
+    const targetId = target.id;
+    // Give a newly created session with a bootstrapCommand (e.g. claude/ssh) a
+    // brief settle window before injecting the first recorded step.
+    if (target.freshlyBootstrapped) {
+      await sleep(800);
+    }
 
     const chunk = replaySteps[replayIndex];
     try {
@@ -7894,8 +8049,12 @@ export default function App() {
   const onCwdChange = useCallback((id: string, cwd: string) => {
     if (cwd.length === 0) return;
 
+    const existing = sessionByIdRef.current.get(id);
+    const isDirectAgentLaunch = Boolean(
+      existing?.launchCommand && existing?.effectId && getProcessEffectById(existing.effectId),
+    );
     const hasExplicitCommandLifecycle = commandLifecycleSessionsRef.current.has(id);
-    if (!hasExplicitCommandLifecycle) {
+    if (!hasExplicitCommandLifecycle && !isDirectAgentLaunch) {
       // Fallback for terminals that only expose cwd updates: treat this as prompt-ready.
       clearAgentIdleTimer(id);
       clearCommandActivityTimer(id);
@@ -7904,8 +8063,12 @@ export default function App() {
     }
 
     updateSessionById(id, (s) => {
+      if (isSshSession(s)) {
+        const reported = isAbsoluteSshPath(cwd) ? cwd : null;
+        if (s.sshReportedCwd !== reported) s = { ...s, sshReportedCwd: reported };
+      }
       const nextCwd = s.cwd !== cwd ? cwd : s.cwd;
-      if (hasExplicitCommandLifecycle) {
+      if (hasExplicitCommandLifecycle || (s.launchCommand && s.effectId && getProcessEffectById(s.effectId))) {
         return nextCwd === s.cwd ? s : { ...s, cwd: nextCwd };
       }
       if (nextCwd === s.cwd && !s.effectId && !(s.runningCommand ?? "").trim() && !s.processTag) return s;
@@ -7941,8 +8104,11 @@ export default function App() {
       clearCommandActivityTimer(id);
       agentWorkingMapRef.current.set(id, false);
       scheduleAgentWorkingSync();
+      // A multi-line command read from the screen includes continuation prompts.
+      // Never run an inexact copy of it at the next launch.
+      const exact = source === "osc" || !trimmed.includes("\n");
       updateSessionById(id, (s) => {
-        const nextRestoreCommand = effect && !s.persistent ? trimmed : null;
+        const nextRestoreCommand = effect && exact && !s.persistent && !s.temporary ? trimmed : null;
         const nextProcessTag = commandTagFromCommandLine(trimmed);
         if (
           s.effectId === nextEffectId &&
@@ -7982,7 +8148,7 @@ export default function App() {
     agentWorkingMapRef.current.set(id, false);
     scheduleAgentWorkingSync();
     updateSessionById(id, (s) => {
-      const nextRestoreCommand = effect && !s.persistent ? trimmed : null;
+      const nextRestoreCommand = effect && !s.persistent && !s.temporary ? trimmed : null;
       const nextProcessTag = commandTagFromCommandLine(trimmed);
       if (
         s.effectId === nextEffectId &&
@@ -8046,16 +8212,6 @@ export default function App() {
     setActiveSplitViewId(null);
   }, []);
 
-  const selectSessionById = useCallback((sessionId: string) => {
-    const session = sessionsRef.current.find((s) => s.id === sessionId);
-    if (!session) return;
-    if (session.projectId !== activeProjectIdRef.current) {
-      setActiveProjectId(session.projectId);
-    }
-    setActiveId(sessionId);
-    setActiveSplitViewId(null);
-  }, []);
-
   const moveProject = useCallback((projectId: string, targetProjectId: string, position: "before" | "after") => {
     setProjects((prev) => {
       if (projectId === targetProjectId) return prev;
@@ -8082,7 +8238,7 @@ export default function App() {
       mode: "new",
       projectId: null,
       title: "",
-      basePath: activeSession?.cwd ?? curProject?.basePath ?? homeDirRef.current ?? "",
+      basePath: (activeSession?.temporary ? null : activeSession?.cwd) ?? curProject?.basePath ?? homeDirRef.current ?? "",
       environmentId: curProject?.environmentId ?? "",
       assetsEnabled: curProject?.assetsEnabled ?? true,
       sshTarget: "",
@@ -8302,7 +8458,7 @@ export default function App() {
 
   useEffect(() => {
     const activeSession = activeId ? sessions.find((s) => s.id === activeId) ?? null : null;
-    if (activeSession && activeSession.projectId === activeProjectId && !activeSession.closing) return;
+    if (activeSession && (activeSession.temporary || activeSession.projectId === activeProjectId) && !activeSession.closing) return;
     if (import.meta.env.DEV && activeSession && activeSession.projectId !== activeProjectId) {
       console.warn(
         `[activeId sync] Correcting cross-project activeId. ` +
@@ -8359,6 +8515,26 @@ export default function App() {
       }
       unlisteners.push(unlistenOutput);
 
+      const unlistenRecording = await listen<{ id: string; recordingId: string; message: string }>(
+        "recording-interrupted",
+        ({ payload }) => {
+          if (cancelled) return;
+          recordingStarts.current.interrupt(payload.id, payload.recordingId, payload.message);
+          setSessionsSync((prev) => prev.map((session) =>
+            session.id === payload.id && session.lastRecordingId === payload.recordingId
+              ? { ...session, recordingActive: false }
+              : session,
+          ));
+          reportError("Recording stopped", payload.message);
+          void refreshRecordings();
+        },
+      );
+      if (cancelled) {
+        unlistenRecording();
+        return;
+      }
+      unlisteners.push(unlistenRecording);
+
       const unlistenExit = await listen<PtyExit>("pty-exit", (event) => {
         if (cancelled) return;
         const { id, exit_code, renderer_recovery } = event.payload;
@@ -8376,11 +8552,15 @@ export default function App() {
         }
 
         const exitedSession = sessionByIdRef.current.get(id) ?? null;
+        if (exitedSession?.temporary && exit_code === 0 && !hasTemporaryEdits(exitedSession)) {
+          onClose(id);
+          return;
+        }
         // A final exit code can arrive just after listener-ready returned an
         // exit placeholder. That is recovery state, not a fresh SSH failure;
         // keep it exited until the user explicitly reconnects.
         if (
-          exitedSession &&
+          exitedSession && !exitedSession.temporary &&
           isSshSession(exitedSession) &&
           !renderer_recovery &&
           !exitedSession.manualReconnectAvailable
@@ -8416,7 +8596,7 @@ export default function App() {
         });
 
         // Auto-cleanup exited sessions after 120s if user is not viewing them
-        if (!exitedCleanupTimers.current.has(id)) {
+        if (!exitedSession?.temporary && !exitedCleanupTimers.current.has(id)) {
           const timer = window.setTimeout(() => {
             exitedCleanupTimers.current.delete(id);
             if (activeIdRef.current !== id) {
@@ -8448,6 +8628,19 @@ export default function App() {
         void invoke("renderer_listener_unavailable", { rendererId }).catch(() => {});
         return;
       }
+      // A replacement renderer can reattach to live temporary PTYs. They
+      // deliberately have no corresponding startup record on disk.
+      const recoveredTemporary = (rendererReady.temporarySessions ?? [])
+        .map(([info, temporary]): Session => ({
+          ...info, temporary, projectId: "", persistent: false,
+          persistId: info.persistId ?? info.id, createdAt: temporary.createdAt,
+          cwd: info.cwd ?? null, sshTarget: temporary.sshTarget,
+          sshRootDir: temporary.sshTarget ? temporary.path : null,
+          launchCommand: temporaryCommand(temporary),
+          connectionState: "connected",
+          backendAttachment: { adopted: true, replay: [], replayThroughSequence: 0, replayTruncated: false },
+        }))
+        .sort((a, b) => a.createdAt - b.createdAt);
       const readyById = new Map(rendererReady.sessions.map((snapshot) => [snapshot.id, snapshot]));
       for (const snapshot of rendererReady.sessions) {
         if (attachedPtyIdsRef.current.has(snapshot.id)) {
@@ -8550,7 +8743,7 @@ export default function App() {
           const activeSession = activeId ? allSessions.find((s) => s.id === activeId) ?? null : null;
           const inProject = allSessions.filter((s) => s.projectId === activeProjectId);
           const primaryId =
-            (activeSession && activeSession.projectId === activeProjectId ? activeSession.id : null) ??
+            (activeSession && (activeSession.temporary || activeSession.projectId === activeProjectId) ? activeSession.id : null) ??
             inProject.find((s) => !s.closing)?.id ??
             inProject[0]?.id ??
             null;
@@ -8605,54 +8798,53 @@ export default function App() {
         return;
       }
 
-      let resolvedHome: string | null = null;
-      try {
-        resolvedHome = await homeDir();
-        homeDirRef.current = resolvedHome;
-      } catch {
-        resolvedHome = null;
-        homeDirRef.current = null;
-      }
-
-      const startupFlags = await invoke<StartupFlags>("get_startup_flags").catch(() => null);
+      const [resolvedHome, startupFlags, stateMeta] = await Promise.all([
+        homeDir().catch(() => null),
+        invoke<StartupFlags>("get_startup_flags").catch(() => null),
+        invoke<PersistedStateMetaV1 | null>("load_persisted_state_meta").catch(() => null),
+      ]);
+      homeDirRef.current = resolvedHome;
       if (startupFlags?.clearData) {
-	        try {
-	          localStorage.removeItem(STORAGE_PROJECTS_KEY);
-	          localStorage.removeItem(STORAGE_ACTIVE_PROJECT_KEY);
-	          localStorage.removeItem(STORAGE_SESSIONS_KEY);
-	          localStorage.removeItem(STORAGE_ACTIVE_SESSION_BY_PROJECT_KEY);
-	          localStorage.removeItem(STORAGE_WORKSPACE_VIEW_BY_KEY);
-	        } catch {
-	          // Best-effort: localStorage may be unavailable in some contexts.
-	        }
+        setRecentSessionKeys([]);
+        clearAllAgentsUiLocalStorage([
+          STORAGE_PROJECTS_KEY,
+          STORAGE_ACTIVE_PROJECT_KEY,
+          STORAGE_SESSIONS_KEY,
+          STORAGE_ACTIVE_SESSION_BY_PROJECT_KEY,
+          STORAGE_WORKSPACE_VIEW_BY_KEY,
+          STORAGE_WORKSPACE_EDITOR_WIDTH_KEY,
+          STORAGE_WORKSPACE_FILE_TREE_WIDTH_KEY,
+          STORAGE_RECENT_SESSIONS_KEY,
+          STORAGE_SSH_HISTORY_KEY,
+          STORAGE_SPLIT_VIEWS_KEY,
+          STORAGE_AGENT_PANEL_WIDTH_KEY,
+          STORAGE_UI_THEME_KEY,
+          STORAGE_AUTO_CAFFEINATE_KEY,
+          STORAGE_WORKSPACES_KEY,
+          STORAGE_SIDEBAR_COLLAPSED_KEY,
+          STORAGE_MIGRATED_AGY_SHORTCUT_KEY,
+        ]);
         showNotice("Cleared saved app data for a fresh start.", 8000);
       }
 
-      const stateMeta = await invoke<PersistedStateMetaV1 | null>("load_persisted_state_meta").catch(
-        () => null,
-      );
       const metaMode = stateMeta?.secureStorageMode ?? null;
       const needsSecureStorage = Boolean(
         stateMeta &&
           stateMeta.schemaVersion === 1 &&
           metaMode === "keychain" &&
-          stateMeta.encryptedEnvironmentCount > 0,
+          (stateMeta.encryptedEnvironmentCount > 0 || (stateMeta.encryptedAssetCount ?? 0) > 0),
       );
       if (needsSecureStorage) {
         showNotice(
-          "macOS Keychain access is needed to decrypt/encrypt your environments + recordings. You may see 1–2 prompts (first run can create the encryption key). Choose “Always Allow” to avoid future prompts.",
+          "Allow Keychain access to unlock your environments and asset templates. macOS may prompt you twice.",
           60000,
         );
         await new Promise<void>((resolve) => window.requestAnimationFrame(() => resolve()));
         try {
           await invoke("prepare_secure_storage");
-          showNotice(
-            "Secure storage enabled: environments + recording inputs are encrypted at rest (key stored in macOS Keychain).",
-            20000,
-          );
         } catch (err) {
           if (!cancelled) {
-            setPersistenceDisabledReason(`Secure storage is locked (changes won’t be saved): ${formatError(err)}`);
+            pausePersistence(`Secure storage is locked (changes won’t be saved): ${formatError(err)}`);
           }
         }
       }
@@ -8667,15 +8859,13 @@ export default function App() {
       } catch (err) {
         const msg = formatError(err);
         if (!cancelled) {
-          setPersistenceDisabledReason(
-            `Failed to load saved state (changes won't be saved until restart): ${msg}`,
-          );
+          pausePersistence(`Failed to load saved state. Changes won’t be saved until restart. ${msg}`, true);
         }
         diskState = null;
       }
 
       let state: PersistedStateV1 | null = diskState;
-      if (!state && legacyProjects) {
+      if (!state && legacyProjects && !loadFailedRef.current) {
         const basePathByProject = new Map<string, string | null>();
         for (const s of legacySessions) {
           const existing = basePathByProject.get(s.projectId);
@@ -8744,7 +8934,7 @@ export default function App() {
         const validProjectIds = new Set(state.projects.map((p) => p.id));
         const nextWorkspaceViews: Record<string, WorkspaceView> = {};
         for (const [workspaceKey, stored] of Object.entries(workspaceStorage.views)) {
-          const projectId = projectIdFromWorkspaceKey(workspaceKey) ?? stored.projectId;
+          const projectId = stored.projectId || projectIdFromWorkspaceKey(workspaceKey);
           if (!projectId || !validProjectIds.has(projectId)) continue;
 
           const base = createInitialWorkspaceView(projectId);
@@ -8762,6 +8952,7 @@ export default function App() {
             fileExplorerOpen:
               typeof stored.fileExplorerOpen === "boolean" ? stored.fileExplorerOpen : base.fileExplorerOpen,
             fileExplorerRootDir,
+            browsedFromWorktree: stored.browsedFromWorktree,
             fileExplorerPersistedState: coerceFileExplorerPersistedState(
               stored.fileExplorerPersistedState,
               rootOverride,
@@ -8783,32 +8974,46 @@ export default function App() {
       setSecureStorageMode(loadedSecureStorageMode ?? null);
       setPrompts(state.prompts ?? []);
       setEnvironments(state.environments ?? []);
-      const encryptedEnvCount = (state.environments ?? []).filter((e) =>
-        (e.content ?? "").trimStart().startsWith("enc:v1:"),
-      ).length;
-      if (encryptedEnvCount > 0) {
-        if (loadedSecureStorageMode === "keychain") {
-          showNotice(
-            `Some environments could not be decrypted (${encryptedEnvCount}). Check macOS Keychain access.`,
-            9000,
-          );
-        } else {
-          showNotice(
-            `Some environments are encrypted (${encryptedEnvCount}). Enable macOS Keychain encryption to unlock them.`,
-            12000,
-          );
-        }
+      lockedItemsRef.current = hasLockedItems(state);
+      if (lockedItemsRef.current && !loadFailedRef.current) {
+        pausePersistence("Keychain access is required to unlock saved environments and assets. Changes won’t be saved.");
       }
       setAssetSettings(state.assetSettings ?? { autoApplyEnabled: true });
-      setAgentShortcutIds(() => {
+      {
+        // Compute outside setAgentShortcutIds so React StrictMode's double
+        // invocation of state updaters cannot prematurely mark the migration
+        // flag on pass 1 and drop "agy" on pass 2.
         const loaded = state.agentShortcutIds ?? null;
-        if (!loaded) return cleanAgentShortcutIds(DEFAULT_AGENT_SHORTCUT_IDS);
-        const cleaned = cleanAgentShortcutIds(loaded);
-        if (loaded.length > 0 && cleaned.length === 0) {
-          return cleanAgentShortcutIds(DEFAULT_AGENT_SHORTCUT_IDS);
+        let migratedAgy = false;
+        try {
+          migratedAgy = localStorage.getItem(STORAGE_MIGRATED_AGY_SHORTCUT_KEY) === "1";
+        } catch {}
+        const markAgyMigrated = () => {
+          try {
+            localStorage.setItem(STORAGE_MIGRATED_AGY_SHORTCUT_KEY, "1");
+          } catch {}
+        };
+        let nextAgentShortcutIds: string[];
+        if (!loaded) {
+          markAgyMigrated();
+          nextAgentShortcutIds = cleanAgentShortcutIds(DEFAULT_AGENT_SHORTCUT_IDS);
+        } else {
+          const cleaned = cleanAgentShortcutIds(loaded);
+          if (loaded.length > 0 && cleaned.length === 0) {
+            markAgyMigrated();
+            nextAgentShortcutIds = cleanAgentShortcutIds(DEFAULT_AGENT_SHORTCUT_IDS);
+          } else if (!migratedAgy) {
+            markAgyMigrated();
+            nextAgentShortcutIds =
+              cleaned.length > 0 && !cleaned.includes("agy")
+                ? cleanAgentShortcutIds([...cleaned, "agy"])
+                : cleaned;
+          } else {
+            nextAgentShortcutIds = cleaned;
+          }
         }
-        return cleaned;
-      });
+        setAgentShortcutIds(nextAgentShortcutIds);
+      }
       setAssets(() => {
         const loaded = (state.assets ?? [])
           .map((a) => ({
@@ -8889,6 +9094,7 @@ export default function App() {
               sshTargetFromSessionName(s.name),
             // A root resolved against a mis-derived target belongs to another host.
             sshRootDir: restoredSshTarget.migrated ? null : s.sshRootDir ?? null,
+            worktree: s.worktree ?? null,
             lastRecordingId: s.lastRecordingId ?? null,
             cwd: s.cwd ?? projectById.get(s.projectId)?.basePath ?? resolvedHome ?? null,
             envVars: envVarsForProject(s.projectId),
@@ -8934,6 +9140,23 @@ export default function App() {
           }
           return created;
         } catch (err) {
+          if (s.worktree) {
+            // Retain unavailable tabs in the next snapshot. Never run the
+            // saved command in a fallback directory, even on manual retry.
+            return {
+              ...s,
+              id: makeId(),
+              command: "",
+              persistent: s.persistent ?? false,
+              sshTarget: s.sshTarget ?? null,
+              sshRootDir: s.sshRootDir ?? null,
+              connectionState: "disconnected",
+              disconnectReason: formatError(err),
+              manualReconnectAvailable: !isSshSession(s),
+              worktreeUnavailable: true,
+              exited: true,
+            };
+          }
           if (!cancelled) reportError("Failed to restore session", err);
           return null;
         }
@@ -8995,8 +9218,8 @@ export default function App() {
         } catch (err) {
           if (!cancelled) reportError("Failed to create session", err);
           setSessionRestoreProgress(null);
-          setSessionsSync([]);
-          setActiveId(null);
+          setSessionsSync(recoveredTemporary.map(applyPendingExit));
+          setActiveId(recoveredTemporary[0]?.id ?? null);
           setHydrated(true);
           return;
         }
@@ -9008,7 +9231,7 @@ export default function App() {
         }
         syncLastActiveByProject([first]);
         setSessionRestoreProgress(null);
-        setSessionsSync([first]);
+        setSessionsSync([first, ...recoveredTemporary.map(applyPendingExit)]);
         setActiveId(first.id);
         setHydrated(true);
         if (totalToRestore > 0) {
@@ -9025,7 +9248,7 @@ export default function App() {
       // Never pass a mutable working array reference into React state.
       // If we later mutate that same array during the restore loop, React can
       // miss updates because the state reference is unchanged.
-      setSessionsSync([...restored]);
+      setSessionsSync([...restored, ...recoveredTemporary.map(applyPendingExit)]);
       setActiveId(initialActive ? initialActive.id : null);
       const attemptedCount = Math.max(1, firstRestoreIndex + 1);
       const remainingAfterInitial = Math.max(0, totalToRestore - attemptedCount);
@@ -9039,7 +9262,7 @@ export default function App() {
       if (remainingAfterInitial === 0) {
         if (totalToRestore > 0) {
           showNotice(
-            `Restored ${restored.length}/${totalToRestore} saved terminal${totalToRestore === 1 ? "" : "s"}.`,
+            `Restored ${restored.filter((s) => !s.worktreeUnavailable).length}/${totalToRestore} saved terminal${totalToRestore === 1 ? "" : "s"}.`,
             7000,
           );
         }
@@ -9059,12 +9282,11 @@ export default function App() {
             if (prev.some((s) => s.id === created.id)) return prev; // dedup guard
             return [...prev, created].sort((a, b) => a.createdAt - b.createdAt);
           });
-          // Only update activeId if the restored session belongs to the
-          // user's current project — they may have switched away since
-          // the restore loop started.
-          if (created.projectId === activeProjectIdRef.current) {
+          // A late background restore must not steal a selection made while
+          // startup was still running, even in the same project.
+          if (created.projectId === activeProjectIdRef.current && !activeIdRef.current) {
             const nextActive = pickActiveFromProject(restored);
-            if (nextActive) setActiveId(nextActive.id);
+            if (nextActive) setActiveId((current) => current ?? nextActive.id);
           }
         }
         if (!cancelled) {
@@ -9078,7 +9300,7 @@ export default function App() {
         setSessionRestoreProgress(null);
         if (totalToRestore > 0) {
           showNotice(
-            `Restored ${restored.length}/${totalToRestore} saved terminal${totalToRestore === 1 ? "" : "s"}.`,
+            `Restored ${restored.filter((s) => !s.worktreeUnavailable).length}/${totalToRestore} saved terminal${totalToRestore === 1 ? "" : "s"}.`,
             7000,
           );
         }
@@ -9087,6 +9309,7 @@ export default function App() {
 		
 	    void setup().catch((err) => {
 	      if (cancelled) return;
+	      pausePersistence("Startup failed. Saving is paused until restart.", true);
 	      reportError("Startup failed", err);
 	      setSessionRestoreProgress(null);
 	      setHydrated(true);
@@ -9097,11 +9320,8 @@ export default function App() {
 	      rendererHandshakePendingRef.current = true;
 	      void invoke("renderer_listener_unavailable", { rendererId }).catch(() => {});
 	      unlisteners.forEach(fn => fn());
-        if (outputFlushRafRef.current !== null) {
-          window.cancelAnimationFrame(outputFlushRafRef.current);
-          outputFlushRafRef.current = null;
-        }
-        outputQueueRef.current.clear();
+        cancelOutputFlush();
+        outputQueue.clear();
         pendingAgentWorkingRef.current.clear();
         if (agentWorkingSyncTimerRef.current !== null) {
           window.clearTimeout(agentWorkingSyncTimerRef.current);
@@ -9115,8 +9335,10 @@ export default function App() {
 	      }
 	      // Flush pending state instead of discarding it
 	      const pendingState = pendingSaveRef.current;
-	      if (pendingState) {
-	        void invoke("save_persisted_state", { state: pendingState }).catch(() => {});
+	      if (pendingState && !persistencePausedRef.current) {
+	        void savePersistedState(pendingState).catch((err) => {
+	          console.error("Failed to flush pending app state on unmount:", err);
+	        });
 	      }
 	      pendingSaveRef.current = null;
 	      if (workspaceViewSaveTimerRef.current !== null) {
@@ -9134,10 +9356,7 @@ export default function App() {
         reconnectTimersRef.current.clear();
         reconnectInFlightRef.current.clear();
         healthCheckInFlightRef.current = false;
-	      for (const timeout of agentIdleTimersRef.current.values()) {
-	        window.clearTimeout(timeout);
-	      }
-	      agentIdleTimersRef.current.clear();
+        agentIdleTimers.clear();
         for (const timeout of commandActivityTimersRef.current.values()) {
           window.clearTimeout(timeout);
         }
@@ -9252,7 +9471,7 @@ export default function App() {
   function pushSshHistory(entry: SshHistoryEntry) {
     setSshHistory((prev) => {
       const next = [entry, ...prev.filter((e) => e.command !== entry.command)].slice(0, MAX_SSH_HISTORY);
-      try { localStorage.setItem(STORAGE_SSH_HISTORY_KEY, JSON.stringify(next)); } catch {}
+      safeStorageSetItem(STORAGE_SSH_HISTORY_KEY, JSON.stringify(next), notifyLocalStorageQuotaExceeded);
       return next;
     });
   }
@@ -9260,7 +9479,7 @@ export default function App() {
   function removeSshHistoryEntry(index: number) {
     setSshHistory((prev) => {
       const next = prev.filter((_, i) => i !== index);
-      try { localStorage.setItem(STORAGE_SSH_HISTORY_KEY, JSON.stringify(next)); } catch {}
+      safeStorageSetItem(STORAGE_SSH_HISTORY_KEY, JSON.stringify(next), notifyLocalStorageQuotaExceeded);
       return next;
     });
   }
@@ -9276,16 +9495,32 @@ export default function App() {
     });
   }
 
-  // Immediately remove a session from UI state. Synchronous — never blocks.
-  // Backend cleanup is fire-and-forget.
+  function hasTemporaryEdits(session: Session) {
+    if (!session.temporary) return false;
+    const key = `temporary:${session.persistId}`;
+    const tabs = activeWorkspaceKeyRef.current === key && codeEditorPanelRef.current
+      ? codeEditorPanelRef.current.workspaceSnapshot().tabs
+      : workspaceViewsRef.current[key]?.codeEditorPersistedState?.tabs;
+    return Boolean(tabs?.some((tab) => tab.dirty));
+  }
+
   function removeSessionFromState(id: string) {
+    setTemporaryClose((prev) => prev?.id === id ? null : prev);
     const exitTimer = exitedCleanupTimers.current.get(id);
     if (exitTimer !== undefined) {
       window.clearTimeout(exitTimer);
       exitedCleanupTimers.current.delete(id);
     }
     clearSessionRuntimeBuffers(id);
+    removeSessionAttention(id);
     commandLifecycleSessionsRef.current.delete(id);
+    pendingAgentWorkingRef.current.delete(id);
+    setAgentWorkingIds((prev) => {
+      if (!prev.has(id)) return prev;
+      const next = new Set(prev);
+      next.delete(id);
+      return next;
+    });
     setTerminalSearchSessions((prev) => {
       if (!prev.has(id)) return prev;
       const next = new Set(prev);
@@ -9306,16 +9541,43 @@ export default function App() {
         if (view && (view.aId === id || view.bId === id)) return null;
         return prev;
       });
-	    setSessionsSync((prev) => {
-	      const removed = prev.find((s) => s.id === id);
-	      const next = prev.filter((s) => s.id !== id);
-	      if (next.length === prev.length) return prev; // not found — no-op
-      setActiveId((prevActive) => {
-        if (prevActive !== id) return prevActive;
-        const projectId = removed?.projectId ?? activeProjectIdRef.current;
-        return pickActiveSessionIdFromList(projectId, next);
+    const removedBefore = sessionsRef.current.find((s) => s.id === id) ?? null;
+    if (removedBefore) {
+      setRecentSessionKeys((prev) => prev.filter((item) =>
+        item.persistId !== removedBefore.persistId || item.projectId !== removedBefore.projectId,
+      ));
+    }
+    if (removedBefore?.temporary) {
+      const key = `temporary:${removedBefore.persistId}`;
+      setSshRootErrors((prev) => {
+        if (!prev[key]) return prev;
+        const next = { ...prev };
+        delete next[key];
+        return next;
       });
-      return next;
+      setWorkspaceViewByKey((prev) => {
+        if (!prev[key]) return prev;
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+    }
+    setSessionsSync((prev) => {
+      const next = prev.filter((s) => s.id !== id);
+      return next.length === prev.length ? prev : next;
+    });
+    setActiveId((prevActive) => {
+      if (prevActive !== id) return prevActive;
+      const remaining = sessionsRef.current.filter(
+        (s) => s.id !== id && !closingSessions.current.has(s.id),
+      );
+      if (removedBefore?.temporary) {
+        const eligible = new Set(remaining.filter((s) => s.temporary || s.projectId === activeProjectIdRef.current).map((s) => s.id));
+        return recentSessionsRef.current.find((session) => eligible.has(session.id))?.id
+          ?? pickActiveSessionIdFromList(activeProjectIdRef.current, remaining);
+      }
+      const projectId = removedBefore?.projectId ?? activeProjectIdRef.current;
+      return pickActiveSessionIdFromList(projectId, remaining);
     });
   }
 
@@ -9325,8 +9587,9 @@ export default function App() {
     const session = sessionsRef.current.find((s) => s.id === id) ?? null;
 
     // Step 1: Remove from UI state immediately. No "closing" intermediate state.
+    if (!session?.temporary) urgentPersistenceRef.current = true;
     removeSessionFromState(id);
-    flushPendingSave();
+    if (session?.worktreeUnavailable) return;
 
     // Step 2: Fire-and-forget backend + persistent session cleanup.
     void (async () => {
@@ -9468,7 +9731,7 @@ export default function App() {
     });
   }
 
-  async function quickStart(
+  quickStartImplRef.current = async function quickStartImpl(
     preset: { id: string; title: string; command: string | null },
     projectIdArg?: string,
   ) {
@@ -9499,7 +9762,7 @@ export default function App() {
     } catch (err) {
       reportError(`Failed to start ${preset.title}`, err);
     }
-  }
+  };
 
   const pendingApplyAsset = applyAssetRequest
     ? assets.find((a) => a.id === applyAssetRequest.assetId) ?? null
@@ -9518,18 +9781,156 @@ export default function App() {
   // -- Stable callback props for memoized sidebar sections --
 
   const handleCloseSession = useCallback(
-    (id: string) => void onClose(id),
+    async (id: string) => {
+      const session = sessionByIdRef.current.get(id);
+      if (!session?.temporary) return onClose(id);
+      const ssh = Boolean(session.sshTarget);
+      // A quiet foreground job can outlive the activity dot. Check the local
+      // foreground process group as well as shell integration and full-screen TUIs.
+      const foreground = !ssh && !session.exited
+        ? await invoke<boolean | null>("temporary_foreground_job", { id }).catch(() => null)
+        : null;
+      const current = sessionByIdRef.current.get(id);
+      if (!current?.temporary) return;
+      const entry = registry.current.get(id);
+      const block = entry?.shellInt?.pendingBlock;
+      const busy = !current.exited && (
+        foreground || (block?.outputMarker && !block.endMarker) ||
+        entry?.term.buffer.active.type === "alternate" || agentWorkingMapRef.current.get(id) ||
+        (foreground == null && current.runningCommand)
+      );
+      const dirty = hasTemporaryEdits(current);
+      if (!busy && !dirty) return onClose(id);
+      const host = current.sshTarget || "this computer";
+      const command = current.runningCommand?.trim();
+      const summary = command ? (command.length > 72 ? command.slice(0, 71) + "…" : command) : "A command";
+      const message = [
+        busy && `${summary} is still running on ${host}. Closing this terminal may stop it.`,
+        dirty && "Unsaved file changes will be lost.",
+        "You won’t be able to reopen this session.",
+      ].filter(Boolean).join(" ");
+      setTemporaryClose({ id, ssh, message });
+    },
     // onClose reads from refs/state setters internally; safe with []
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [],
   );
 
+  const handleNewWorktreeForProject = useCallback((projectId: string) => {
+    const project = projectByIdRef.current.get(projectId);
+    if (!project || isProjectSsh(project)) return;
+    setWorktreeModalProjectId(projectId);
+  }, []);
+
+  const worktreeLaunchTargets = useMemo<WorktreeLaunchTarget[]>(() => {
+    const agentItems: WorktreeLaunchTarget[] = agentShortcuts.map((effect) => ({
+      id: effect.id,
+      label: effect.label,
+      command: effect.matchCommands?.[0] ?? effect.id,
+    }));
+    return [...agentItems, { id: "shell", label: "Shell", command: null }];
+  }, [agentShortcuts]);
+
+  const handleLaunchWorktreeSession = useCallback(
+    async (
+      projectId: string,
+      result: {
+        worktree: SessionWorktreeInfo;
+        launchTarget: WorktreeLaunchTarget;
+        created: boolean;
+        warnings: string[];
+      },
+    ) => {
+      const proj = projectsRef.current.find((p) => p.id === projectId) ?? null;
+      if (!proj) return;
+      setWorktreeModalProjectId(null);
+
+      if (isProjectSsh(proj)) return;
+      const { worktree, launchTarget, warnings } = result;
+      const sessionLabel =
+        launchTarget.command
+          ? `${launchTarget.label} (${worktree.branch})`
+          : `Shell (${worktree.branch})`;
+
+      try {
+        const createdRaw = await createSession({
+          projectId,
+          name: sessionLabel,
+          launchCommand: null,
+          restoreCommand: null,
+          cwd: worktree.path,
+          worktree,
+          envVars: envVarsForProjectId(projectId, projectsRef.current, environmentsRef.current),
+          shellChoice: shellChoiceForProject(proj),
+        });
+        const created = applyPendingExit(createdRaw);
+        addSessionWithProjectSafeActivation(created);
+        if (created.exited || created.backendAttachment?.adopted) return;
+        // Never mutate an existing checkout on attach. A new agent must see
+        // all of its instructions before it can start working.
+        if (result.created && assetSettings.autoApplyEnabled && (proj.assetsEnabled ?? true)) {
+          try {
+            await applyTextAssetsRaw(worktree.path, assets.filter((a) => a.autoApply ?? true), false);
+          } catch (err) {
+            reportError("Worktree opened without starting an agent. Failed to apply assets", err);
+            return;
+          }
+        }
+        if (launchTarget.command) {
+          const cmd = launchTarget.command.trim();
+          await invoke("write_to_session", { id: created.id, data: cmd + "\r", source: "ui" });
+          updateSessionById(created.id, (item) => ({ ...item, restoreCommand: cmd }));
+          onCommandChange(created.id, cmd, "input");
+        }
+        showToast({ tone: "success", message: `Worktree ready on branch ${worktree.branch}` });
+        if (warnings.length > 0) {
+          showToast({ tone: "warning", message: warnings[0] });
+        }
+      } catch (err) {
+        reportError("Failed to launch worktree session", err);
+      }
+    },
+    [addSessionWithProjectSafeActivation, applyPendingExit, assetSettings.autoApplyEnabled, assets, onCommandChange, reportError, updateSessionById],
+  );
+
+  const attentionShortcutLabel = useMemo(() => {
+    const isMacPlatform = /Mac|iPhone|iPad|iPod/.test(navigator.platform);
+    const binding = KEY_BINDINGS.find((b) => b.id === "attention.next");
+    return binding ? formatCombo(binding, isMacPlatform) : "⌘⇧J";
+  }, []);
+
   const handleReconnectSession = useCallback((id: string) => {
+    const saved = sessionByIdRef.current.get(id);
+    if (saved?.worktreeUnavailable && saved.worktree) {
+      if (isSshSession(saved) || reconnectInFlightRef.current.has(id)) return;
+      reconnectInFlightRef.current.add(id);
+      // A retry opens a shell after validation. The user can restart the agent.
+      void createSession({
+        ...toPersistedSession(saved),
+        launchCommand: null,
+        restoreCommand: null,
+        cwd: saved.worktree.path,
+        envVars: envVarsForProjectId(saved.projectId, projectsRef.current, environmentsRef.current),
+        respawn: true,
+      }).then((session) => {
+        if (!sessionByIdRef.current.has(id)) {
+          void closeSession(session.id).catch(() => {});
+          return;
+        }
+        const next = applyPendingExit(session);
+        setSessionsSync((prev) => prev.map((item) => item.id === id
+          ? { ...next, color: item.color, symbol: item.symbol }
+          : item));
+        setActiveId((activeId) => activeId === id ? next.id : activeId);
+      }).catch((err) => reportError("Cannot reopen worktree", err))
+        .finally(() => reconnectInFlightRef.current.delete(id));
+      return;
+    }
     reconnectSshSessionRef.current(id, "Manual reconnect", {
       immediate: true,
       manual: true,
     });
-  }, []);
+  }, [applyPendingExit, reportError, setSessionsSync]);
 
   const handleToggleSessionPin = useCallback((sessionId: string) => {
     setSessionsSync((prev) => {
@@ -9611,7 +10012,12 @@ export default function App() {
 
     const projectTitle = projectByIdRef.current.get(projectId)?.title ?? null;
     const agentSettings = loadAgentSettings();
-    const provider = agentSettings.provider === "codex" ? "codex" : "claude-code";
+    const provider =
+      agentSettings.provider === "codex"
+        ? "codex"
+        : agentSettings.provider === "agy"
+          ? "agy"
+          : "claude-code";
     const providerLabel = agentProviderLabel(provider);
     const prompt = buildSessionAgentPrompt(projectId, projectTitle, instruction);
     const taskLabel = instruction === "rename" ? "Renaming"
@@ -9646,9 +10052,10 @@ export default function App() {
     setAutoRenamingSessions(true);
 
     try {
+      const parser = new AgentStreamParser();
       await runBackgroundAgentPrompt(prompt, launchSettings, {
         onOutputLine: (line) => {
-          const update = parseStreamLine(line);
+          const update = parser.parseLine(line);
           if (!update) return;
           const nextEntries = summarizeAutoRenameUpdate(update, sessionsRef.current);
           if (nextEntries.length === 0) return;
@@ -9736,6 +10143,7 @@ export default function App() {
     const projectId = activeProjectIdRef.current;
     const primaryId = activeIdRef.current;
     if (!primaryId || primaryId === sessionId) return;
+    if (sessionByIdRef.current.get(primaryId)?.temporary || sessionByIdRef.current.get(sessionId)?.temporary) return;
 
     const now = Date.now();
     const existingViews = splitViewsRef.current;
@@ -9846,7 +10254,7 @@ export default function App() {
     const activeSession = activeId ? allSessions.find((s) => s.id === activeId) ?? null : null;
     const inProject = allSessions.filter((s) => s.projectId === activeProjectId);
     const primaryId =
-      (activeSession && activeSession.projectId === activeProjectId ? activeSession.id : null) ??
+      (activeSession && (activeSession.temporary || activeSession.projectId === activeProjectId) ? activeSession.id : null) ??
       inProject.find((s) => !s.closing)?.id ??
       inProject[0]?.id ??
       null;
@@ -10187,16 +10595,15 @@ export default function App() {
     return next;
   }, [activeProjectId, splitViews]);
 
-  const handleToggleActivityCenter = useCallback(() => {
+  const closeActivityCenter = useCallback(() => {
     setActivityCenterAutoOpenSource(null);
-    setActivityCenterOpen((prev) => !prev);
+    setActivityCenterOpen(false);
   }, []);
 
   const handleOpenSettings = useCallback(() => {
-    setActivityCenterOpen(false);
-    setActivityCenterAutoOpenSource(null);
+    closeActivityCenter();
     openDialog("settings");
-  }, []);
+  }, [closeActivityCenter]);
 
   const activityItems = useMemo<ActivityCenterItem[]>(() => {
     const items: ActivityCenterItem[] = [];
@@ -10211,9 +10618,10 @@ export default function App() {
 
         const details: string[] = [];
         const projectTitle = projectTitleById.get(session.projectId) ?? "—";
-        if (projectTitle) details.push(`Project: ${projectTitle}`);
+        details.push(session.temporary ? "Temporary" : `Project: ${projectTitle}`);
         if (session.disconnectReason?.trim()) details.push(session.disconnectReason.trim());
-        if (session.cwd) details.push(shortenPathSmart(session.cwd, 68));
+        const folder = session.temporary ? temporaryPath(session, homeDirRef.current) : session.cwd;
+        if (folder) details.push(shortenPathSmart(folder, 68));
         if (activity.command) details.push(truncateInlineText(activity.command, 96));
 
         const summaryParts: string[] = [];
@@ -10276,17 +10684,18 @@ export default function App() {
 
     if (persistenceDisabledReason) {
       const isKeychainIssue =
-        secureStorageMode === "keychain" &&
+        !loadFailedRef.current && (lockedItemsRef.current || secureStorageMode === "keychain") &&
         /keychain|keyring/i.test(persistenceDisabledReason);
       items.push({
         id: "persistence-disabled",
-        title: "Secure persistence paused",
+        title: "Saving paused",
         summary: persistenceDisabledReason,
         tone: "warning",
-        actionLabel: isKeychainIssue ? (secureStorageRetrying ? "Retrying…" : "Retry") : undefined,
+        actionLabel: isKeychainIssue
+          ? secureStorageRetrying ? "Retrying…" : secureStorageMode === "keychain" ? "Retry" : "Unlock & enable Keychain"
+          : undefined,
         onAction: isKeychainIssue ? () => retrySecureStorage() : undefined,
         actionDisabled: secureStorageRetrying,
-        onDismiss: () => setPersistenceDisabledReason(null),
       });
     }
 
@@ -10367,7 +10776,9 @@ export default function App() {
         onSetWorkspaceImage={handleSetWorkspaceImage}
         onDeleteWorkspace={handleDeleteWorkspace}
         projects={workspaceProjects}
-        activeProjectId={activeProjectId}
+        temporarySessions={temporarySessions}
+        homeDir={homeDirRef.current}
+        activeProjectId={active?.temporary ? "" : activeProjectId}
         activeSessionId={activeId}
         sessionsByProject={sessionsByProject}
         workingSessionIds={agentWorkingIds}
@@ -10392,6 +10803,7 @@ export default function App() {
         onNewTerminalWithShellForProject={handleNewTerminalWithShellForProject}
         onNewSshForProject={handleNewSshForProject}
         onQuickStartForProject={handleQuickStartForProject}
+        onNewWorktreeForProject={handleNewWorktreeForProject}
         onOpenPersistentSessions={handleOpenPersistentSessions}
         onOpenAgentShortcuts={handleOpenAgentShortcuts}
         onOpenSshManager={handleOpenSshManager}
@@ -10421,7 +10833,7 @@ export default function App() {
       )}
     </div>
   ), [
-    sidebarCollapsed, workspaces, activeWorkspaceId, workspaceProjects, sessionsByProject,
+    sidebarCollapsed, workspaces, activeWorkspaceId, workspaceProjects, sessionsByProject, temporarySessions, active?.temporary,
     activeProjectId, activeId, agentWorkingIds, agentShortcuts,
     prompts, stableProjectSplitViews, splitPane, activeSplitViewId,
     autoRenamingSessions, autoRenameActivity,
@@ -10430,41 +10842,153 @@ export default function App() {
     handleRenameProjectInline, moveProject, handleSetProjectSymbol, handleSetProjectColor,
     handleSelectSessionFromTree, handleCloseSession, handleReconnectSession, handleReorderSession,
     handleToggleSessionPin, handleRenameSession, handleSetSessionSymbol, handleSetSessionColor,
-    handleNewTerminalForProject, handleNewSshForProject, handleQuickStartForProject,
+    handleNewTerminalForProject, handleNewTerminalWithShellForProject, handleNewSshForProject, handleQuickStartForProject,
     handleOpenPersistentSessions, handleOpenAgentShortcuts, handleOpenSshManager,
     handleAgentInstruction, handleActivateSplitView, handleRemoveSplitView, handleUnsplit,
     handleSplitSession, handleToggleSidebarCollapsed,
     handleSendPromptToActive, openPromptEditor, handleOpenPromptsPanel,
   ]);
 
-  const activePreviewUrl = activeProject?.previewUrl ?? null;
+  const commandPaletteExtraActions = useMemo(
+    () => [
+      {
+        id: "settings",
+        title: "Open Settings",
+        subtitle: "Theme, default shell, power, keyboard, storage",
+        run: handleOpenSettings,
+      },
+      {
+        id: "shortcuts",
+        title: "Keyboard Shortcuts",
+        shortcut: "/",
+        run: () => openDialog("shortcuts"),
+      },
+      ...(isProjectSsh(activeProject) ? [] : [{
+        id: "new-git-worktree",
+        title: "New Session in Git Worktree…",
+        subtitle: "Create or attach an isolated local Git worktree",
+        icon: "plus",
+        run: () => handleNewWorktreeForProject(activeProjectIdRef.current),
+      }]),
+      {
+        id: "attention-next",
+        title: "Jump to Next Agent Needing Attention",
+        icon: "inbox",
+        subtitle: "Cycle through sessions that need input, failed or finished",
+        shortcut: "Shift+J",
+        run: () => jumpToNextAttention(),
+      },
+      {
+        id: "activity-center",
+        title: "Open Activity Center",
+        subtitle: "Running tasks, session status and errors",
+        icon: "activity",
+        run: () => {
+          setActivityCenterAutoOpenSource(null);
+          setActivityCenterOpen(true);
+        },
+      },
+      {
+        id: "terminal-with-shell",
+        title: "Terminal with Shell…",
+        subtitle: "Pick agsh, Nushell, or an installed shell for a one-off terminal",
+        icon: "plus",
+        run: () => handleNewTerminalWithShellForProject(activeProjectIdRef.current),
+      },
+      {
+        id: "new-project",
+        title: "New Project",
+        icon: "plus",
+        run: openNewProject,
+      },
+      {
+        id: "persistent-terminals",
+        title: "Persistent Terminals",
+        run: handleOpenPersistentSessions,
+      },
+      {
+        id: "agent-shortcuts",
+        title: "Agent Shortcuts…",
+        run: () => setAgentShortcutsOpen(true),
+      },
+      {
+        id: "check-updates",
+        title: "Check for Updates",
+        run: () => {
+          setUpdatesOpen(true);
+          void checkForUpdates();
+        },
+      },
+      {
+        id: "toggle-agent-panel",
+        title: "Toggle Agent Panel",
+        shortcut: "Shift+G",
+        icon: "panel",
+        run: () => setAgentPanelOpen((prev) => !prev),
+      },
+      {
+        id: "session-timeline",
+        title: "Session Timeline",
+        subtitle: "Commands run in the active terminal, with exit status and duration",
+        shortcut: "Shift+E",
+        icon: "panel",
+        run: () => {
+          setSlidePanelTab("timeline");
+          setSlidePanelOpen(true);
+        },
+      },
+    ],
+    [
+      handleOpenSettings,
+      activeProject,
+      handleNewWorktreeForProject,
+      jumpToNextAttention,
+      handleNewTerminalWithShellForProject,
+      openNewProject,
+      handleOpenPersistentSessions,
+    ],
+  );
+
+  const activePreviewUrl = active?.temporary ? null : activeProject?.previewUrl ?? null;
   const topbarJsx = useMemo(() => (
     <div className="topbar">
       <div className="activeTitle">
-        <span className="activeTitleText">
-          <span>{activeProject ? `Project: ${activeProject.title}` : "Project: —"}</span>
-          <span>{active ? ` • ${active.name}` : " • No session"}</span>
-        </span>
-        {activeIsSsh ? (
+        {active?.temporary ? (
+          <span className="temporaryTitle" title={temporaryPath(active, homeDirRef.current)}>
+            <Icon name="temporary" size={15} />
+            Temporary <span className="temporaryDivider">/</span>
+            <span className={activeIsSsh ? "wsSessionIconSsh" : ""}>{activeIsSsh ? `SSH · ${active.name}` : active.name}</span>
+            <span className="temporaryFolder">· {temporaryPath(active, homeDirRef.current)}</span>
+          </span>
+        ) : (
+          <span className="activeTitleText">
+            <span>{activeProject ? `Project: ${activeProject.title}` : "Project: —"}</span>
+            <span>{active ? ` • ${active.name}` : " • No session"}</span>
+          </span>
+        )}
+        {activeIsSsh && !active?.temporary ? (
           <span className="chip chip-ssh" title="SSH">
             <span className="chipLabel">ssh</span>
           </span>
         ) : null}
-        <SystemHealthIndicator
-          hydrated={hydrated}
-          sessionId={activeHealthSessionId}
-          isSsh={activeIsSsh}
-          sshTarget={activeSshTarget}
-          connectionState={activeHealthConnectionState}
-        />
+        {active?.worktree ? (
+          <span
+            className="chip chip-worktree"
+            title={'Git worktree: ' + active.worktree.branch + '\n' + active.worktree.path}
+          >
+            <Icon name="git-branch" size={11} />
+            <span className="chipLabel">{active.worktree.branch}</span>
+          </span>
+        ) : null}
+        {showHealth && <SystemHealthIndicator key={healthTarget ?? ""} target={healthTarget} />}
       </div>
       <div className="topbarRight">
-        <ActivityCenter
-          menuRef={activityCenterMenuRef}
-          open={activityCenterOpen}
-          items={activityItems}
-          onToggle={handleToggleActivityCenter}
-          onActionError={(item, err) => reportError(`Activity action failed: ${item.title}`, err)}
+        <AttentionQueueButton
+          activityCenterOpen={activityCenterOpen}
+          resolveSession={resolveAttentionSession}
+          onJumpToSession={jumpToAttentionSession}
+          onJumpNext={jumpToNextAttention}
+          shortcutLabel={attentionShortcutLabel}
         />
         <button
           type="button"
@@ -10543,31 +11067,19 @@ export default function App() {
                   if (activeWorkspaceIsSsh) {
                     return { ...prev, fileExplorerOpen: true };
                   }
-                  const root =
-                    prev.fileExplorerRootDir ??
-                    prev.codeEditorRootDir ??
-                    activeProject?.basePath ??
-                    active?.cwd ??
-                    "";
+                  const root = activeWorkspaceFileRoot;
                   if (!root) return prev;
                   return {
                     ...prev,
                     fileExplorerOpen: true,
-                    fileExplorerRootDir: prev.fileExplorerRootDir ?? root,
+                    fileExplorerRootDir: root,
                   };
                 });
               }}
               disabled={
                 activeWorkspaceIsSsh
                   ? !activeWorkspaceView.fileExplorerOpen && !activeWorkspaceSshTarget
-                  : !activeWorkspaceView.fileExplorerOpen &&
-                    !(
-                      activeWorkspaceView.fileExplorerRootDir ??
-                      activeWorkspaceView.codeEditorRootDir ??
-                      activeProject?.basePath ??
-                      active?.cwd ??
-                      ""
-                    )
+                  : !activeWorkspaceView.fileExplorerOpen && !activeWorkspaceFileRoot
               }
               title={
                 activeWorkspaceView.fileExplorerOpen
@@ -10576,15 +11088,7 @@ export default function App() {
                     : "Close file tree"
                   : activeWorkspaceIsSsh
                     ? `Open remote file tree — ${activeWorkspaceSshTarget ?? "ssh"}`
-                    : `Open file tree — ${
-                        (
-                          activeWorkspaceView.fileExplorerRootDir ??
-                          activeWorkspaceView.codeEditorRootDir ??
-                          activeProject?.basePath ??
-                          active?.cwd ??
-                          ""
-                        ) || "—"
-                      }`
+                    : `Open file tree — ${activeWorkspaceFileRoot || "—"}`
               }
             >
               <Icon name="folder" />
@@ -10627,13 +11131,22 @@ export default function App() {
           </>
         )}
       </div>
+      {activityCenterOpen && (
+        <ActivityCenter
+          items={activityItems}
+          onClose={closeActivityCenter}
+          onActionError={(item, err) => reportError(`Activity action failed: ${item.title}`, err)}
+        />
+      )}
     </div>
   ), [
     active, activeProject, activeIsSsh, activeSshTarget, activeWorkspaceView, hydrated,
-    activeWorkspaceIsSsh, activeWorkspaceSshTarget,
+    activeWorkspaceIsSsh, activeWorkspaceSshTarget, activeWorkspaceFileRoot,
     activityCenterOpen, activityItems, slidePanelOpen, agentPanelOpen, dialogs.settings,
     uiTheme, autoCaffeinate, keepAwakeActive, showShortcutHint,
-    handleToggleActivityCenter, handleOpenSettings, reportError,
+    closeActivityCenter, handleOpenSettings, reportError,
+    resolveAttentionSession, jumpToAttentionSession,
+    jumpToNextAttention, attentionShortcutLabel,
     updateActiveWorkspaceView, refreshRecordings, activePreviewUrl, openUrlInWorkspaceBrowser,
   ]);
 
@@ -10653,7 +11166,7 @@ export default function App() {
           <TerminalPane
             sessions={terminalPaneSessions}
             activeId={activeId}
-            activeProjectId={activeProjectId}
+            activeProjectId={active?.temporary ? active.projectId : activeProjectId}
             uiTheme={uiTheme}
             splitPane={splitPane}
             onSplitRatioChange={handleSplitRatioChange}
@@ -10662,6 +11175,10 @@ export default function App() {
             onCommandChange={onCommandChange}
             onSessionResize={onSessionResize}
             onSessionTransportError={onSessionTransportError}
+            onUserInput={handleTerminalUserInput}
+            onTerminalBell={handleTerminalBell}
+            onTerminalNotification={handleTerminalNotification}
+            onCommandFinished={handleCommandFinished}
             registry={registry}
             pendingData={pendingData}
             onRegistryChanged={handleTerminalRegistryChanged}
@@ -10673,16 +11190,7 @@ export default function App() {
           <div className="terminalOverlays" ref={terminalOverlayRef} />
         </div>
 
-        {activeWorkspaceView.codeEditorOpen &&
-        (
-          activeWorkspaceIsSsh
-            ? activeSshWorkspaceRoot
-            : activeWorkspaceView.codeEditorRootDir ??
-              activeWorkspaceView.fileExplorerRootDir ??
-              activeProject?.basePath ??
-              active?.cwd ??
-              ""
-        ) ? (
+        {activeWorkspaceView.codeEditorOpen && activeWorkspaceFileRoot ? (
           <>
             <div
               className="workspaceResize"
@@ -10703,15 +11211,7 @@ export default function App() {
                 provider={activeWorkspaceIsSsh ? "ssh" : "local"}
                 editorTheme={EDITOR_THEME_BY_UI_THEME[uiTheme]}
                 sshTarget={activeWorkspaceSshTarget}
-                rootDir={
-                  activeWorkspaceIsSsh
-                    ? activeSshWorkspaceRoot
-                    : activeWorkspaceView.codeEditorRootDir ??
-                      activeWorkspaceView.fileExplorerRootDir ??
-                      activeProject?.basePath ??
-                      active?.cwd ??
-                      ""
-                }
+                rootDir={activeWorkspaceFileRoot}
                 openFileRequest={activeWorkspaceView.openFileRequest}
                 openWorkspaceTabRequest={activeWorkspaceView.openWorkspaceTabRequest}
                 persistedState={activeWorkspaceView.codeEditorPersistedState}
@@ -10747,16 +11247,8 @@ export default function App() {
           </>
         ) : null}
 
-        {activeWorkspaceView.fileExplorerOpen &&
-        (
-          activeWorkspaceIsSsh
-            ? activeSshWorkspaceRoot
-            : activeWorkspaceView.fileExplorerRootDir ??
-              activeWorkspaceView.codeEditorRootDir ??
-              activeProject?.basePath ??
-              active?.cwd ??
-              ""
-        ) ? (
+        {activeWorkspaceView.fileExplorerOpen && (activeWorkspaceFileRoot ||
+          (activeWorkspaceIsSsh && activeWorkspaceSshTarget && activeSshRootError && !active?.worktreeUnavailable)) ? (
           <>
             <div
               className="workspaceResize"
@@ -10770,27 +11262,32 @@ export default function App() {
               provider={activeWorkspaceIsSsh ? "ssh" : "local"}
               sshTarget={activeWorkspaceSshTarget}
               sshConnectionState={activeWorkspaceIsSsh ? (active?.connectionState ?? "connected") : undefined}
-              rootDir={
-                activeWorkspaceIsSsh
-                  ? activeSshWorkspaceRoot
-                  : activeWorkspaceView.fileExplorerRootDir ??
-                    activeWorkspaceView.codeEditorRootDir ??
-                    activeProject?.basePath ??
-                    active?.cwd ??
-                    ""
-              }
+              temporary={Boolean(active?.temporary)}
+              projectFolder={activeWorkspaceIsSsh || active?.temporary ? null
+                : active?.worktree ? { path: active.worktree.path, label: "Worktree folder" }
+                : activeProject?.basePath ? { path: activeProject.basePath, label: "Project folder" } : null}
+              terminalPath={activeRootSessionUnavailable ? null
+                : !activeWorkspaceIsSsh ? (active?.cwd?.startsWith("/") ? active.cwd : null)
+                : activeIsSsh && activeRootConnectionState === "connected" ? active?.sshReportedCwd : null}
+              sshRootError={activeSshRootError}
+              onRetrySshRoot={retryActiveSshRoot}
+              onNavigateFolder={activeWorkspaceIsSsh && active?.worktree ? undefined : navigateFileTree}
+              rootDir={activeWorkspaceFileRoot}
               persistedState={activeWorkspaceView.fileExplorerPersistedState}
               activeFilePath={activeWorkspaceView.codeEditorActiveFilePath}
               onSelectFile={handleSelectWorkspaceFile}
               onOpenTerminalAtPath={handleOpenTerminalAtPath}
               onPersistState={(state) =>
-                updateWorkspaceViewForKey(activeWorkspaceKey, activeProjectId, (prev) => ({
-                  ...prev,
-                  fileExplorerPersistedState: state,
-                }))
+                updateWorkspaceViewForKey(activeWorkspaceKey, activeProjectId, (prev) => {
+                  if (!state.root) return prev;
+                  if (prev.fileExplorerRootDir && prev.fileExplorerRootDir !== state.root &&
+                      prev.fileExplorerRootDir.replace(/\/+$/, "") !== state.root) return prev;
+                  return { ...prev, fileExplorerPersistedState: state };
+                })
               }
               onPathRenamed={handleRenameWorkspacePath}
               onPathDeleted={handleDeleteWorkspacePath}
+              onPrefetchEditor={preloadCodeEditorPanel}
               onClose={() =>
                 updateWorkspaceViewForKey(activeWorkspaceKey, activeProjectId, (prev) => ({
                   ...prev,
@@ -10832,15 +11329,6 @@ export default function App() {
               <div className="fileExplorerList" role="tree">
                 {!activeWorkspaceSshTarget ? (
                   <div className="fileExplorerRow fileExplorerMeta">Missing SSH target.</div>
-                ) : activeSshRootError ? (
-                  <div className="fileExplorerRow fileExplorerMeta fileExplorerRootError" role="alert">
-                    <span className="fileExplorerRootErrorText" title={activeSshRootError}>
-                      Could not open remote files: {activeSshRootError}
-                    </span>
-                    <button type="button" className="btnSmall" onClick={retryActiveSshRoot}>
-                      Retry
-                    </button>
-                  </div>
                 ) : active && activeIsSsh && active.connectionState !== "connected" ? (
                   <div className="fileExplorerRow fileExplorerMeta">Waiting for the SSH connection…</div>
                 ) : (
@@ -10868,14 +11356,17 @@ export default function App() {
             >
               <LazyAgentPanel
                 onClose={() => setAgentPanelOpen(false)}
-                projectBasePath={activeProject?.basePath || homeDirRef.current || undefined}
+                projectBasePath={active?.temporary ? undefined : active?.worktree?.path || activeProject?.basePath || homeDirRef.current || undefined}
                 onCreateTerminalSession={async (command) => {
                   try {
-                    const cwd = activeProject?.basePath || homeDirRef.current || "";
+                    if (active?.temporary) throw new Error("Select a project terminal to launch an agent task.");
+                    if (active?.worktreeUnavailable) throw new Error("Reconnect this worktree first.");
+                    const cwd = active?.worktree?.path || activeProject?.basePath || homeDirRef.current || "";
                     const createdRaw = await createSession({
                       projectId: activeProjectId,
                       name: "Agent",
                       launchCommand: command,
+                      worktree: active?.worktree,
                       cwd,
                       envVars: envVarsForProjectId(activeProjectId, projects, environments),
                       shellChoice: shellChoiceForProject(activeProject),
@@ -10887,11 +11378,14 @@ export default function App() {
                   }
                 }}
                 onCreateTaskSession={async (command, name) => {
-                  const cwd = activeProject?.basePath || homeDirRef.current || "";
+                  if (active?.temporary) throw new Error("Select a project terminal to launch an agent task.");
+                  if (active?.worktreeUnavailable) throw new Error("Reconnect this worktree first.");
+                  const cwd = active?.worktree?.path || activeProject?.basePath || homeDirRef.current || "";
                   const createdRaw = await createSession({
                     projectId: activeProjectId,
                     name,
                     launchCommand: command,
+                    worktree: active?.worktree,
                     cwd,
                     envVars: envVarsForProjectId(activeProjectId, projects, environments),
                     shellChoice: shellChoiceForProject(activeProject),
@@ -10914,8 +11408,8 @@ export default function App() {
 	    terminalSearchSessions, handleTerminalRegistryChanged, handleSearchClose,
 	    activeWorkspaceView, activeWorkspaceKey,
 	    activeIsSsh, activeSshTarget, activeProject, active,
-	    activeWorkspaceIsSsh, activeWorkspaceSshTarget, activeSshWorkspaceRoot,
-	    activeSshRootError, retryActiveSshRoot,
+	    activeWorkspaceIsSsh, activeWorkspaceSshTarget, activeWorkspaceFileRoot,
+	    activeSshRootError, retryActiveSshRoot, navigateFileTree, activeRootSessionUnavailable, activeRootConnectionState,
 	    workspaceResizeMode, activeProjectId, agentPanelOpen, agentPanelWidth,
 	    uiTheme,
 	    onCwdChange, onCommandChange, onSessionResize, onSessionTransportError,
@@ -10953,13 +11447,13 @@ export default function App() {
                   Reconnect
                 </button>
               ) : null}
-              <button type="button" className="btnSmall sessionBannerBtn" onClick={() => void onClose(active.id)}>
+              <button type="button" className="btnSmall sessionBannerBtn" onClick={() => handleCloseSession(active.id)}>
                 Close session
               </button>
             </div>
           )}
 
-          {hydrated && !sessions.some((s) => s.projectId === activeProjectId) && (
+          {hydrated && !active?.temporary && !sessions.some((s) => s.projectId === activeProjectId) && (
             <WelcomePane
               projectTitle={activeProject?.title ?? null}
               isSshProject={isProjectSsh(activeProject)}
@@ -10995,8 +11489,8 @@ export default function App() {
             }
             canUseProjectBase={Boolean(activeProject?.basePath)}
             projectBasePath={activeProject?.basePath ?? null}
-            canUseCurrentTab={Boolean(active?.cwd)}
-            currentTabCwd={active?.cwd ?? null}
+            canUseCurrentTab={Boolean(active?.cwd && !active?.temporary)}
+            currentTabCwd={active?.temporary ? null : active?.cwd ?? null}
             onClose={() => setNewOpen(false)}
             onSubmit={onNewSubmit}
           />}
@@ -11011,18 +11505,18 @@ export default function App() {
               items.push({
                 id: "terminal",
                 group: "start",
-                title: `Terminal — ssh ${activeProject?.sshTarget ?? ""}`,
-                subtitle: "Connect to the project host",
-                glyph: "ssh",
+                title: "Project terminal",
+                subtitle: `${activeProject?.sshTarget} · ${activeProject?.sshRemotePath || "~"}`,
+                icon: "server",
                 onPick: () => handleNewTerminalForProject(pid),
               });
             } else {
               items.push({
                 id: "terminal",
                 group: "start",
-                title: `Terminal — ${shellChoiceLabel(shellChoiceForProject(activeProject), detectedShells)}`,
-                subtitle: activeProject?.basePath ?? undefined,
-                glyph: "❯",
+                title: "Project terminal",
+                subtitle: `${shellChoiceLabel(shellChoiceForProject(activeProject), detectedShells)} · ${activeProject?.basePath || "~"}`,
+                icon: "terminal",
                 onPick: () =>
                   void createTerminalWithShell(
                     pid,
@@ -11031,14 +11525,38 @@ export default function App() {
               });
               items.push({
                 id: "shell",
-                group: "start",
+                group: "more",
                 title: "Terminal with shell…",
                 subtitle: "Pick agsh, Nushell, or an installed shell",
                 glyph: "sh",
                 onPick: () => handleNewTerminalWithShellForProject(pid),
               });
             }
-            for (const preset of quickStarts.slice(0, 4)) {
+            const sshTarget = active ? activeSshTarget : activeProject?.sshTarget;
+            const destinations = temporaryDestinations({
+              home: homeDirRef.current,
+              localPath: activeIsSsh ? null : active?.cwd || active?.worktree?.path || activeProject?.basePath,
+              sshTarget,
+              sshReportedCwd: activeRootConnectionState === "connected" ? active?.sshReportedCwd : null,
+              sshRootDir: active?.sshRootDir,
+              projectTarget: activeProject?.sshTarget,
+              projectRemotePath: activeProject?.sshRemotePath,
+            });
+            destinations.forEach((destination, index) => {
+              const home = index === destinations.length - 1;
+              const host = destination.sshTarget;
+              items.push({
+                id: home ? "temporary-home" : "temporary-here",
+                group: "temporary",
+                title: host ? `SSH on ${host}` : !home ? "In this folder"
+                  : sshTarget ? (localDeviceLabel === "This Mac" ? "On this Mac" : "On this computer")
+                  : "In your home folder",
+                subtitle: home ? "~" : destination.path,
+                icon: host ? "server" : home ? (sshTarget ? "laptop" : "home") : "folder",
+                onPick: () => void openTemporaryTerminal(destination),
+              });
+            });
+            for (const preset of quickStarts.filter((p) => Boolean(getProcessEffectById(p.id))).slice(0, 4)) {
               items.push({
                 id: `agent-${preset.id}`,
                 group: "agents",
@@ -11052,6 +11570,14 @@ export default function App() {
                 },
               });
             }
+            if (!isSshProj) items.push({
+              id: "worktree",
+              group: "more",
+              title: "New in Git worktree…",
+              subtitle: "Create or attach an isolated local worktree",
+              glyph: "wt",
+              onPick: () => handleNewWorktreeForProject(pid),
+            });
             items.push({
               id: "ssh",
               group: "more",
@@ -11080,7 +11606,8 @@ export default function App() {
           })()}
 
           {dialogs.settings && (
-            <SettingsModal
+            <React.Suspense fallback={null}>
+            <LazySettingsModal
               themes={[
                 { id: "dawn", label: "Dawn" },
                 { id: "sepia", label: "Sepia" },
@@ -11114,10 +11641,12 @@ export default function App() {
               }}
               onClose={() => closeDialog("settings")}
             />
+            </React.Suspense>
           )}
 
           {shellPicker && (
-            <ShellPickerModal
+            <React.Suspense fallback={null}>
+            <LazyShellPickerModal
               projectTitle={
                 projects.find((p) => p.id === shellPicker.projectId)?.title ?? null
               }
@@ -11134,47 +11663,72 @@ export default function App() {
                 void createTerminalWithShell(pid, choice);
               }}
             />
+            </React.Suspense>
           )}
 
-          {sshManagerOpen && <SshManagerModal
-            hosts={sshHosts}
-            hostsLoading={sshHostsLoading}
-            hostsError={sshHostsError}
-            history={sshHistory}
-            onRefreshHosts={() => void refreshSshHosts()}
-            onCopyToClipboard={(text) => void handleCopySshCommand(text)}
-            onClose={() => setSshManagerOpen(false)}
-            onConnect={onSshConnect}
-            onHistoryConnect={onSshHistoryConnect}
-            onHistoryRemove={removeSshHistoryEntry}
-          />}
+          {sshManagerOpen && (
+            <React.Suspense fallback={null}>
+            <LazySshManagerModal
+              hosts={sshHosts}
+              hostsLoading={sshHostsLoading}
+              hostsError={sshHostsError}
+              history={sshHistory}
+              onRefreshHosts={() => void refreshSshHosts()}
+              onCopyToClipboard={(text) => void handleCopySshCommand(text)}
+              onClose={() => setSshManagerOpen(false)}
+              onConnect={onSshConnect}
+              onHistoryConnect={onSshHistoryConnect}
+              onHistoryRemove={removeSshHistoryEntry}
+            />
+            </React.Suspense>
+          )}
 
-          {persistentSessionsOpen && <PersistentSessionsModal
-            isOpen={persistentSessionsOpen}
-            loading={persistentSessionsLoading}
-            error={persistentSessionsError}
-            sessions={persistentSessionItems}
-            onClose={() => {
-              if (confirmKillPersistentBusy) return;
-              setPersistentSessionsOpen(false);
-              setPersistentSessionsError(null);
-            }}
-            onRefresh={() => void refreshPersistentSessions()}
-            onAttach={(persistId) => void attachPersistentSession(persistId)}
-            onRequestKill={(persistId) => setConfirmKillPersistentId(persistId)}
-          />}
+          {persistentSessionsOpen && (
+            <React.Suspense fallback={null}>
+            <LazyPersistentSessionsModal
+              isOpen={persistentSessionsOpen}
+              loading={persistentSessionsLoading}
+              error={persistentSessionsError}
+              sessions={persistentSessionItems}
+              onClose={() => {
+                if (confirmKillPersistentBusy) return;
+                setPersistentSessionsOpen(false);
+                setPersistentSessionsError(null);
+              }}
+              onRefresh={() => void refreshPersistentSessions()}
+              onAttach={(persistId) => void attachPersistentSession(persistId)}
+              onRequestKill={(persistId) => setConfirmKillPersistentId(persistId)}
+            />
+            </React.Suspense>
+          )}
 
-          {agentShortcutsOpen && <AgentShortcutsModal
-            isOpen={agentShortcutsOpen}
-            agentShortcuts={agentShortcuts}
-            onClose={() => setAgentShortcutsOpen(false)}
-            onMoveUp={(id) => moveAgentShortcut(id, -1)}
-            onMoveDown={(id) => moveAgentShortcut(id, 1)}
-            onRemove={removeAgentShortcut}
-            onAdd={addAgentShortcut}
-            onResetDefaults={() =>
-              setAgentShortcutIds(cleanAgentShortcutIds(DEFAULT_AGENT_SHORTCUT_IDS))
-            }
+          {agentShortcutsOpen && (
+            <React.Suspense fallback={null}>
+            <LazyAgentShortcutsModal
+              isOpen={agentShortcutsOpen}
+              agentShortcuts={agentShortcuts}
+              onClose={() => setAgentShortcutsOpen(false)}
+              onMoveUp={(id) => moveAgentShortcut(id, -1)}
+              onMoveDown={(id) => moveAgentShortcut(id, 1)}
+              onRemove={removeAgentShortcut}
+              onAdd={addAgentShortcut}
+              onResetDefaults={() =>
+                setAgentShortcutIds(cleanAgentShortcutIds(DEFAULT_AGENT_SHORTCUT_IDS))
+              }
+            />
+            </React.Suspense>
+          )}
+
+          {temporaryClose && <ConfirmActionModal
+            isOpen
+            className="temporaryClose"
+            title={temporaryClose.ssh ? "Close temporary SSH terminal?" : "Close temporary terminal?"}
+            message={temporaryClose.message}
+            cancelLabel="Keep open"
+            confirmLabel="Close terminal"
+            confirmDanger
+            onClose={() => setTemporaryClose(null)}
+            onConfirm={() => onClose(temporaryClose.id)}
           />}
 
           {confirmKillPersistentId && <ConfirmActionModal
@@ -11196,6 +11750,24 @@ export default function App() {
             }}
             onConfirm={() => void confirmKillPersistentSession()}
           />}
+
+          {worktreeModalProjectId && (() => {
+            const wtProject = projects.find((p) => p.id === worktreeModalProjectId) ?? null;
+            if (!wtProject || isProjectSsh(wtProject)) return null;
+            const wtRoot = wtProject.basePath || homeDirRef.current || "";
+            if (!wtRoot) return null;
+            return (
+              <React.Suspense fallback={null}>
+                <LazyWorktreeModal
+                  projectTitle={wtProject.title}
+                  rootPath={wtRoot}
+                  launchTargets={worktreeLaunchTargets}
+                  onClose={() => setWorktreeModalProjectId(null)}
+                  onLaunch={(result) => void handleLaunchWorktreeSession(wtProject.id, result)}
+                />
+              </React.Suspense>
+            );
+          })()}
 
           {projectOpen && <ProjectModal
             ref={projectModalRef}
@@ -11222,8 +11794,8 @@ export default function App() {
               sshPathPickerTargetRef.current = target;
               openPathPicker("ssh-remote", currentPath || null);
             }}
-            canUseCurrentTab={Boolean(active?.cwd)}
-            currentTabCwd={active?.cwd ?? null}
+            canUseCurrentTab={Boolean(active?.cwd && !active?.temporary)}
+            currentTabCwd={active?.temporary ? null : active?.cwd ?? null}
             canUseHome={Boolean(homeDirRef.current)}
             homeDir={homeDirRef.current}
             environments={environments}
@@ -11373,7 +11945,7 @@ export default function App() {
                 )}
 
                 <div className="hint" style={{ marginTop: 0 }}>
-                  Agents UI stores environment configs and recording inputs on disk. Choose whether to encrypt them on this Mac.
+                  Choose whether to encrypt environments, asset templates and new recording inputs on this Mac. Existing recordings keep their original encryption setting.
                 </div>
 
                 <div className="formRow">
@@ -11389,7 +11961,7 @@ export default function App() {
                     Encrypt with macOS Keychain (recommended)
                   </label>
                   <div className="hint" style={{ marginTop: 0 }}>
-                    Stores a master key in macOS Keychain; you may see 1–2 system prompts when enabling for the first time.
+                    macOS Keychain stores the master key. You may see one or two prompts the first time.
                   </div>
 
                   <label className="checkRow" style={{ marginTop: 10 }}>
@@ -11403,14 +11975,14 @@ export default function App() {
                     Store unencrypted (no Keychain prompts)
                   </label>
                   <div className="hint" style={{ marginTop: 0 }}>
-                    Environments and recordings are stored in plaintext in the app data directory. Anyone with access to your account can read them.
+                    Anyone with access to your account can read plaintext environments, asset templates and new recording inputs.
                   </div>
                 </div>
 
                 {secureStorageSettingsMode !== "keychain" &&
-                  environments.some((e) => (e.content ?? "").trimStart().startsWith("enc:v1:")) && (
+                  (environments.some(hasLockedContent) || assets.some(hasLockedContent)) && (
                     <div className="pathPickerError" role="alert">
-                      Some environments are currently encrypted and will remain locked until Keychain encryption is enabled.
+                      Unlock saved environments and assets in Activity before changing storage.
                     </div>
                   )}
 
@@ -11727,7 +12299,7 @@ export default function App() {
                       .sort((a, b) => b.createdAt - a.createdAt)
                       .map((env) => {
                         const when = env.createdAt ? new Date(env.createdAt).toLocaleString() : null;
-                        const locked = Boolean((env.content ?? "").trimStart().startsWith("enc:v1:"));
+                        const locked = hasLockedContent(env);
                         const count = locked ? null : Object.keys(parseEnvContentToVars(env.content)).length;
                         return (
                           <div key={env.id} className="recordingItem">
@@ -12108,6 +12680,28 @@ export default function App() {
                   <button
                     type="button"
                     className="btn"
+                    onClick={() => setReplayIndex(0)}
+                    disabled={replayLoading || Boolean(replayError) || replayIndex === 0}
+                    title="Reset replay back to step 1"
+                  >
+                    Reset
+                  </button>
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => setReplayIndex((i) => Math.min(i + 1, replaySteps.length))}
+                    disabled={
+                      replayLoading ||
+                      Boolean(replayError) ||
+                      replayIndex >= replaySteps.length
+                    }
+                    title="Skip the current step without sending it"
+                  >
+                    Skip step
+                  </button>
+                  <button
+                    type="button"
+                    className="btn"
                     onClick={() => void sendNextReplayStep()}
                     disabled={
                       replayLoading ||
@@ -12123,7 +12717,7 @@ export default function App() {
           )}
 
           {/* Slide Panel */}
-          {slidePanelOpen && <SlidePanel
+          {slidePanelOpen && <React.Suspense fallback={null}><LazySlidePanel
             isOpen={slidePanelOpen}
             onClose={() => setSlidePanelOpen(false)}
             activeTab={slidePanelTab}
@@ -12314,7 +12908,7 @@ export default function App() {
 
                 {/* Recording Actions */}
                 <div className="panelFooter">
-                  {active && (
+                  {active && !active.temporary && (
                     <button
                       className={`panelFooterBtn ${active.recordingActive ? "panelFooterBtnDanger" : ""}`}
                       onClick={() =>
@@ -12478,123 +13072,29 @@ export default function App() {
                 </div>
               </>
             )}
-          </SlidePanel>}
+          </LazySlidePanel></React.Suspense>}
         </div>
 
-        {/* One bottom bar: session tabs (left, scrollable) + status (right). */}
         <div className="bottomBar">
-            {(() => {
-              // Session tab strip: the active project's sessions in the same
-              // order as the sidebar — a real tab strip, not a recency list.
-              // Tabs drag-reorder via the same handler the sidebar uses.
-              const tabSessions = sortProjectSessionsForSidebar(sessions, activeProjectId).filter(
-                (s) => !s.closing,
-              );
-              if (tabSessions.length === 0) return null;
-              return (
-                <div className="historyBar" role="tablist" aria-label="Sessions">
-                  {tabSessions.map((s) => {
-                    const sid = s.id;
-                    const isActive = sid === activeId;
-                    const isSsh = isSshCommandLine(s.launchCommand ?? s.restoreCommand ?? null);
-                    const isPersistent = Boolean(s.persistent);
-                    const isSshType = isSsh && !isPersistent;
-                    const isDefaultType = !isPersistent && !isSshType;
-                    const tabEffect =
-                      getProcessEffectById(s.effectId) ??
-                      detectProcessEffect({
-                        command:
-                          s.launchCommand ??
-                          (s.restoreCommand?.trim() ? s.restoreCommand.trim() : null) ??
-                          null,
-                        name: s.name,
-                      });
-                    return (
-                      <div
-                        key={sid}
-                        role="tab"
-                        aria-selected={isActive}
-                        className={`historyTab ${isActive ? "historyTabActive" : ""} ${
-                          isSshType ? "sessionItemSsh" : ""
-                        } ${isPersistent ? "sessionItemPersistent" : ""} ${
-                          isDefaultType ? "sessionItemDefault" : ""
-                        } ${s.color ? "sessionItemColored" : ""} ${
-                          s.exited ? "sessionItemExited" : ""
-                        } ${
-                          tabDrop?.id === sid
-                            ? tabDrop.position === "before"
-                              ? "historyTabDropBefore"
-                              : "historyTabDropAfter"
-                            : ""
-                        }`}
-                        style={s.color ? { "--tab-color": s.color } as React.CSSProperties : undefined}
-                        onClick={() => selectSessionById(sid)}
-                        onAuxClick={(e) => {
-                          if (e.button === 1) {
-                            e.preventDefault();
-                            void onClose(sid);
-                          }
-                        }}
-                        draggable
-                        onDragStart={(e) => {
-                          e.dataTransfer.setData("text/x-session-id", sid);
-                          e.dataTransfer.effectAllowed = "move";
-                        }}
-                        onDragOver={(e) => {
-                          if (!e.dataTransfer.types.includes("text/x-session-id")) return;
-                          e.preventDefault();
-                          e.dataTransfer.dropEffect = "move";
-                          const r = e.currentTarget.getBoundingClientRect();
-                          const position = e.clientX < r.left + r.width / 2 ? "before" : "after";
-                          setTabDrop((prev) =>
-                            prev?.id === sid && prev.position === position ? prev : { id: sid, position },
-                          );
-                        }}
-                        onDragLeave={() => setTabDrop((prev) => (prev?.id === sid ? null : prev))}
-                        onDrop={(e) => {
-                          const sourceId = e.dataTransfer.getData("text/x-session-id");
-                          setTabDrop(null);
-                          if (!sourceId || sourceId === sid) return;
-                          e.preventDefault();
-                          const r = e.currentTarget.getBoundingClientRect();
-                          const position = e.clientX < r.left + r.width / 2 ? "before" : "after";
-                          handleReorderSession(sourceId, sid, position);
-                        }}
-                        onDragEnd={() => setTabDrop(null)}
-                        title={s.cwd ?? s.name}
-                      >
-                        {s.symbol ? (
-                          <TabSymbolIcon symbol={s.symbol} />
-                        ) : tabEffect?.iconSrc ? (
-                          <span className={`agentBadge historyAgentBadge chip-${tabEffect.id}`} title={tabEffect.label}>
-                            <img className="agentIcon" src={tabEffect.iconSrc} alt={tabEffect.label} />
-                          </span>
-                        ) : null}
-                        <span className="historyTabName">{s.name}</span>
-                        <button
-                          className="historyTabClose"
-                          title="Close session"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            void onClose(sid);
-                          }}
-                        >
-                          ×
-                        </button>
-                      </div>
-                    );
-                  })}
-                </div>
-              );
-            })()}
+          <RecentSessionBar
+            ref={recentBarRef}
+            sessions={recentSessions}
+            history={recentSessionKeys}
+            activeId={activeId}
+            projects={projects}
+            projectWorkspace={projectWorkspace}
+            workspaces={workspaces}
+            onSelect={selectSessionById}
+            onDismiss={dismissRecentTab}
+          />
           <StatusBar
             shellLabel={
               active && !active.launchCommand && !activeIsSsh && !active.exited
-                ? shellChoiceLabel(active.shellChoice ?? shellChoiceForProject(activeProject), detectedShells)
+                ? shellChoiceLabel(active.shellChoice ?? (active.temporary ? appDefaultShell : shellChoiceForProject(activeProject)), detectedShells)
                 : null
             }
-            onShellClick={() => handleNewTerminalWithShellForProject(activeProjectId)}
-            cwd={active?.cwd ? shortenPathSmart(active.cwd, 44) : null}
+            onShellClick={active?.temporary ? handleOpenNewSessionFlow : () => handleNewTerminalWithShellForProject(activeProjectId)}
+            cwd={active?.temporary ? shortenPathSmart(temporaryPath(active, homeDirRef.current), 44) : active?.cwd ? shortenPathSmart(active.cwd, 44) : null}
             sshTarget={activeIsSsh ? activeSshTarget : null}
             connectionState={active?.connectionState ?? null}
             recordingActive={Boolean(active?.recordingActive)}
@@ -12607,125 +13107,65 @@ export default function App() {
       </main>
 
       {/* Command Palette */}
-      {commandPaletteOpen && <CommandPalette
-        isOpen={commandPaletteOpen}
-        onClose={() => setCommandPaletteOpen(false)}
-        prompts={prompts}
-        recordings={recordings}
-        sessions={sessions}
-        projects={projects}
-        activeSessionId={activeId}
-        activeProjectId={activeProjectId}
-        quickStarts={quickStarts}
-        onQuickStart={(preset) => void quickStart(preset)}
-        onSendPrompt={(prompt, mode) => void sendPromptFromCommandPalette(prompt, mode)}
-        onEditPrompt={openPromptEditor}
-        onOpenRecording={(id, mode) => void openReplay(id, mode)}
-        onSwitchSession={(sessionId) => {
-          const s = sessions.find(x => x.id === sessionId);
-          if (s && s.projectId !== activeProjectId) {
-            setActiveProjectId(s.projectId);
-          }
-          setActiveId(sessionId);
-        }}
-        onSelectProject={setActiveProjectId}
-        onNewSession={handleOpenNewSessionFlow}
-        getTerminalText={getTerminalText}
-        onOpenSshManager={() => {
-          setProjectOpen(false);
-          setNewOpen(false);
-          setSshManagerOpen(true);
-        }}
-        onNewPrompt={() => openPromptEditor()}
-        onStartRecording={() => activeId && openRecordPrompt(activeId)}
-        onStopRecording={() => activeId && void stopRecording(activeId)}
-        onOpenSecureStorageSettings={openSecureStorageSettings}
-        isRecording={Boolean(active?.recordingActive)}
-        onOpenPromptsPanel={() => {
-          setSlidePanelTab("prompts");
-          setSlidePanelOpen(true);
-        }}
-        onOpenRecordingsPanel={() => {
-          void refreshRecordings();
-          setSlidePanelTab("recordings");
-          setSlidePanelOpen(true);
-        }}
-        extraActions={[
-          {
-            id: "settings",
-            title: "Open Settings",
-            subtitle: "Theme, default shell, power, keyboard, storage",
-            run: handleOpenSettings,
-          },
-          {
-            id: "shortcuts",
-            title: "Keyboard Shortcuts",
-            shortcut: "/",
-            run: () => openDialog("shortcuts"),
-          },
-          {
-            id: "terminal-with-shell",
-            title: "Terminal with Shell…",
-            subtitle: "Pick agsh, Nushell, or an installed shell for a one-off terminal",
-            icon: "plus",
-            run: () => handleNewTerminalWithShellForProject(activeProjectId),
-          },
-          {
-            id: "new-project",
-            title: "New Project",
-            icon: "plus",
-            run: openNewProject,
-          },
-          {
-            id: "persistent-terminals",
-            title: "Persistent Terminals",
-            run: handleOpenPersistentSessions,
-          },
-          {
-            id: "agent-shortcuts",
-            title: "Agent Shortcuts…",
-            run: () => setAgentShortcutsOpen(true),
-          },
-          {
-            id: "check-updates",
-            title: "Check for Updates",
-            run: () => {
-              setUpdatesOpen(true);
-              void checkForUpdates();
-            },
-          },
-          {
-            id: "toggle-agent-panel",
-            title: "Toggle Agent Panel",
-            shortcut: "Shift+G",
-            icon: "panel",
-            run: () => setAgentPanelOpen((prev) => !prev),
-          },
-          {
-            id: "session-timeline",
-            title: "Session Timeline",
-            subtitle: "Commands run in the active terminal, with exit status and duration",
-            shortcut: "Shift+E",
-            icon: "panel",
-            run: () => {
-              setSlidePanelTab("timeline");
-              setSlidePanelOpen(true);
-            },
-          },
-        ]}
-        onOpenAssetsPanel={() => {
-          setSlidePanelTab("assets");
-          setSlidePanelOpen(true);
-        }}
-      />}
-      <WorkspaceFileSearch
-        isOpen={workspaceFileSearchOpen}
-        provider={activeWorkspaceIsSsh ? "ssh" : "local"}
-        rootDir={activeWorkspaceFileRoot}
-        sshTarget={activeWorkspaceSshTarget}
-        onOpenFile={(path) => handleSelectWorkspaceFile(path, "auto")}
-        onClose={() => setWorkspaceFileSearchOpen(false)}
-      />
+      {commandPaletteOpen && (
+        <React.Suspense fallback={null}>
+        <LazyCommandPalette
+          isOpen={commandPaletteOpen}
+          onClose={() => setCommandPaletteOpen(false)}
+          prompts={prompts}
+          recordings={recordings}
+          sessions={sessions}
+          projects={projects}
+          activeSessionId={activeId}
+          activeProjectId={activeProjectId}
+          quickStarts={quickStarts}
+          onQuickStart={(preset) => void quickStart(preset)}
+          onSendPrompt={(prompt, mode) => void sendPromptFromCommandPalette(prompt, mode)}
+          onEditPrompt={openPromptEditor}
+          onOpenRecording={(id, mode) => void openReplay(id, mode)}
+          onSwitchSession={selectSessionById}
+          onSelectProject={selectProject}
+          onNewSession={handleOpenNewSessionFlow}
+          getTerminalText={getTerminalText}
+          onOpenSshManager={() => {
+            setProjectOpen(false);
+            setNewOpen(false);
+            setSshManagerOpen(true);
+          }}
+          onNewPrompt={() => openPromptEditor()}
+          onStartRecording={() => activeId && openRecordPrompt(activeId)}
+          onStopRecording={() => activeId && void stopRecording(activeId)}
+          onOpenSecureStorageSettings={openSecureStorageSettings}
+          isRecording={Boolean(active?.recordingActive)}
+          onOpenPromptsPanel={() => {
+            setSlidePanelTab("prompts");
+            setSlidePanelOpen(true);
+          }}
+          onOpenRecordingsPanel={() => {
+            void refreshRecordings();
+            setSlidePanelTab("recordings");
+            setSlidePanelOpen(true);
+          }}
+          extraActions={commandPaletteExtraActions}
+          onOpenAssetsPanel={() => {
+            setSlidePanelTab("assets");
+            setSlidePanelOpen(true);
+          }}
+        />
+        </React.Suspense>
+      )}
+      {workspaceFileSearchOpen && (
+        <React.Suspense fallback={null}>
+        <LazyWorkspaceFileSearch
+          isOpen={workspaceFileSearchOpen}
+          provider={activeWorkspaceIsSsh ? "ssh" : "local"}
+          rootDir={activeWorkspaceFileRoot}
+          sshTarget={activeWorkspaceSshTarget}
+          onOpenFile={(path) => handleSelectWorkspaceFile(path, "auto")}
+          onClose={() => setWorkspaceFileSearchOpen(false)}
+        />
+        </React.Suspense>
+      )}
       <ToastHost />
     </div>
   );

@@ -534,29 +534,32 @@ export function SshManagerModal({
           </div>
           <div className="sshHistoryList">
             {history.map((entry, i) => (
-              <button
+              <div
                 key={`${entry.host}-${entry.connectedAt}`}
-                type="button"
                 className="sshHistoryItem"
-                onClick={() => onHistoryConnect(entry)}
                 title={entry.command}
               >
-                <div className="sshHistoryItemMain">
+                <button
+                  type="button"
+                  className="sshHistoryItemMain"
+                  style={{ background: "none", border: 0, padding: 0, textAlign: "left", color: "inherit", font: "inherit", cursor: "pointer", flex: 1, minWidth: 0 }}
+                  onClick={() => onHistoryConnect(entry)}
+                >
                   <div className="sshHostAlias">{entry.host}</div>
                   <div className="sshHostMeta">
                     {entry.persistent ? "persistent • " : ""}{formatTimeAgo(entry.connectedAt)}
                   </div>
-                </div>
+                </button>
                 <button
                   type="button"
                   className="sshHistoryRemove"
-                  onClick={(e) => { e.stopPropagation(); onHistoryRemove(i); }}
+                  onClick={() => onHistoryRemove(i)}
                   title="Remove from history"
-                  aria-label="Remove from history"
+                  aria-label={`Remove ${entry.host} from history`}
                 >
                   ×
                 </button>
-              </button>
+              </div>
             ))}
           </div>
         </div>

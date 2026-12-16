@@ -45,6 +45,10 @@ type TerminalPaneProps = {
   onCommandChange: (id: string, commandLine: string, source?: "osc" | "osc133" | "input") => void;
   onSessionResize: (id: string, size: { cols: number; rows: number }) => void;
   onSessionTransportError: (id: string, operation: "write" | "resize", errorMessage: string) => void;
+  onUserInput?: (id: string) => void;
+  onTerminalBell?: (id: string) => void;
+  onTerminalNotification?: (id: string, message: string) => void;
+  onCommandFinished?: (id: string, exitCode: number, durationMs: number | null, command: string | null) => void;
   registry: React.MutableRefObject<TerminalRegistry>;
   pendingData: React.MutableRefObject<PendingDataBuffer>;
   onRegistryChanged: () => void;
@@ -66,6 +70,10 @@ function TerminalPaneImpl({
   onCommandChange,
   onSessionResize,
   onSessionTransportError,
+  onUserInput,
+  onTerminalBell,
+  onTerminalNotification,
+  onCommandFinished,
   registry,
   pendingData,
   onRegistryChanged,
@@ -142,34 +150,65 @@ function TerminalPaneImpl({
     }
   }, [isSplit, onSearchClose, searchOpenSessions, secondaryVisibleId, visibleId]);
 
-  // Divider drag handler
+  const dragCleanupRef = React.useRef<(() => void) | null>(null);
+
+  React.useEffect(() => {
+    return () => {
+      dragCleanupRef.current?.();
+      dragCleanupRef.current = null;
+    };
+  }, []);
+
+  // Divider drag handler: updates CSS custom properties directly on the pane
+  // during drag for 60-120fps resizing with zero React re-renders or
+  // localStorage writes, then commits once on mouseup.
   const handleDividerDrag = React.useCallback(
     (e: React.MouseEvent) => {
       if (!splitPane || !paneRef.current) return;
       e.preventDefault();
+      dragCleanupRef.current?.();
       const pane = paneRef.current;
-      const startPos = splitPane.direction === "vertical" ? e.clientX : e.clientY;
+      const isVert = splitPane.direction === "vertical";
+      const startPos = isVert ? e.clientX : e.clientY;
       const startRatio = splitPane.ratio;
       const rect = pane.getBoundingClientRect();
-      const totalSize = splitPane.direction === "vertical" ? rect.width : rect.height;
+      const totalSize = isVert ? rect.width : rect.height;
+      if (totalSize <= 0) return;
+
+      let latestRatio = startRatio;
+      let cleanedUp = false;
 
       const onMove = (ev: MouseEvent) => {
-        const currentPos = splitPane.direction === "vertical" ? ev.clientX : ev.clientY;
+        const currentPos = isVert ? ev.clientX : ev.clientY;
         const delta = currentPos - startPos;
-        const newRatio = startRatio + delta / totalSize;
-        onSplitRatioChange(newRatio);
+        latestRatio = Math.max(0.15, Math.min(0.85, startRatio + delta / totalSize));
+        const nextPct = latestRatio * 100;
+        pane.style.setProperty("--split-pct", `${nextPct}%`);
+        pane.style.setProperty("--split-inv-pct", `${100 - nextPct}%`);
       };
 
-      const onUp = () => {
+      const cleanup = (commit: boolean) => {
+        if (cleanedUp) return;
+        cleanedUp = true;
+        if (dragCleanupRef.current === cleanupWithoutCommit) {
+          dragCleanupRef.current = null;
+        }
         document.removeEventListener("mousemove", onMove);
         document.removeEventListener("mouseup", onUp);
         document.body.style.cursor = "";
         document.body.style.userSelect = "";
+        if (commit && latestRatio !== startRatio) {
+          onSplitRatioChange(latestRatio);
+        }
       };
 
+      const cleanupWithoutCommit = () => cleanup(false);
+      const onUp = () => cleanup(true);
+
+      dragCleanupRef.current = cleanupWithoutCommit;
       document.addEventListener("mousemove", onMove);
       document.addEventListener("mouseup", onUp);
-      document.body.style.cursor = splitPane.direction === "vertical" ? "ew-resize" : "ns-resize";
+      document.body.style.cursor = isVert ? "ew-resize" : "ns-resize";
       document.body.style.userSelect = "none";
     },
     [splitPane, onSplitRatioChange],
@@ -179,25 +218,32 @@ function TerminalPaneImpl({
   const ratio = splitPane?.ratio ?? 0.5;
   const pct = ratio * 100;
 
+  const paneStyle: React.CSSProperties | undefined = isSplit
+    ? ({
+        "--split-pct": `${pct}%`,
+        "--split-inv-pct": `${100 - pct}%`,
+      } as React.CSSProperties)
+    : undefined;
+
   // Compute inline styles for split containers — must set ALL four inset
   // properties explicitly so they override the stylesheet `inset: 0` shorthand
   // (WebKit doesn't let inline longhands override stylesheet shorthands reliably).
   const primaryStyle: React.CSSProperties | undefined = isSplit
     ? isVertical
-      ? { top: 0, right: `calc(${100 - pct}% + 4px)`, bottom: 0, left: 0, paddingTop: SPLIT_HEADER_HEIGHT }
-      : { top: 0, right: 0, bottom: `calc(${100 - pct}% + 4px)`, left: 0, paddingTop: SPLIT_HEADER_HEIGHT }
+      ? { top: 0, right: "calc(var(--split-inv-pct) + 4px)", bottom: 0, left: 0, paddingTop: SPLIT_HEADER_HEIGHT }
+      : { top: 0, right: 0, bottom: "calc(var(--split-inv-pct) + 4px)", left: 0, paddingTop: SPLIT_HEADER_HEIGHT }
     : undefined;
 
   const secondaryStyle: React.CSSProperties | undefined = isSplit
     ? isVertical
-      ? { top: 0, right: 0, bottom: 0, left: `calc(${pct}% + 4px)`, paddingTop: SPLIT_HEADER_HEIGHT }
-      : { top: `calc(${pct}% + 4px)`, right: 0, bottom: 0, left: 0, paddingTop: SPLIT_HEADER_HEIGHT }
+      ? { top: 0, right: 0, bottom: 0, left: "calc(var(--split-pct) + 4px)", paddingTop: SPLIT_HEADER_HEIGHT }
+      : { top: "calc(var(--split-pct) + 4px)", right: 0, bottom: 0, left: 0, paddingTop: SPLIT_HEADER_HEIGHT }
     : undefined;
 
   const dividerStyle: React.CSSProperties | undefined = isSplit
     ? isVertical
-      ? { position: "absolute", top: 0, bottom: 0, left: `${pct}%`, width: 8, cursor: "ew-resize", zIndex: 10, transform: "translateX(-50%)" }
-      : { position: "absolute", left: 0, right: 0, top: `${pct}%`, height: 8, cursor: "ns-resize", zIndex: 10, transform: "translateY(-50%)" }
+      ? { position: "absolute", top: 0, bottom: 0, left: "var(--split-pct)", width: 8, cursor: "ew-resize", zIndex: 10, transform: "translateX(-50%)" }
+      : { position: "absolute", left: 0, right: 0, top: "var(--split-pct)", height: 8, cursor: "ns-resize", zIndex: 10, transform: "translateY(-50%)" }
     : undefined;
 
   return (
@@ -205,6 +251,7 @@ function TerminalPaneImpl({
       className={`terminalPane${isSplit ? " terminalPaneSplit" : ""}`}
       aria-label="Terminal"
       ref={paneRef}
+      style={paneStyle}
     >
       {sessions.map((session) => {
         const isPrimary = session.id === visibleId;
@@ -265,6 +312,10 @@ function TerminalPaneImpl({
               onCommandChange={onCommandChange}
               onResize={onSessionResize}
               onTransportError={onSessionTransportError}
+              onUserInput={onUserInput}
+              onBell={onTerminalBell}
+              onTerminalNotification={onTerminalNotification}
+              onCommandFinished={onCommandFinished}
               registry={registry}
               pendingData={pendingData}
               onRegistryChanged={onRegistryChanged}

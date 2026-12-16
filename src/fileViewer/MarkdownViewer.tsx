@@ -5,6 +5,7 @@ import { readAllText } from "./readText";
 import type { ReadRangeFn } from "./useChunkCache";
 
 const MAX_MARKDOWN_BYTES = 8 * 1024 * 1024;
+const MARKDOWN_REMARK_PLUGINS = [remarkGfm];
 
 type MarkdownHeading = {
   level: number;
@@ -54,6 +55,10 @@ export default function MarkdownViewer({
   const [error, setError] = React.useState<string | null>(null);
   const bodyRef = React.useRef<HTMLDivElement | null>(null);
   const headings = React.useMemo(() => (text == null ? [] : markdownHeadings(text)), [text]);
+  const renderedMarkdown = React.useMemo(
+    () => (text == null ? null : <Markdown remarkPlugins={MARKDOWN_REMARK_PLUGINS}>{text}</Markdown>),
+    [text],
+  );
 
   React.useEffect(() => {
     let cancelled = false;
@@ -144,7 +149,7 @@ export default function MarkdownViewer({
           </nav>
         ) : null}
         <div className="markdownViewerBody" ref={bodyRef}>
-          <Markdown remarkPlugins={[remarkGfm]}>{text}</Markdown>
+          {renderedMarkdown}
         </div>
       </div>
     </div>

@@ -594,6 +594,42 @@ fn tool_to_method(name: &str) -> Option<&'static str> {
 
 // ── Map tool args to API params ──
 
+/// Unescape common terminal escape sequences that arrive as literal
+/// backslash-letter pairs from MCP tool callers (e.g. `\r` → CR, `\n` → LF).
+fn unescape_terminal_sequences(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('r') => out.push('\r'),
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some('\\') => out.push('\\'),
+                Some('x') => {
+                    // Handle \x1b style hex escapes (e.g. for ESC)
+                    let h: String = chars.by_ref().take(2).collect();
+                    if let Ok(byte) = u8::from_str_radix(&h, 16) {
+                        out.push(byte as char);
+                    } else {
+                        out.push('\\');
+                        out.push('x');
+                        out.push_str(&h);
+                    }
+                }
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 fn map_params(name: &str, args: &Value) -> Value {
     match name {
         "list_sessions" => json!({ "projectId": args.get("projectId") }),
@@ -607,7 +643,10 @@ fn map_params(name: &str, args: &Value) -> Value {
         },
         "close_session" => json!({ "id": args.get("sessionId") }),
         "rename_session" => json!({ "id": args.get("sessionId"), "name": args.get("name") }),
-        "write_to_session" => json!({ "id": args.get("sessionId"), "data": args.get("data") }),
+        "write_to_session" => json!({
+            "id": args.get("sessionId"),
+            "data": args.get("data").and_then(Value::as_str).map(unescape_terminal_sequences),
+        }),
         "send_command" => json!({}), // handled as special case in call_tool
         "activate_session" => json!({ "id": args.get("sessionId") }),
         "list_projects" => json!({}),
@@ -761,11 +800,13 @@ pub async fn call_tool(
             let timeout_ms = args.get("timeout")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(5000);
-            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+            let deadline = compute_wait_deadline(timeout_ms);
 
             loop {
                 let notify = session_notifier(output_waiters, &session_id).await;
                 let notified = notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
                 {
                     let bufs = buffers.lock().await;
                     if let Some(buf) = bufs.get(&session_id) {
@@ -832,11 +873,13 @@ pub async fn call_tool(
             let timeout_ms = args.get("timeout")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(30000);
-            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+            let deadline = compute_wait_deadline(timeout_ms);
 
             loop {
                 let notify = session_notifier(completion_waiters, &session_id).await;
                 let notified = notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
                 {
                     let bufs = completion_buffers.lock().await;
                     if let Some(completions) = bufs.get(&session_id) {
@@ -891,7 +934,7 @@ pub async fn call_tool(
             let timeout_ms = args.get("timeout")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(30000);
-            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+            let deadline = compute_wait_deadline(timeout_ms);
 
             // Drain any stale notifications for this session before waiting
             {
@@ -904,6 +947,8 @@ pub async fn call_tool(
             loop {
                 let notify = session_notifier(idle_waiters, &session_id).await;
                 let notified = notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
                 {
                     let mut notifs = idle_notifications.lock().await;
                     if let Some(entries) = notifs.get_mut(&session_id) {
@@ -1007,4 +1052,53 @@ fn mcp_capture_failure_result(message: &str) -> Value {
         }))
         .unwrap_or_default(),
     )
+}
+
+const MAX_MCP_WAIT_TIMEOUT_MS: u64 = 600_000;
+
+fn compute_wait_deadline(timeout_ms: u64) -> std::time::Instant {
+    let clamped_ms = timeout_ms.min(MAX_MCP_WAIT_TIMEOUT_MS);
+    let now = std::time::Instant::now();
+    now.checked_add(std::time::Duration::from_millis(clamped_ms))
+        .unwrap_or(now)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{compute_wait_deadline, MAX_MCP_WAIT_TIMEOUT_MS};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+    use tokio::sync::Notify;
+
+    #[test]
+    fn raw_mcp_terminal_tool_preserves_control_key_shorthand() {
+        let params = super::map_params("write_to_session", &serde_json::json!({
+            "sessionId": "s1", "data": r"echo α\r\t\x1b"
+        }));
+        assert_eq!(params["data"], "echo α\r\t\x1b");
+        assert_eq!(params["id"], "s1");
+    }
+
+    #[test]
+    fn compute_wait_deadline_clamps_huge_timeout_without_panicking() {
+        let before = Instant::now();
+        let deadline = compute_wait_deadline(u64::MAX);
+        let delta = deadline.saturating_duration_since(before);
+        assert!(delta <= Duration::from_millis(MAX_MCP_WAIT_TIMEOUT_MS + 1000));
+        assert!(delta >= Duration::from_millis(MAX_MCP_WAIT_TIMEOUT_MS.saturating_sub(1000)));
+    }
+
+    #[tokio::test]
+    async fn enabled_notified_does_not_miss_notify_waiters_before_await() {
+        let notify = Arc::new(Notify::new());
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        // Simulate producer notifying between checking buffer and awaiting `notified`.
+        notify.notify_waiters();
+
+        let res = tokio::time::timeout(Duration::from_millis(200), notified).await;
+        assert!(res.is_ok(), "enabled waiter must receive notify_waiters()");
+    }
 }

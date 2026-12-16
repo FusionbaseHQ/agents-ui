@@ -135,18 +135,36 @@ export class SessionShellIntegration {
     return null;
   }
 
-  getOutputText(term: Terminal, block: CommandBlock): string | null {
+  getOutputText(
+    term: Terminal,
+    block: CommandBlock,
+    limits?: { maxLines?: number; maxChars?: number },
+  ): string | null {
     if (!block.outputMarker || !block.endMarker) return null;
-    const startRow = block.outputMarker.line + 1;
+    const rawStartRow = block.outputMarker.line + 1;
     const endRow = block.endMarker.line;
-    if (startRow > endRow) return "";
+    if (rawStartRow > endRow) return "";
+
+    const startRow =
+      limits?.maxLines != null && endRow - rawStartRow + 1 > limits.maxLines
+        ? endRow - limits.maxLines + 1
+        : rawStartRow;
 
     const buf = term.buffer.active;
     const lines: string[] = [];
+    let chars = 0;
+    const maxChars = limits?.maxChars ?? Number.POSITIVE_INFINITY;
     for (let row = startRow; row <= endRow; row++) {
       const line = buf.getLine(row);
       if (!line) continue;
-      lines.push(line.translateToString(true));
+      const text = line.translateToString(true);
+      if (chars + text.length > maxChars) {
+        const remaining = maxChars - chars;
+        if (remaining > 0) lines.push(text.slice(0, remaining));
+        break;
+      }
+      lines.push(text);
+      chars += text.length + 1;
     }
     return lines.join("\n");
   }
@@ -163,10 +181,12 @@ export class SessionShellIntegration {
         : startRow;
 
     const buf = term.buffer.active;
-    const lines: string[] = [];
+    let command = "";
     for (let row = startRow; row <= endRow; row++) {
       const line = buf.getLine(row);
       if (!line) continue;
+      // Trimming drops only cells that were never written, so a typed space at
+      // the edge of a wrapped row survives.
       let text = line.translateToString(true);
       // On the first line (B marker line), strip the prompt prefix.
       // Use the saved cursor column, then also strip residual prompt indicators
@@ -179,12 +199,17 @@ export class SessionShellIntegration {
         // Includes ❯ (U+276F) used by nushell and starship
         text = text.replace(/^[>$%#❯]\s+/, "");
       }
-      lines.push(text);
+      // A wrapped row continues the line above. It is not a new line.
+      command += row === startRow || line.isWrapped ? text : "\n" + text;
     }
-    return lines.join("\n").trim();
+    return command.trim();
   }
 
-  serializeBlock(term: Terminal, block: CommandBlock): {
+  serializeBlock(
+    term: Terminal,
+    block: CommandBlock,
+    options?: { maxOutputLines?: number; maxOutputChars?: number },
+  ): {
     command: string | null;
     exitCode: number | null;
     output: string | null;
@@ -193,7 +218,10 @@ export class SessionShellIntegration {
     return {
       command: this.getCommandText(term, block),
       exitCode: block.exitCode ?? null,
-      output: this.getOutputText(term, block),
+      output: this.getOutputText(term, block, {
+        maxLines: options?.maxOutputLines,
+        maxChars: options?.maxOutputChars,
+      }),
       durationMs:
         block.startedAt != null && block.finishedAt != null
           ? block.finishedAt - block.startedAt

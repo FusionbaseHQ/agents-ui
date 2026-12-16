@@ -5,9 +5,8 @@ import { Icon } from "../components/Icon";
 import { PlanBoard } from "./PlanBoard";
 import { loadPlans, savePlans } from "./agentStorage";
 import {
-  parseStreamLine,
+  AgentStreamParser,
   StreamingMessageBuilder,
-  resetCodexTracking,
 } from "./agentStreamParser";
 import {
   PLAN_GENERATION_PROMPT,
@@ -38,10 +37,11 @@ type Props = {
 
 const COORDINATOR_MODELS = [
   { value: "", label: "Default" },
-  { value: "fable", label: "Fable 5" },
-  { value: "opus", label: "Opus 4.8" },
-  { value: "sonnet", label: "Sonnet 4.7" },
-  { value: "haiku", label: "Haiku 4.5" },
+  { value: "fable", label: "Fable 5.2" },
+  { value: "opus", label: "Opus 5.5" },
+  { value: "sonnet", label: "Sonnet 5.5" },
+  { value: "haiku", label: "Haiku 5.5" },
+  { value: "opusplan", label: "Opus Plan" },
 ];
 
 const EFFORT_OPTIONS = [
@@ -51,12 +51,26 @@ const EFFORT_OPTIONS = [
   { value: "low", label: "Low", short: "Low" },
 ];
 
+let planSeqCounter = 0;
+function nextPlanId(): string {
+  return `plan-${Date.now()}-${++planSeqCounter}`;
+}
+
+let orchRunSeqCounter = 0;
+function nextOrchRunId(): string {
+  return `orch-${Date.now()}-${++orchRunSeqCounter}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
 export function OrchestratePanel({ settings, projectBasePath, onCreateTaskSession, onActivateSession }: Props) {
-  const [plans, setPlans] = useState<Plan[]>(() => loadPlans());
-  const [activePlanId, setActivePlanId] = useState<string | null>(() => {
-    const p = loadPlans();
-    return p.length > 0 ? p[0].id : null;
+  const [{ plans: initialPlans, activePlanId: initialActivePlanId }] = useState(() => {
+    const loaded = loadPlans();
+    return {
+      plans: loaded,
+      activePlanId: loaded.length > 0 ? loaded[0].id : null,
+    };
   });
+  const [plans, setPlans] = useState<Plan[]>(initialPlans);
+  const [activePlanId, setActivePlanId] = useState<string | null>(initialActivePlanId);
   const [goalInput, setGoalInput] = useState("");
   const [generating, setGenerating] = useState(false);
   const [generateError, setGenerateError] = useState<string | null>(null);
@@ -67,10 +81,12 @@ export function OrchestratePanel({ settings, projectBasePath, onCreateTaskSessio
   const [showEffortDropdown, setShowEffortDropdown] = useState(false);
   const [inputAreaHeight, setInputAreaHeight] = useState<number | null>(null);
   const resizeDragRef = useRef<{ startY: number; startHeight: number } | null>(null);
+  const resizeCleanupRef = useRef<(() => void) | null>(null);
   const inputAreaRef = useRef<HTMLDivElement | null>(null);
   const modelDropdownRef = useRef<HTMLDivElement | null>(null);
   const effortDropdownRef = useRef<HTMLDivElement | null>(null);
   const builderRef = useRef(new StreamingMessageBuilder());
+  const parserRef = useRef(new AgentStreamParser());
   // Immediate refs — not state-derived, so they're available to event listeners right away
   const runIdRef = useRef<string | null>(null);
   const messagesRef = useRef<AgentMessage[]>([]);
@@ -78,6 +94,8 @@ export function OrchestratePanel({ settings, projectBasePath, onCreateTaskSessio
   plansRef.current = plans;
   const activePlanIdRef = useRef(activePlanId);
   activePlanIdRef.current = activePlanId;
+  const projectBasePathRef = useRef(projectBasePath);
+  projectBasePathRef.current = projectBasePath;
 
   const activePlan = plans.find((p) => p.id === activePlanId) ?? null;
 
@@ -109,6 +127,7 @@ export function OrchestratePanel({ settings, projectBasePath, onCreateTaskSessio
     e.preventDefault();
     const el = inputAreaRef.current;
     if (!el) return;
+    resizeCleanupRef.current?.();
     resizeDragRef.current = { startY: e.clientY, startHeight: el.offsetHeight };
 
     const onMove = (ev: MouseEvent) => {
@@ -118,13 +137,17 @@ export function OrchestratePanel({ settings, projectBasePath, onCreateTaskSessio
       const newHeight = Math.max(80, Math.min(drag.startHeight + delta, 500));
       setInputAreaHeight(newHeight);
     };
-    const onUp = () => {
+    const cleanup = () => {
       resizeDragRef.current = null;
       document.removeEventListener("mousemove", onMove);
-      document.removeEventListener("mouseup", onUp);
+      document.removeEventListener("mouseup", cleanup);
+      if (resizeCleanupRef.current === cleanup) {
+        resizeCleanupRef.current = null;
+      }
     };
+    resizeCleanupRef.current = cleanup;
     document.addEventListener("mousemove", onMove);
-    document.addEventListener("mouseup", onUp);
+    document.addEventListener("mouseup", cleanup);
   }, []);
 
   // Persist plans
@@ -141,23 +164,23 @@ export function OrchestratePanel({ settings, projectBasePath, onCreateTaskSessio
       if (disposed) return;
       const { id: sessionId, exit_code } = event.payload;
 
-      // Find which plan/task owns this session
+      // Find which plan/task owns this session by stable ID (never array index across await)
       const currentPlans = plansRef.current;
-      let matchedPlanIdx = -1;
-      let matchedTaskIdx = -1;
+      let matchedPlanId: string | null = null;
+      let matchedTaskId: string | null = null;
 
-      for (let pi = 0; pi < currentPlans.length; pi++) {
-        const ti = currentPlans[pi].tasks.findIndex(
-          (t) => t.terminalSessionId === sessionId && t.status === "running",
+      for (const p of currentPlans) {
+        const t = p.tasks.find(
+          (task) => task.terminalSessionId === sessionId && task.status === "running",
         );
-        if (ti >= 0) {
-          matchedPlanIdx = pi;
-          matchedTaskIdx = ti;
+        if (t) {
+          matchedPlanId = p.id;
+          matchedTaskId = t.id;
           break;
         }
       }
 
-      if (matchedPlanIdx < 0) return;
+      if (!matchedPlanId || !matchedTaskId) return;
 
       // Read output buffer
       let output = "";
@@ -166,12 +189,16 @@ export function OrchestratePanel({ settings, projectBasePath, onCreateTaskSessio
       } catch {
         // ignore
       }
+      if (disposed) return;
 
       setPlans((prev) => {
-        const plan = prev[matchedPlanIdx];
-        if (!plan) return prev;
-        const task = plan.tasks[matchedTaskIdx];
-        if (!task || task.terminalSessionId !== sessionId) return prev;
+        const planIdx = prev.findIndex((p) => p.id === matchedPlanId);
+        if (planIdx < 0) return prev;
+        const plan = prev[planIdx];
+        const taskIdx = plan.tasks.findIndex((t) => t.id === matchedTaskId);
+        if (taskIdx < 0) return prev;
+        const task = plan.tasks[taskIdx];
+        if (task.terminalSessionId !== sessionId || task.status !== "running") return prev;
 
         const success = exit_code === 0;
         const updatedTask: PlanTask = {
@@ -184,7 +211,7 @@ export function OrchestratePanel({ settings, projectBasePath, onCreateTaskSessio
         };
 
         const newTasks = [...plan.tasks];
-        newTasks[matchedTaskIdx] = updatedTask;
+        newTasks[taskIdx] = updatedTask;
 
         // Recompute statuses for pending/blocked tasks
         const recomputed = recomputeTaskStatuses(newTasks);
@@ -198,13 +225,15 @@ export function OrchestratePanel({ settings, projectBasePath, onCreateTaskSessio
         };
 
         const result = [...prev];
-        result[matchedPlanIdx] = updatedPlan;
+        result[planIdx] = updatedPlan;
         return result;
       });
-    }).then((fn) => {
-      if (disposed) fn();
-      else unlisten = fn;
-    });
+    })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
 
     return () => {
       disposed = true;
@@ -212,38 +241,44 @@ export function OrchestratePanel({ settings, projectBasePath, onCreateTaskSessio
     };
   }, []);
 
-  // ── Poll result files for running tasks ──
+  // ── Poll result files for running tasks (self-scheduling, non-overlapping, bound to plan ID) ──
   useEffect(() => {
     if (!activePlan || activePlan.status !== "running") return;
+    const targetPlanId = activePlan.id;
     const runningTasks = activePlan.tasks.filter(
       (t) => t.status === "running" && t.resultFilePath,
     );
     if (runningTasks.length === 0) return;
 
-    const interval = setInterval(async () => {
+    let disposed = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const pollOnce = async () => {
       for (const task of runningTasks) {
+        if (disposed) return;
         if (!task.resultFilePath) continue;
         const result = await readTaskResultFile(task.resultFilePath);
-        if (!result) continue;
+        if (disposed || !result) continue;
 
         // Result file found — mark task as done/failed
         // Also read the MCP output buffer for context passing
         let output = result.summary;
         if (task.terminalSessionId) {
           try {
-            const mpcOutput = await invoke<string>("read_agent_session_output", {
+            const mcpOutput = await invoke<string>("read_agent_session_output", {
               sessionId: task.terminalSessionId,
             });
-            if (mpcOutput) {
-              output = output ? `${output}\n\n${mpcOutput}` : mpcOutput;
+            if (mcpOutput) {
+              output = output ? `${output}\n\n${mcpOutput}` : mcpOutput;
             }
           } catch {
             // ignore
           }
         }
+        if (disposed) return;
 
         setPlans((prev) => {
-          const planIdx = prev.findIndex((p) => p.id === activePlanIdRef.current);
+          const planIdx = prev.findIndex((p) => p.id === targetPlanId);
           if (planIdx < 0) return prev;
           const plan = prev[planIdx];
           const taskIdx = plan.tasks.findIndex((t) => t.id === task.id);
@@ -271,10 +306,23 @@ export function OrchestratePanel({ settings, projectBasePath, onCreateTaskSessio
           return out;
         });
       }
+
+      if (!disposed) {
+        timer = setTimeout(() => {
+          void pollOnce();
+        }, 3000);
+      }
+    };
+
+    timer = setTimeout(() => {
+      void pollOnce();
     }, 3000);
 
-    return () => clearInterval(interval);
-  }, [activePlan?.tasks, activePlan?.status]); // eslint-disable-line react-hooks/exhaustive-deps
+    return () => {
+      disposed = true;
+      if (timer !== null) clearTimeout(timer);
+    };
+  }, [activePlan?.id, activePlan?.tasks, activePlan?.status]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // ── Auto-dispatch ready tasks when plan updates ──
   useEffect(() => {
@@ -283,13 +331,15 @@ export function OrchestratePanel({ settings, projectBasePath, onCreateTaskSessio
     const dispatchable = getDispatchableTasks(activePlan);
     if (dispatchable.length === 0) return;
 
+    const targetPlanId = activePlan.id;
+
     // Dispatch each ready task
     for (const task of dispatchable) {
       void (async () => {
         try {
           // Mark as running immediately
           setPlans((prev) => {
-            const planIdx = prev.findIndex((p) => p.id === activePlan.id);
+            const planIdx = prev.findIndex((p) => p.id === targetPlanId);
             if (planIdx < 0) return prev;
             const plan = prev[planIdx];
             const taskIdx = plan.tasks.findIndex((t) => t.id === task.id);
@@ -309,13 +359,13 @@ export function OrchestratePanel({ settings, projectBasePath, onCreateTaskSessio
             settings,
           );
 
-          // Store session ID and result file path on the task
+          // Store session ID and result file path on the task (only if still running)
           setPlans((prev) => {
-            const planIdx = prev.findIndex((p) => p.id === activePlan.id);
+            const planIdx = prev.findIndex((p) => p.id === targetPlanId);
             if (planIdx < 0) return prev;
             const plan = prev[planIdx];
             const taskIdx = plan.tasks.findIndex((t) => t.id === task.id);
-            if (taskIdx < 0) return prev;
+            if (taskIdx < 0 || plan.tasks[taskIdx].status !== "running") return prev;
 
             const newTasks = [...plan.tasks];
             newTasks[taskIdx] = { ...newTasks[taskIdx], terminalSessionId: sessionId, resultFilePath: resultPath };
@@ -324,9 +374,9 @@ export function OrchestratePanel({ settings, projectBasePath, onCreateTaskSessio
             return result;
           });
         } catch (err) {
-          // Mark task as failed
+          // Mark task as failed and cascade dependency/plan status updates
           setPlans((prev) => {
-            const planIdx = prev.findIndex((p) => p.id === activePlan.id);
+            const planIdx = prev.findIndex((p) => p.id === targetPlanId);
             if (planIdx < 0) return prev;
             const plan = prev[planIdx];
             const taskIdx = plan.tasks.findIndex((t) => t.id === task.id);
@@ -339,14 +389,21 @@ export function OrchestratePanel({ settings, projectBasePath, onCreateTaskSessio
               error: String(err),
               completedAt: Date.now(),
             };
+            const recomputed = recomputeTaskStatuses(newTasks);
+            const newStatus = computePlanStatus(recomputed);
             const result = [...prev];
-            result[planIdx] = { ...plan, tasks: newTasks, updatedAt: Date.now() };
+            result[planIdx] = {
+              ...plan,
+              tasks: recomputed,
+              status: plan.status === "paused" ? "paused" : newStatus,
+              updatedAt: Date.now(),
+            };
             return result;
           });
         }
       })();
     }
-  }, [activePlan?.tasks, activePlan?.status]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [activePlan?.id, activePlan?.tasks, activePlan?.status]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const goalInputRef = useRef(goalInput);
   goalInputRef.current = goalInput;
@@ -358,18 +415,22 @@ export function OrchestratePanel({ settings, projectBasePath, onCreateTaskSessio
 
     listen<{ runId: string; data: string }>("agent-output", (event) => {
       if (!runIdRef.current || event.payload.runId !== runIdRef.current) return;
-      const update = parseStreamLine(event.payload.data);
+      const update = parserRef.current.parseLine(event.payload.data);
       if (!update) return;
 
       // Update messages ref immediately (no React state delay)
       messagesRef.current = builderRef.current.apply(messagesRef.current, update);
-    }).then((fn) => { if (disposed) fn(); else cleanups.push(fn); });
+    })
+      .then((fn) => { if (disposed) fn(); else cleanups.push(fn); })
+      .catch(() => {});
 
     listen<{ runId: string; data: string }>("agent-stderr", (event) => {
       if (!runIdRef.current || event.payload.runId !== runIdRef.current) return;
       // Log stderr for debugging
       console.warn("[orchestrate-stderr]", event.payload.data);
-    }).then((fn) => { if (disposed) fn(); else cleanups.push(fn); });
+    })
+      .then((fn) => { if (disposed) fn(); else cleanups.push(fn); })
+      .catch(() => {});
 
     listen<{ runId: string; exitCode: number | null }>("agent-done", (event) => {
       if (!runIdRef.current || event.payload.runId !== runIdRef.current) return;
@@ -385,8 +446,8 @@ export function OrchestratePanel({ settings, projectBasePath, onCreateTaskSessio
       const tasks = parsePlanFromOutput(finalMessages);
 
       if (tasks && tasks.length > 0) {
-        const planId = `plan-${Date.now()}`;
-        const resultDir = planResultDir(projectBasePath, planId);
+        const planId = nextPlanId();
+        const resultDir = planResultDir(projectBasePathRef.current, planId);
         const plan: Plan = {
           id: planId,
           goal: goalInputRef.current,
@@ -416,10 +477,18 @@ export function OrchestratePanel({ settings, projectBasePath, onCreateTaskSessio
       }
 
       setGenerating(false);
-    }).then((fn) => { if (disposed) fn(); else cleanups.push(fn); });
+    })
+      .then((fn) => { if (disposed) fn(); else cleanups.push(fn); })
+      .catch(() => {});
 
     return () => {
       disposed = true;
+      resizeCleanupRef.current?.();
+      if (runIdRef.current) {
+        const rid = runIdRef.current;
+        runIdRef.current = null;
+        void invoke("stop_agent", { runId: rid }).catch(() => {});
+      }
       cleanups.forEach((fn) => fn());
     };
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
@@ -429,10 +498,13 @@ export function OrchestratePanel({ settings, projectBasePath, onCreateTaskSessio
     const goal = goalInput.trim();
     if (!goal || generating) return;
 
+    const clientRunId = nextOrchRunId();
     builderRef.current = new StreamingMessageBuilder();
+    parserRef.current = new AgentStreamParser();
     messagesRef.current = [];
-    resetCodexTracking();
+    runIdRef.current = clientRunId;
     setGenerateError(null);
+    setGenerating(true);
 
     const fullPrompt = `${PLAN_GENERATION_PROMPT}\n\nUser's goal: ${goal}`;
 
@@ -443,16 +515,21 @@ export function OrchestratePanel({ settings, projectBasePath, onCreateTaskSessio
         effort: coordinatorEffort,
       };
 
-      const runId: string = await invoke("start_agent_prompt", {
+      const returnedRunId: string = await invoke("start_agent_prompt", {
         prompt: fullPrompt,
         sessionId: null,
         settings: launchSettings,
+        runId: clientRunId,
       });
 
-      // Set ref immediately so event listeners can match right away
-      runIdRef.current = runId;
-      setGenerating(true);
+      if (runIdRef.current === clientRunId && returnedRunId !== clientRunId) {
+        runIdRef.current = returnedRunId;
+      }
     } catch (err) {
+      if (runIdRef.current === clientRunId) {
+        runIdRef.current = null;
+      }
+      setGenerating(false);
       console.error("Failed to start plan generation:", err);
       setGenerateError(String(err));
     }
@@ -513,20 +590,34 @@ export function OrchestratePanel({ settings, projectBasePath, onCreateTaskSessio
         const taskIdx = plan.tasks.findIndex((t) => t.id === taskId);
         if (taskIdx < 0) return prev;
 
-        const newTasks = [...plan.tasks];
-        newTasks[taskIdx] = {
-          ...newTasks[taskIdx],
-          status: "ready",
-          error: null,
-          output: null,
-          terminalSessionId: null,
-          resultFilePath: null,
-          exitCode: null,
-          startedAt: null,
-          completedAt: null,
-        };
+        const newTasks = plan.tasks.map((t) => {
+          if (t.id === taskId) {
+            return {
+              ...t,
+              status: "pending" as const,
+              error: null,
+              output: null,
+              terminalSessionId: null,
+              resultFilePath: null,
+              exitCode: null,
+              startedAt: null,
+              completedAt: null,
+            };
+          }
+          // Unblock downstream tasks that only failed because an upstream dependency failed.
+          if (t.status === "failed" && t.error === "Dependency failed") {
+            return {
+              ...t,
+              status: "pending" as const,
+              error: null,
+              completedAt: null,
+            };
+          }
+          return t;
+        });
+        const recomputed = recomputeTaskStatuses(newTasks);
         const result = [...prev];
-        result[planIdx] = { ...plan, tasks: newTasks, status: "running", updatedAt: Date.now() };
+        result[planIdx] = { ...plan, tasks: recomputed, status: "running", updatedAt: Date.now() };
         return result;
       });
     },

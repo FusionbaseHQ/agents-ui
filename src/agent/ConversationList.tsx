@@ -1,6 +1,7 @@
 import React, { useEffect, useRef } from "react";
 import { Icon } from "../components/Icon";
 import type { AgentConversation } from "./agentTypes";
+import { CODEX_MODELS } from "./codexModels";
 
 type Props = {
   conversations: AgentConversation[];
@@ -31,10 +32,21 @@ function convTitle(conv: AgentConversation): string {
 }
 
 const MODEL_LABELS: Record<string, string> = {
-  fable: "Fable",
-  opus: "Opus",
-  sonnet: "Sonnet",
-  haiku: "Haiku",
+  fable: "Fable 5.2",
+  opus: "Opus 5.5",
+  sonnet: "Sonnet 5.5",
+  haiku: "Haiku 5.5",
+  opusplan: "Opus Plan",
+  ...Object.fromEntries(CODEX_MODELS.map(({ value, label }) => [value, label.replace(/^GPT-/, "")])),
+  "gemini-4-neon": "Gemini 4 Neon",
+  "gemini-4-carbon": "Gemini 4 Carbon",
+  "gemini-4-hydrogen": "Gemini 4 Hydrogen",
+  "gemini-pro-orchestrator-neon": "Orch. Neon",
+  "gemini-pro-orchestrator": "Orch. Carbon",
+  "gemini-pro-orchestrator-argon": "Orch. Argon",
+  "claude-opus-5-5": "Opus 5.5",
+  "claude-sonnet-5-5": "Sonnet 5.5",
+  // Legacy history labels
   "gpt-5.6-sol": "5.6 Sol",
   "gpt-5.6-terra": "5.6 Terra",
   "gpt-5.6-luna": "5.6 Luna",
@@ -44,7 +56,8 @@ const MODEL_LABELS: Record<string, string> = {
 };
 
 function providerModelLabel(conv: AgentConversation): string {
-  const provider = conv.provider === "codex" ? "Codex" : "Claude";
+  const provider =
+    conv.provider === "codex" ? "Codex" : conv.provider === "agy" ? "AGY" : "Claude";
   if (!conv.model) return provider;
   const modelLabel = MODEL_LABELS[conv.model] || conv.model;
   return `${provider} \u00B7 ${modelLabel}`;
@@ -76,8 +89,17 @@ export function ConversationList({ conversations, activeConvId, onSelect, onDele
       {conversations.map((conv) => (
         <div
           key={conv.id}
+          role="button"
+          tabIndex={0}
           className={`agentConvItem ${conv.id === activeConvId ? "agentConvItemActive" : ""}`}
           onClick={() => { onSelect(conv.id); onClose(); }}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              onSelect(conv.id);
+              onClose();
+            }
+          }}
         >
           <div className="agentConvItemMain">
             <span className="agentConvItemTitle">{convTitle(conv)}</span>

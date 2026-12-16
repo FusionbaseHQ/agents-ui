@@ -21,7 +21,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/license-AGPL%203.0-blue.svg" alt="License">
   <img src="https://img.shields.io/badge/platform-macOS-lightgrey.svg" alt="Platform">
-  <img src="https://img.shields.io/badge/version-0.12.1-green.svg" alt="Version">
+  <img src="https://img.shields.io/badge/version-0.13.0-green.svg" alt="Version">
   <img src="https://img.shields.io/badge/tauri-v2-orange.svg" alt="Tauri">
 </p>
 
@@ -36,8 +36,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/FusionbaseHQ/agents-ui/releases/tag/v0.12.1">
-    <img src="https://img.shields.io/badge/Download-v0.12.1%20(macOS)-brightgreen" alt="Download v0.12.1 for macOS">
+  <a href="https://github.com/FusionbaseHQ/agents-ui/releases/tag/v0.13.0">
+    <img src="https://img.shields.io/badge/Download-v0.13.0%20(macOS)-brightgreen" alt="Download v0.13.0 for macOS">
   </a>
 </p>
 
@@ -61,34 +61,47 @@
 - Drag & drop file transfers: **Finder ↔ local ↔ SSH**
 - 11 built-in themes (Dawn, Sepia, Ember, Slate, Midnight, Cobalt, Neon, Forest, Matrix, Synthwave, Quantum)
 - Shell integration with command markers (OSC 133)
-- MCP server + JSON-RPC API for full programmatic control (Python SDK)
-- Session history quick-switch bar
+- MCP server (loopback HTTP) + JSON-RPC API (Unix socket) for full programmatic control (Python SDK)
 
 ## Features
 
 ### Terminals & Sessions
+
+Press **⌘T** then **Enter** for a project terminal. Press **↓** before Enter for a **temporary terminal** in the current folder. On SSH this starts a fresh shell on the same host, using the last reported remote folder, the configured start folder or remote home. Choose **On this Mac** for a local shell in `~`. At local home the two local choices collapse into one.
+
+Temporary terminals appear above Projects in every workspace. They close with **⌘W**, shell exit or app quit. Agents UI excludes them from saved sessions, recording and saved history. They appear in the bottom bar while open. Commands still affect files and your shell can still save history.
+
 - Multiple concurrent sessions (shells and agent CLIs)
 - Real embedded terminals powered by xterm.js + PTY backend
 - Session persistence across app restarts (optional)
 - Split views: saved 2-pane layouts per project (switch via sidebar)
-- In-terminal find (`Cmd/Ctrl+F`), synced across split panes
+- In-terminal find (`Cmd+F` on macOS, `Ctrl+Shift+F` on Windows/Linux), synced across split panes
 - Working directory tracking and session status (exit codes, closed state)
-- Shell integration via OSC 133 markers (command start/end indicators, exit code dots)
-- Session history quick-switch bar at the bottom of the terminal
-- Session recording and replay
+- Shell integration via OSC 133 markers (command start/end indicators, exit code dots, and Timeline panel)
+- Session recording and replay. Recording stops at 32 MiB, 100,000 input events or a line exceeding 16 KiB. Incomplete lines are discarded. Older recordings stay on disk until you delete them.
 
 ### Multi-Agent Support
-- Quick-start shortcuts for **Claude**, **Codex**, and **Gemini** (and configurable shortcuts for other agents)
+- Quick-start shortcuts for **Claude Code**, **Codex**, and **Google Antigravity (`agy`)** (and configurable shortcuts for other agents)
 - Activity indicators show when agents are working
+- The inbox in the header shows the number of sessions waiting for input, reporting errors or finished. Click it to open the attention queue or use **⌘⇧J** to cycle through sessions. macOS alerts use generic text. Click one to return to its session.
+- Press **⌘K** and choose **Open Activity Center** for running tasks, session status and recovery actions.
 - Automatic agent detection with branded icons
 - Built-in MCP server **and JSON-RPC API** for full programmatic control: terminal sessions & I/O, projects, prompts, files (local + SSH), the embedded browser & file viewer, screenshots, themes (`get_theme`/`set_theme`), and live shell state (screen, scrollback, command history via OSC 133)
 - [Python SDK](https://github.com/FusionbaseHQ/agents-ui-python-sdk) for steering the entire application programmatically (async + sync clients across all API namespaces)
 
 ### Workspaces, Projects & Sessions
+
+The bottom bar shows up to eight recently used terminals across all projects and workspaces. Tabs keep their positions as you switch. When the bar fills up, the next terminal takes the least recently used slot. Choose **…** for more recent terminals. Drag in the sidebar to reorder a project’s sessions.
+
+Click **×** or middle-click a bottom tab to remove its shortcut. The terminal stays open, and running work continues. Select it in the sidebar to bring the shortcut back. To end a terminal, use **×** in the sidebar or press **⌘W** with the terminal focused.
+
+Tap **Ctrl+Tab** to switch back to the last terminal. Hold **Ctrl** and press **Tab** to preview more, or **Shift+Tab** to go backwards. Release **Ctrl** to switch, or press **Esc** to cancel. Background output leaves the order unchanged.
+
 - Three-level organization — **Workspaces → Projects → Sessions** — in a clean sidebar tree. Group related projects into a workspace and switch workspaces from the sidebar header (with an optional custom workspace icon).
 - Every project in the active workspace shows as a collapsible group with its sessions nested inline; projects carry a base path (local or SSH) and an environment set.
 - Keyboard quick-switch: type in the sidebar search, then `↑`/`↓`/`Enter` to jump to any project or session.
-- Per-project **+** menu to start a Terminal, agent (Claude/Codex), or SSH session in that project — on an SSH project, agents start on the remote host in the project's root directory.
+- Per-project **+** menu to start a Terminal, agent (Claude/Codex/Antigravity), or SSH session in that project — on an SSH project, agents start on the remote host in the project's root directory.
+- In a local Git project, choose **+ → New in Git worktree…** to create or attach a linked checkout. The file tree, editor and Quick Open follow that checkout. Closing the tab leaves its files and branch intact. Use Git for merging and removal. If a saved checkout is missing or on a different branch, restore it and choose **Reconnect** to open a shell.
 - Drag to reorder, per-session colors/symbols, pinning, and `Collapse/Expand all`.
 - Per-project environments (env vars), optionally encrypted at rest on macOS.
 - Resizable editor layout (terminals + file tree + editor + slide panels).
@@ -168,10 +181,10 @@ npm run tauri dev
 ### Build for Production
 
 ```bash
-npm run tauri build
+bash scripts/build-macos.sh
 ```
 
-The built application will be in `src-tauri/target/release/bundle/`.
+The macOS build script remaps developer paths in Rust diagnostics. Find the built application in `src-tauri/target/release/bundle/`.
 
 ## Usage
 
@@ -184,7 +197,7 @@ The built application will be in `src-tauri/target/release/bundle/`.
 ### Creating Sessions
 
 1. Click the **+** on a project in the sidebar to open its new-session menu
-2. Choose **Terminal**, an agent (**Claude** / **Codex**), or **SSH / remote**
+2. Choose **Terminal**, an agent (**Claude** / **Codex** / **Antigravity**), or **SSH / remote**
 3. For a Terminal you can optionally set a name, command, and working directory
 
 The session opens in that project's base path (or, for SSH projects, on the remote host in the project's root directory).
@@ -192,8 +205,9 @@ The session opens in that project's base path (or, for SSH projects, on the remo
 ### Quick Agent Sessions
 
 From a project's **+** menu, pick an agent to instantly launch a session:
-- **Claude** - Start a Claude Code session
-- **Codex** - Start an OpenAI Codex session
+- **Claude** - Start a Claude Code session (`claude`)
+- **Codex** - Start an OpenAI Codex session (`codex`)
+- **Antigravity** - Start a Google Antigravity session (`agy`)
 
 On an SSH project, the agent runs on the remote host in the project's root directory.
 
@@ -205,6 +219,12 @@ On an SSH project, the agent runs on the remote host in the project's root direc
 - Drag files/folders from Finder into a folder in the explorer to copy/upload.
 - Drag files/folders out of the explorer into Finder/Desktop to export (SSH items are downloaded to a temp file for the drag).
 - Open files in the Monaco editor for local/SSH editing.
+
+For local and SSH files, click the current folder name above the tree or press **⌘⇧G** (**Ctrl+Shift+G** on other platforms) while the tree has focus. Enter an absolute path such as `/workspace/api`, a path relative to the displayed folder, or `~/projects`. Press **Tab** to complete a folder name, **Enter** to open it and **Esc** to cancel. A direct path works even if you cannot list a parent directory, provided your account can traverse it and list the destination.
+
+Use the up arrow, home button or a breadcrumb to move around. Right-click a folder to **Open as file tree root** or **Pin folder**. The dropdown keeps local pins and recent folders separate from those for each SSH target and user. Choose **Reveal terminal directory** when the terminal’s current folder is available. Locally, choose **Project folder** or **Worktree folder** to return to your starting point.
+
+The tree remembers its location for each workspace, including individual Git worktrees. Quick Open follows it. Browsing leaves the terminal, the project's starting directory and open editor tabs alone.
 
 ### Command Palette
 
@@ -241,15 +261,21 @@ Press `Cmd+K` / `Ctrl+K` to open the command palette. Search and access:
 | Action | macOS | Windows/Linux |
 |--------|-------|---------------|
 | Command Palette | `Cmd+K` | `Ctrl+K` |
+| Search Workspace Files | `Cmd+P` | `Ctrl+P` |
+| Show Keyboard Shortcuts | `Cmd+/` | `Ctrl+/` |
 | New Session | `Cmd+T` | `Ctrl+Shift+T` |
-| Close Session | `Cmd+W` | `Ctrl+Shift+W` |
+| Close Tab / Session | `Cmd+W` | `Ctrl+Shift+W` |
+| Cycle recent terminals / reverse | `Ctrl+Tab` / `Ctrl+Shift+Tab` | `Ctrl+Tab` / `Ctrl+Shift+Tab` |
 | Prompts Panel | `Cmd+Shift+P` | `Ctrl+Shift+P` |
 | Recordings Panel | `Cmd+Shift+R` | `Ctrl+Shift+R` |
 | Assets Panel | `Cmd+Shift+A` | `Ctrl+Shift+A` |
-| Quick Prompt 1-5 | `Cmd+1-5` | `Ctrl+1-5` |
-| Find (terminal/editor) | `Cmd+F` | `Ctrl+F` |
+| Timeline Panel | `Cmd+Shift+E` | `Ctrl+Shift+E` |
+| Agent Panel | `Cmd+Shift+G` | `Ctrl+Shift+G` |
+| Quick Prompt 1–5 | `Cmd+1`–`5` | `Ctrl+1`–`5` |
+| Find in Terminal | `Cmd+F` | `Ctrl+Shift+F` |
+| Editor: Find | `Cmd+F` | `Ctrl+F` |
 | Editor: Save | `Cmd+S` | `Ctrl+S` |
-| Editor: Close tab | `Cmd+W` | `Ctrl+W` |
+| Editor: Close Tab | `Cmd+W` | `Ctrl+W` |
 
 </details>
 
@@ -302,13 +328,9 @@ Agents UI bundles `nu` (Nushell), `agsh`, and `zellij` as Tauri sidecars under `
 ./scripts/build-agsh-macos.sh ../agsh   # or AGSH_DIR=/path/to/agsh
 ```
 
-**agsh stays current automatically**: `tauri dev` and `tauri build` run `scripts/sync-agsh.sh` first (wired via `beforeDevCommand`/`beforeBuildCommand`), which rebuilds the sidecars from the local checkout (`../agsh`, override with `AGSH_DIR`). Dev builds only the native arch and falls back to the committed sidecar with a warning if agsh doesn't compile; `tauri build` builds both arches and fails hard. Machines without an agsh checkout skip the sync and use the committed binaries. Cargo's incremental check makes the no-change case cost well under a second.
+**Bundling local agsh.** Run `bash scripts/build-macos.sh` for a fresh DMG. The build hook compiles both Mac architectures from the current working tree in `../agsh` (or `AGSH_DIR`), including uncommitted changes on any branch. The build stops if that checkout is invalid or compilation fails. Contributors without a sibling checkout or an override can build with the committed [agsh 0.3.0 binaries](https://github.com/FusionbaseHQ/agsh/releases/tag/v0.3.0). The separate `tauri bundle` command repackages existing output without rebuilding the shell.
 
-### Production Build
-
-```bash
-npm run tauri build
-```
+`tauri dev` refreshes the native architecture and warns if it needs to use a previous binary.
 
 <details>
 <summary><strong>Project structure</strong></summary>
@@ -327,7 +349,7 @@ npm run tauri build
 │   └── styles.css            # Application styles + theme definitions
 ├── src-tauri/                # Rust backend (Tauri)
 │   ├── src/                  # Commands + PTY + SSH + MCP + persistence
-│   │   ├── mcp_server.rs     # MCP server (stdio transport)
+│   │   ├── mcp_server.rs     # MCP server (authenticated loopback HTTP on 127.0.0.1:45557/mcp)
 │   │   ├── mcp_tools.rs      # MCP tool definitions + dispatch
 │   │   ├── api_server.rs     # JSON-RPC API server (Unix socket)
 │   │   └── pty.rs            # PTY management + shell integration setup
@@ -355,9 +377,9 @@ Agents UI is built with:
 
 | Agent | Provider | CLI Command | Installation |
 |-------|----------|-------------|--------------|
-| Claude | Anthropic | `claude` | [Claude Code](https://claude.ai/code) |
+| Claude Code | Anthropic | `claude` | [Claude Code](https://claude.ai/code) |
 | Codex | OpenAI | `codex` | [OpenAI Codex](https://openai.com/codex) |
-| Gemini | Google | `gemini` | [Google Gemini](https://gemini.google.com) |
+| Antigravity | Google | `agy` | Google Antigravity CLI (`agy`) |
 
 The application automatically detects running agents and displays their branded icons and activity status.
 
@@ -384,10 +406,11 @@ export const PROCESS_EFFECTS: ProcessEffect[] = [
 
 Agents UI runs local shells and can execute commands with **your user permissions**. Treat agent output as untrusted, and avoid running commands you don’t understand.
 
-- **Optional encryption at rest (macOS):** environment configs and recording inputs can be stored encrypted in the app data directory using a master key stored in **macOS Keychain**. You can also disable encryption (no Keychain prompts) and store data in plaintext.
+- **Optional encryption at rest (macOS):** environment configs, asset templates, and recording inputs can be stored encrypted in the app data directory (with `0600` private file permissions) using a master key stored in **macOS Keychain**. You can also disable encryption (no Keychain prompts) and store data in plaintext.
 - **Recordings may include secrets:** recordings can capture what you typed. Use recording sparingly when handling credentials.
 - **SSH host list:** the SSH picker reads `~/.ssh/config` to list host aliases.
-- **No telemetry:** Agents UI doesn’t send session contents anywhere. The only built-in network call is the optional “Check for updates” request to GitHub (agents you run may of course use the network).
+- **Updates** — Agents UI checks GitHub for new releases on startup and periodically. You can also check manually.
+- **Recovery** — If the saved profile cannot be read, saving pauses to protect it. Check Activity for details. For locked data, grant Keychain access and choose **Retry**. Keep a backup of your profile before downgrading, since earlier versions may not understand encrypted templates or worktree sessions.
 
 ## FAQ
 
@@ -426,9 +449,9 @@ The application itself works fully offline. However, AI agents typically require
 <summary><strong>How do I install the agent CLIs?</strong></summary>
 
 Each agent has its own installation process:
-- **Claude:** Visit [claude.ai/code](https://claude.ai/code) for installation instructions
-- **Codex:** Install via OpenAI's tools
-- **Gemini:** Follow Google's Gemini CLI setup
+- **Claude Code:** Visit [claude.ai/code](https://claude.ai/code) for installation instructions
+- **Codex:** Install via OpenAI's tools (`codex`)
+- **Antigravity:** Install Google's Antigravity CLI (`agy`)
 
 Ensure the CLI commands are available in your PATH.
 </details>
@@ -436,7 +459,7 @@ Ensure the CLI commands are available in your PATH.
 <details>
 <summary><strong>Can I customize the appearance?</strong></summary>
 
-Agents UI ships with 8 themes — switch via the settings menu (gear icon) or programmatically through the MCP `set_theme` tool. Available themes: Dawn, Sepia, Ember, Slate, Midnight, Cobalt, Neon, and Forest. You can also add custom themes by editing `src/styles.css`.
+Agents UI ships with 11 built-in themes — switch via the settings menu (gear icon) or programmatically through the MCP `set_theme` tool. Available themes: Dawn, Sepia, Ember, Slate, Midnight, Cobalt, Neon, Forest, Matrix, Synthwave, and Quantum. You can also add custom themes by editing `src/styles.css`.
 </details>
 
 ## Contributing

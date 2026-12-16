@@ -349,6 +349,8 @@ pub fn method_catalog() -> Vec<MethodInfo> {
         MethodInfo { name: "shell.get_status".into(), description: "Get session shell status (idle/running, cwd, exit info)".into(), category: "shell".into(), bridge: true },
         MethodInfo { name: "shell.command_history".into(), description: "Get recent completed command results".into(), category: "shell".into(), bridge: true },
         MethodInfo { name: "shell.last_result".into(), description: "Get the most recent completed command result".into(), category: "shell".into(), bridge: true },
+        // attention queue (CLI hooks / external signals)
+        MethodInfo { name: "attention.report".into(), description: "Report agent attention state (needs_input, error, done, working, idle) for a session".into(), category: "attention".into(), bridge: true },
         // app
         MethodInfo { name: "app.info".into(), description: "Get app info".into(), category: "app".into(), bridge: false },
         MethodInfo { name: "app.state".into(), description: "Get full persisted state snapshot".into(), category: "app".into(), bridge: true },
@@ -387,6 +389,7 @@ pub fn is_bridge_method(method: &str) -> bool {
         "ui.state" | "ui.activate_session" | "ui.toggle_panel" | "ui.command_palette" |
         "ui.navigate_session" | "ui.get_theme" | "ui.set_theme" |
         "app.state" |
+        "attention.report" |
         "shell.command_history" | "shell.last_result" |
         "shell.read_screen" | "shell.read_scrollback" | "shell.get_status"
     )

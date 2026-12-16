@@ -179,12 +179,12 @@ export function TerminalSearchBar({
     [caseSensitive, decorations, doClose, query, searchAddon],
   );
 
-  // Use onMouseDown+preventDefault for all button actions to prevent focus
-  // being stolen by the terminal underneath before the action completes.
-  const onButtonMouseDown = React.useCallback((e: React.MouseEvent, action: () => void) => {
+  // Keep mouse focus inside the search input (preventing blur back to xterm),
+  // while executing actions in onClick so keyboard activation (Enter/Space)
+  // works identically to pointer clicks.
+  const preventFocusLoss = React.useCallback((e: React.MouseEvent) => {
     e.preventDefault();
     e.stopPropagation();
-    action();
   }, []);
 
   const matchLabel =
@@ -193,6 +193,8 @@ export function TerminalSearchBar({
   return (
     <div
       className="terminalSearchBar"
+      role="search"
+      aria-label="Find in terminal"
       onMouseDown={(e) => { e.stopPropagation(); }}
     >
       <input
@@ -203,43 +205,57 @@ export function TerminalSearchBar({
         onChange={(e) => onQueryChange(e.target.value)}
         onKeyDown={handleKeyDown}
         placeholder="Find…"
+        aria-label="Find in terminal"
         spellCheck={false}
         autoComplete="off"
       />
-      {matchLabel && <span className="terminalSearchCount">{matchLabel}</span>}
+      {matchLabel && (
+        <span className="terminalSearchCount" aria-live="polite">
+          {matchLabel}
+        </span>
+      )}
       <button
         type="button"
         className={`terminalSearchCaseBtn${caseSensitive ? " active" : ""}`}
-        onMouseDown={(e) => onButtonMouseDown(e, () => onCaseSensitiveChange(!caseSensitive))}
+        onMouseDown={preventFocusLoss}
+        onClick={() => onCaseSensitiveChange(!caseSensitive)}
         title="Match case"
+        aria-label="Match case"
+        aria-pressed={caseSensitive}
       >
         Aa
       </button>
       <button
         type="button"
         className="terminalSearchNavBtn"
-        onMouseDown={(e) => onButtonMouseDown(e, () => {
+        onMouseDown={preventFocusLoss}
+        onClick={() => {
           if (query) searchAddon.findPrevious(query, { caseSensitive, decorations });
-        })}
+        }}
         title="Previous match (Shift+Enter)"
+        aria-label="Previous match"
       >
         &#x25B2;
       </button>
       <button
         type="button"
         className="terminalSearchNavBtn"
-        onMouseDown={(e) => onButtonMouseDown(e, () => {
+        onMouseDown={preventFocusLoss}
+        onClick={() => {
           if (query) searchAddon.findNext(query, { caseSensitive, decorations });
-        })}
+        }}
         title="Next match (Enter)"
+        aria-label="Next match"
       >
         &#x25BC;
       </button>
       <button
         type="button"
         className="terminalSearchCloseBtn"
-        onMouseDown={(e) => onButtonMouseDown(e, doClose)}
+        onMouseDown={preventFocusLoss}
+        onClick={doClose}
         title="Close (Escape)"
+        aria-label="Close find bar"
       >
         &#x00D7;
       </button>
