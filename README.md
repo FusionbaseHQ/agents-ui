@@ -21,7 +21,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/license-AGPL%203.0-blue.svg" alt="License">
   <img src="https://img.shields.io/badge/platform-macOS-lightgrey.svg" alt="Platform">
-  <img src="https://img.shields.io/badge/version-0.13.0-green.svg" alt="Version">
+  <img src="https://img.shields.io/badge/version-0.14.0-green.svg" alt="Version">
   <img src="https://img.shields.io/badge/tauri-v2-orange.svg" alt="Tauri">
 </p>
 
@@ -36,8 +36,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/FusionbaseHQ/agents-ui/releases/tag/v0.13.0">
-    <img src="https://img.shields.io/badge/Download-v0.13.0%20(macOS)-brightgreen" alt="Download v0.13.0 for macOS">
+  <a href="https://github.com/FusionbaseHQ/agents-ui/releases/latest">
+    <img src="https://img.shields.io/badge/Download-latest%20(macOS)-brightgreen" alt="Download the latest macOS release">
   </a>
 </p>
 
@@ -50,13 +50,15 @@
 - Real PTY sessions
 - Persistent zellij sessions
 - Split views (saved terminal layouts)
+- [Project Canvas](#project-canvas) with linked windows and named layouts
+- [VNC remote desktops](#remote-desktops) with independent windows for multiple displays
 - SSH host picker (and port forwards)
 - SSH-based projects with remote session creation
 - **Workspaces → Projects → Sessions** organization with a keyboard quick-switch sidebar
 - Prompts & assets
 - Recording & replay
 - Local + SSH file explorer + Monaco editor
-- Rich file viewers (PDF, images, CSV, JSON, Markdown, hex) + embedded browser tabs
+- [Native media playback](docs/media-viewer.md), [3D asset inspection](docs/model-viewer.md), documents, images and embedded browser tabs
 - Context-aware `Cmd/Ctrl+F`: terminal find vs editor find
 - Drag & drop file transfers: **Finder ↔ local ↔ SSH**
 - 11 built-in themes (Dawn, Sepia, Ember, Slate, Midnight, Cobalt, Neon, Forest, Matrix, Synthwave, Quantum)
@@ -79,6 +81,12 @@ Temporary terminals appear above Projects in every workspace. They close with **
 - Working directory tracking and session status (exit codes, closed state)
 - Shell integration via OSC 133 markers (command start/end indicators, exit code dots, and Timeline panel)
 - Session recording and replay. Recording stops at 32 MiB, 100,000 input events or a line exceeding 16 KiB. Incomplete lines are discarded. Older recordings stay on disk until you delete them.
+
+#### Copy from tmux and remote agents
+
+In an SSH session, hold **Option** while dragging over visible output, then press **⌘C** to copy it on your Mac. On Windows or Linux, use **Shift-drag** and **Ctrl+Shift+C**. Ordinary mouse gestures still reach the remote application. **Ctrl+C** still interrupts the foreground command.
+
+For selections spanning tmux history, use tmux copy mode. When tmux or a coding agent sends the selection to the focused terminal via OSC 52, press **⌘C** or click **Copy** on the temporary preview. The app ignores clipboard read requests. If the server keeps the selection in its own buffer, use the local drag shortcut for visible text. **⌘V** pastes through the terminal's existing bracketed paste support.
 
 ### Multi-Agent Support
 - Quick-start shortcuts for **Claude Code**, **Codex**, and **Google Antigravity (`agy`)** (and configurable shortcuts for other agents)
@@ -106,6 +114,27 @@ Tap **Ctrl+Tab** to switch back to the last terminal. Hold **Ctrl** and press **
 - Per-project environments (env vars), optionally encrypted at rest on macOS.
 - Resizable editor layout (terminals + file tree + editor + slide panels).
 
+### Project Canvas
+
+Choose **… → Canvas** on a project or **Canvas View** in the workspace. Use **+** or right-click the background to add a terminal, remote desktop, file tree, browser or Markdown note. In Files, **Open in Canvas** opens the selected file in an editor. Pin a folder to give it its own tree.
+
+- Use the layout name to create, duplicate, rename or switch views. **Windows** brings hidden items back. Sessions stay attached when you hide them or switch layouts.
+- Drag or scroll on the background to pan. Hold **⌘** while scrolling to zoom around the pointer. **Fit All** frames the visible windows and **Auto-Tile** rearranges them. Resizing the app preserves their positions.
+- Drag a link handle onto a parent, or hold **Shift** while dragging a window near an edge to dock it. Move a parent to bring its companions along, or hold **Option** to move it alone. **Hide linked** keeps the parent visible.
+- In a terminal, **Scale** adjusts text as the window grows. **Reflow** adds columns instead. Press **⌘+**, **⌘−** or **⌘0** to adjust or reset text size.
+
+On supported Macs, Metal renders terminals and fitted remote displays in the main window. Open **Workspace Performance** in the command palette to [measure switching and rendering](docs/native-canvas.md).
+
+### Remote desktops
+
+Press **⌘K** and choose **Connect VNC / Remote Desktop…**. Select a direct connection or an SSH tunnel, then enter the host and port. For a Mac that combines two 4K displays in one 7680 × 2160 desktop, automatic splitting gives each screen a separate window over the same connection. Override the display count if needed.
+
+Use **Fit** for the whole display or **1:1** for individual pixels. Hold **Option** and scroll to pan at 1:1. Press **⌃⌥Esc** to release the remote keyboard.
+
+Remote clipboard text can update your Mac clipboard while the viewer has keyboard focus and accepts input. To send text the other way, choose **Keyboard and clipboard → Send clipboard text**. View-only sessions do not synchronize clipboard text.
+
+The JSON-RPC API and MCP tools can open, inspect and control VNC sessions. A connection request returns a session ID while the login is in progress. Wait for `vnc.connected` or check `vnc.status` before sending input. Coordinates refer to the full framebuffer across all displays. The API can capture the desktop even when input is disabled.
+
 ### Files Workspace (Local + SSH)
 - File explorer with a fast, scrollable tree view
 - Open folders in Finder / VS Code (local)
@@ -125,10 +154,13 @@ Tap **Ctrl+Tab** to switch back to the last terminal. Hold **Ctrl** and press **
 - Non-code files open automatically in rich viewers (or pick one via the "view as" switcher):
   - **PDF** — streaming, virtualized rendering with text selection, find-in-page, and an outline sidebar
   - **Images** — zoom / pan / fit
+  - **[Media Player](docs/media-viewer.md)** — play local or SSH video and audio in editor tabs and Canvas windows. Scrub in either direction, step through video frames and capture a frame for an agent.
+  - **[3D Viewport](docs/model-viewer.md)** — orbit GLB, glTF, OBJ, STL, PLY, FBX and OFF models in editor tabs or on the Project Canvas. Inspect geometry and textures, play glTF clips and share four views through the `render_model_sheet` MCP tool.
   - **CSV** tables and **JSON** collapsible tree
   - **Markdown** rendered preview
   - **Hex / byte** viewer with a data inspector for binary files
-- Large files load via chunked range reads; works for both local and SSH files
+- Video and audio use on-demand range reads and a shared in-memory cache. Codec support depends on macOS. Large models can require the complete asset and its textures.
+- Click the player or 3D viewport to focus it. Press **⌘/** to see its keyboard shortcuts.
 
 ### Embedded Browser
 - Native child-WKWebView browser tabs for previewing local servers / HTML output
@@ -160,7 +192,7 @@ Tap **Ctrl+Tab** to switch back to the last terminal. Hold **Ctrl** and press **
 
 ### Prerequisites
 
-- [Node.js](https://nodejs.org/) (v18 or later recommended)
+- [Node.js](https://nodejs.org/) 22.16 or later recommended
 - [Rust](https://rustup.rs/) toolchain
 - [Tauri prerequisites](https://tauri.app/start/prerequisites/) for macOS
 
@@ -172,7 +204,7 @@ git clone https://github.com/FusionbaseHQ/agents-ui.git
 cd agents-ui
 
 # Install dependencies
-npm install
+npm ci
 
 # Run in development mode
 npm run tauri dev
@@ -184,7 +216,9 @@ npm run tauri dev
 bash scripts/build-macos.sh
 ```
 
-The macOS build script remaps developer paths in Rust diagnostics. Find the built application in `src-tauri/target/release/bundle/`.
+The macOS build script remaps developer paths in Rust diagnostics and includes the desktop icons, fonts and matching PDF.js resources. Find the built application in `src-tauri/target/release/bundle/`.
+
+Run `bash scripts/check-release.sh` for local checks. The [0.14.0 macOS checklist](docs/RELEASE_0.14.0.md) covers SSH, upgrades, signing, display recovery and release verification.
 
 ## Usage
 
@@ -293,7 +327,7 @@ Press `Cmd+K` / `Ctrl+K` to open the command palette. Search and access:
 ### Development Mode
 
 ```bash
-npm install
+npm ci
 npm run tauri dev
 ```
 
@@ -301,7 +335,7 @@ This starts the Vite dev server and Tauri development window with hot reload.
 
 ### Fresh Start (Clear Local Data)
 
-To simulate a first launch, run the app with `--clear-data` to remove the saved state + recordings:
+Use `--clear-data` only with a disposable profile or after making a backup. It deletes local workspace state, its backup, recordings, server settings and the workspace cache. The reset runs once per launch with this flag. Reloading the window keeps the new workspace.
 
 ```bash
 # Pass args through to the app binary (note the `--`)
@@ -406,7 +440,8 @@ export const PROCESS_EFFECTS: ProcessEffect[] = [
 
 Agents UI runs local shells and can execute commands with **your user permissions**. Treat agent output as untrusted, and avoid running commands you don’t understand.
 
-- **Optional encryption at rest (macOS):** environment configs, asset templates, and recording inputs can be stored encrypted in the app data directory (with `0600` private file permissions) using a master key stored in **macOS Keychain**. You can also disable encryption (no Keychain prompts) and store data in plaintext.
+- **Storage on macOS** — With Keychain protection enabled, the app encrypts saved VNC passwords, environment settings, asset templates and recording inputs using a key in macOS Keychain. In plaintext mode these values are readable on disk. Remembering a VNC password is optional.
+- **Canvas privacy** — Layouts, note text, URLs and file paths can appear in the local cache and the saved profile in plaintext. Keep credentials out of notes and preview URLs. Save edited files before leaving the app. A forced quit can lose pending edits.
 - **Recordings may include secrets:** recordings can capture what you typed. Use recording sparingly when handling credentials.
 - **SSH host list:** the SSH picker reads `~/.ssh/config` to list host aliases.
 - **Updates** — Agents UI checks GitHub for new releases on startup and periodically. You can also check manually.

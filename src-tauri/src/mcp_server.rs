@@ -1,7 +1,6 @@
-use crate::api_bridge::ApiEventBus;
+use crate::api_bridge::ShellEvents;
 use crate::api_handlers::HandlerContext;
-use crate::api_types::StateChangeNotification;
-use crate::mcp_tools::{self, CommandCompletion, CommandCompletionBuffers, IdleNotifications, OutputBuffer, OutputBuffers, SessionNotifications};
+use crate::mcp_tools;
 use crate::server_control::ServerControl;
 use axum::http::{HeaderMap, HeaderValue};
 use axum::{extract::State, http::StatusCode, response::IntoResponse, routing::post, Router};
@@ -48,12 +47,7 @@ pub fn get_or_init_auth_token() -> String {
 
 struct McpState {
     ctx: Arc<HandlerContext>,
-    output_buffers: OutputBuffers,
-    completion_buffers: CommandCompletionBuffers,
-    idle_notifications: IdleNotifications,
-    output_waiters: SessionNotifications,
-    completion_waiters: SessionNotifications,
-    idle_waiters: SessionNotifications,
+    shell: ShellEvents,
     session_id: String,
     app_version: String,
     auth_token: String,
@@ -81,12 +75,6 @@ async fn start_mcp_server_inner(
     sc: Option<Arc<ServerControl>>,
 ) {
     let ctx = Arc::new(HandlerContext::new(app_handle.clone()));
-    let output_buffers: OutputBuffers = app_handle.state::<OutputBuffers>().inner().clone();
-    let completion_buffers: CommandCompletionBuffers = Default::default();
-    let idle_notifications: IdleNotifications = Default::default();
-    let output_waiters: SessionNotifications = Default::default();
-    let completion_waiters: SessionNotifications = Default::default();
-    let idle_waiters: SessionNotifications = Default::default();
     let app_version = app_handle
         .config()
         .version
@@ -105,59 +93,13 @@ async fn start_mcp_server_inner(
     let auth_token = get_or_init_auth_token();
 
     let state = Arc::new(McpState {
+        shell: ctx.event_bus.subscribe_shell(),
         ctx,
-        output_buffers: output_buffers.clone(),
-        completion_buffers: completion_buffers.clone(),
-        idle_notifications: idle_notifications.clone(),
-        output_waiters: output_waiters.clone(),
-        completion_waiters: completion_waiters.clone(),
-        idle_waiters: idle_waiters.clone(),
         session_id,
         app_version,
         auth_token: auth_token.clone(),
         auth_failures: Mutex::new(VecDeque::new()),
     });
-
-    // Spawn output buffer background task
-    let buffers_clone = output_buffers.clone();
-    let completions_clone = completion_buffers.clone();
-    let idle_clone = idle_notifications.clone();
-    let output_waiters_clone = output_waiters.clone();
-    let completion_waiters_clone = completion_waiters.clone();
-    let idle_waiters_clone = idle_waiters.clone();
-    let event_bus = app_handle.state::<ApiEventBus>().inner().clone();
-    let mut event_rx = event_bus.sender().subscribe();
-
-    struct AbortOnDrop(tokio::task::JoinHandle<()>);
-    impl Drop for AbortOnDrop {
-        fn drop(&mut self) {
-            self.0.abort();
-        }
-    }
-
-    let _event_task_guard = AbortOnDrop(tokio::spawn(async move {
-        loop {
-            match event_rx.recv().await {
-                Ok(notification) => {
-                    handle_event_notification(
-                        &buffers_clone,
-                        &completions_clone,
-                        &idle_clone,
-                        &output_waiters_clone,
-                        &completion_waiters_clone,
-                        &idle_waiters_clone,
-                        &notification,
-                    ).await;
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                    eprintln!("[mcp] output buffer lagged, missed {n} events");
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                    break;
-                }
-            }
-        }
-    }));
 
     // Bind to fixed port, fall back to dynamic
     let listener = match TcpListener::bind(format!("127.0.0.1:{MCP_PORT}")).await {
@@ -283,73 +225,6 @@ async fn start_mcp_server_inner(
                 }
             }
         }
-    }
-}
-
-async fn handle_event_notification(
-    buffers: &OutputBuffers,
-    completion_buffers: &CommandCompletionBuffers,
-    idle_notifications: &IdleNotifications,
-    output_waiters: &SessionNotifications,
-    completion_waiters: &SessionNotifications,
-    idle_waiters: &SessionNotifications,
-    notification: &StateChangeNotification,
-) {
-    match notification.event.as_str() {
-        "sessions.output" => {
-            if let (Some(session_id), Some(output)) = (
-                notification.data.get("sessionId").and_then(|v| v.as_str()),
-                notification.data.get("output").and_then(|v| v.as_str()),
-            ) {
-                {
-                    let mut bufs = buffers.lock().await;
-                    bufs.entry(session_id.to_string())
-                        .or_insert_with(OutputBuffer::new)
-                        .append(output.to_string());
-                }
-                mcp_tools::notify_session(output_waiters, session_id).await;
-            }
-        }
-        "shell.command_complete" => {
-            if let Some(session_id) = notification.data.get("sessionId").and_then(|v| v.as_str()) {
-                let completion = CommandCompletion {
-                    command: notification.data.get("command").and_then(|v| v.as_str()).map(|s| s.to_string()),
-                    exit_code: notification.data.get("exitCode").and_then(|v| v.as_i64()),
-                    output: notification.data.get("output").and_then(|v| v.as_str()).map(|s| s.to_string()),
-                    duration_ms: notification.data.get("durationMs").and_then(|v| v.as_i64()),
-                };
-                {
-                    let mut bufs = completion_buffers.lock().await;
-                    let entries = bufs.entry(session_id.to_string()).or_insert_with(Vec::new);
-                    entries.push(completion);
-                    // Cap at MAX_COMPLETIONS_PER_SESSION
-                    while entries.len() > mcp_tools::MAX_COMPLETIONS_PER_SESSION {
-                        entries.remove(0);
-                    }
-                }
-                mcp_tools::notify_session(completion_waiters, session_id).await;
-            }
-        }
-        "shell.prompt_ready" => {
-            if let (Some(session_id), Some(timestamp)) = (
-                notification.data.get("sessionId").and_then(|v| v.as_str()),
-                notification.data.get("timestamp").and_then(|v| v.as_u64()),
-            ) {
-                {
-                    let mut notifs = idle_notifications.lock().await;
-                    let entries = notifs.entry(session_id.to_string()).or_insert_with(Vec::new);
-                    entries.push(timestamp);
-                    while entries.len() > mcp_tools::MAX_IDLE_NOTIFICATIONS_PER_SESSION {
-                        entries.remove(0);
-                    }
-                }
-                mcp_tools::notify_session(idle_waiters, session_id).await;
-            }
-        }
-        "sessions.exit" => {
-            // Keep buffer around so output can still be read after exit
-        }
-        _ => {}
     }
 }
 
@@ -574,12 +449,7 @@ async fn process_mcp_message(state: &McpState, msg: &Value) -> (Option<Value>, b
 
             match mcp_tools::call_tool(
                 &state.ctx,
-                &state.output_buffers,
-                &state.completion_buffers,
-                &state.idle_notifications,
-                &state.output_waiters,
-                &state.completion_waiters,
-                &state.idle_waiters,
+                &state.shell.inbox,
                 tool_name,
                 arguments,
             ).await {
@@ -611,6 +481,164 @@ async fn process_mcp_message(state: &McpState, msg: &Value) -> (Option<Value>, b
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api_types::{EventData, StateChangeNotification};
+
+    #[tokio::test]
+    async fn terminal_events_share_bytes_and_preserve_wire_format_and_read_order() {
+        use crate::api_types::{EventPayload, JsonRpcNotification};
+        let bus = crate::api_bridge::ApiEventBus::default();
+        let (events, mut receiver) = bus.subscribe();
+        events.update(vec![Arc::new(crate::api_types::Subscription {
+            id: "one".into(),
+            events: vec!["sessions.output".into()],
+            filter: None,
+        })]);
+        let shell = bus.subscribe_shell();
+        let text = Arc::new("\x1b[32mfirst\x1b[0m\r\n🚀".to_string());
+        bus.terminal(Arc::from("a")).output(&text);
+        let received = receiver.recv().await.unwrap();
+        let EventData::Output { output, .. } = &received.data else {
+            panic!("expected PTY")
+        };
+        assert!(Arc::ptr_eq(&text, output));
+        assert_eq!(received.data.session_id(), Some("a"));
+        let notif = JsonRpcNotification::new(
+            "event",
+            EventPayload {
+                subscription_id: "one",
+                event: &received.event,
+                data: &received.data,
+            },
+        );
+        assert_eq!(
+            serde_json::to_value(notif).unwrap(),
+            json!({
+                "jsonrpc": "2.0", "method": "event",
+                "params": {"subscriptionId":"one","event":"sessions.output",
+                    "data":{"sessionId":"a","output":text.as_str()}}
+            })
+        );
+        let bridge: StateChangeNotification = serde_json::from_value(json!({
+            "event": "sessions.output", "data": {"sessionId":"a", "output":"second"}
+        }))
+        .unwrap();
+        bus.publish(bridge);
+        assert!(shell.inbox.completion("a", Instant::now()).await.is_none());
+        assert_eq!(bus.output().read("a", true), format!("{text}second"));
+        assert_eq!(bus.output().read("a", false), "");
+    }
+
+    #[tokio::test]
+    async fn mcp_history_survives_a_busy_neighbor_and_does_not_buffer_while_disabled() {
+        let bus = crate::api_bridge::ApiEventBus::default();
+        let mut quiet = bus.terminal(Arc::from("quiet"));
+        let mut busy = bus.terminal(Arc::from("busy"));
+        let reply = Arc::new("only once".to_owned());
+        quiet.output(&reply);
+        let subscription = bus.subscribe_shell();
+        let previous = bus.subscribe_shell();
+        let prompt: StateChangeNotification = serde_json::from_value(json!({
+            "event":"shell.command_complete", "data":{"sessionId":"quiet","output":"ok"}
+        }))
+        .unwrap();
+        bus.publish(prompt);
+        quiet.output(&reply);
+        let character = Arc::new("x".into());
+        for _ in 0..20_000 {
+            busy.output(&character);
+        }
+        let result = subscription
+            .inbox
+            .completion("quiet", Instant::now())
+            .await
+            .unwrap();
+        assert_eq!(result["output"], "ok");
+        assert!(subscription
+            .inbox
+            .completion("quiet", Instant::now())
+            .await
+            .is_none());
+        assert_eq!(bus.output().read("quiet", true), "only once");
+        drop(previous);
+        quiet.output(&reply);
+        drop(subscription);
+        quiet.output(&reply);
+        let _restart = bus.subscribe_shell();
+        assert_eq!(bus.output().read("busy", true), "x".repeat(20_000));
+        assert_eq!(bus.output().read("quiet", true), "only once");
+        assert_eq!(bus.output().read("quiet", true), "");
+    }
+
+    #[tokio::test]
+    async fn mcp_history_keeps_completions_during_a_stalled_consumer_across_48_sessions() {
+        let bus = crate::api_bridge::ApiEventBus::default();
+        let client = bus.subscribe_shell();
+        // Do not yield until every event has arrived. Interleaved bursts
+        // exceed the former global channel but fit each session's history.
+        for n in 0..48 {
+            for index in 0..if n == 0 { 1 } else { 32 } {
+                for event in ["shell.command_complete", "shell.prompt_ready"] {
+                    bus.publish(StateChangeNotification {
+                        event: event.into(),
+                        data: EventData::State(Arc::new(json!({
+                            "sessionId": n.to_string(), "exitCode": index, "timestamp": index
+                        }))),
+                    });
+                }
+            }
+        }
+        for n in 0..48 {
+            let id = n.to_string();
+            for index in 0..if n == 0 { 1 } else { 32 } {
+                let result = client.inbox.completion(&id, Instant::now()).await.unwrap();
+                assert_eq!(result["exitCode"], index);
+                assert_eq!(result["sessionId"], id);
+            }
+            assert!(client.inbox.completion(&id, Instant::now()).await.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_history_release_preserves_live_restorable_and_recent_exits() {
+        let bus = crate::api_bridge::ApiEventBus::default();
+        let subscription = bus.subscribe_shell();
+        let payload = Arc::new("last line".to_string());
+        assert!(!bus.schedule_cleanup());
+        let past = std::time::Instant::now() - std::time::Duration::from_secs(1);
+        for id in ["live", "retained", "closed"] {
+            bus.terminal(Arc::from(id)).output(&payload);
+            subscription
+                .inbox
+                .finish(id, Arc::new(json!({"output":"ok"})));
+            if id != "live" {
+                bus.exit_event(id, Some(0));
+            }
+        }
+        let retained = || ["retained".to_owned()].into_iter().collect();
+        assert!(bus.schedule_cleanup());
+        assert!(!bus.schedule_cleanup());
+        assert!(bus.release_finished(past, retained));
+        assert!(bus.output().contains("closed"));
+        assert!(!bus.schedule_cleanup());
+        assert!(!bus.release_finished(std::time::Instant::now(), retained));
+        assert!(subscription
+            .inbox
+            .completion("closed", Instant::now())
+            .await
+            .is_none());
+        assert!(subscription
+            .inbox
+            .completion("retained", Instant::now())
+            .await
+            .is_some());
+        assert_eq!(bus.output().read("closed", true), "");
+        assert!(bus.output().contains("retained"));
+        assert!(bus.schedule_cleanup());
+        assert!(!bus.release_finished(std::time::Instant::now(), Default::default));
+        assert!(!bus.output().contains("retained"));
+        assert!(!bus.schedule_cleanup());
+        assert_eq!(bus.output().read("live", true), "last line");
+    }
 
     #[test]
     fn loopback_host_validation_blocks_dns_rebinding() {

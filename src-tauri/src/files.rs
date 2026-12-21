@@ -1,4 +1,5 @@
 use serde::Serialize;
+pub(crate) mod picker;
 use std::{
     collections::VecDeque,
     ffi::OsStr,
@@ -18,7 +19,7 @@ pub(crate) const NON_UTF8_FILESYSTEM_PATH_ERROR: &str =
     "filesystem path contains a name that is not valid UTF-8";
 static NEXT_TEXT_WRITE_STAGE_ID: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
-const FILE_SEARCH_IGNORED_DIRS: &[&str] = &[
+const FILE_SAMPLE_IGNORED_DIRS: &[&str] = &[
     ".git",
     ".hg",
     ".svn",
@@ -33,12 +34,9 @@ const FILE_SEARCH_IGNORED_DIRS: &[&str] = &[
     ".venv",
     "venv",
     "__pycache__",
-    ".npm",
-    ".pnpm-store",
-    ".yarn",
 ];
 
-#[derive(Serialize, Clone)]
+#[derive(Serialize, Clone, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct FsEntry {
     pub name: String,
@@ -58,6 +56,8 @@ pub struct LocalFolder {
 pub struct FileProbe {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file_root: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
     pub size: u64,
     pub mtime_ms: Option<u64>,
     pub kind: String,
@@ -66,6 +66,20 @@ pub struct FileProbe {
     pub has_nul: bool,
     pub valid_utf8: bool,
     pub is_large_text: bool,
+}
+
+impl FileProbe {
+    fn editable_text(&self) -> bool {
+        self.kind == "text" && self.valid_utf8 && !self.has_nul && !self.is_large_text
+    }
+
+    // Sample classification allows a split UTF-8 character at the boundary.
+    // An editable document must contain the complete, valid byte stream.
+    pub(crate) fn include_complete_text(&mut self, bytes: impl Into<Vec<u8>> + AsRef<[u8]>) {
+        if self.editable_text() && bytes.as_ref().len() as u64 == self.size {
+            self.content = String::from_utf8(bytes.into()).ok();
+        }
+    }
 }
 
 fn mtime_ms(meta: &fs::Metadata) -> Option<u64> {
@@ -180,9 +194,7 @@ pub(crate) fn probe_from_sample(
     let image = raster_image_type(sample, path);
     let is_pdf = looks_like_pdf(sample);
     let is_xlsx = looks_like_xlsx(sample, path);
-    let has_nul = sample[..sample.len().min(BINARY_CHECK_BYTES)]
-        .iter()
-        .any(|b| *b == 0);
+    let has_nul = sample[..sample.len().min(BINARY_CHECK_BYTES)].contains(&0);
     let valid_utf8 = sample_is_valid_utf8(sample);
     // Detect PDFs before the text/binary fallthrough: small PDFs can look like
     // valid UTF-8 text near the header, so the magic-byte check must win.
@@ -212,6 +224,7 @@ pub(crate) fn probe_from_sample(
     };
     FileProbe {
         file_root: None,
+        content: None,
         size,
         mtime_ms,
         kind: kind.to_string(),
@@ -382,7 +395,7 @@ fn rename_in_same_directory_no_replace(
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         let directory = File::open(directory_path)?;
-        return rename_no_replace_in_open_dir(&directory, source_name, destination_name);
+        rename_no_replace_in_open_dir(&directory, source_name, destination_name)
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -402,7 +415,7 @@ fn ensure_root_dir(root: &Path) -> Result<PathBuf, String> {
     canonicalize_existing(root)
 }
 
-fn ensure_within_root(root: &Path, path: &Path) -> Result<PathBuf, String> {
+pub(crate) fn ensure_within_root(root: &Path, path: &Path) -> Result<PathBuf, String> {
     resolve_root_and_path(root, path).map(|(_, file)| file)
 }
 
@@ -501,25 +514,26 @@ fn read_directory_entries(dir: &Path) -> Result<Vec<FsEntry>, String> {
         });
     }
 
-    // Pre-compute lowercase names to avoid O(n log n) string allocations during sort.
-    let mut sortable: Vec<(String, FsEntry)> = entries
-        .into_iter()
-        .map(|e| (e.name.to_lowercase(), e))
-        .collect();
-    sortable.sort_by(|(ka, a), (kb, b)| {
-        match (a.is_dir, b.is_dir) {
-            (true, false) => std::cmp::Ordering::Less,
-            (false, true) => std::cmp::Ordering::Greater,
-            _ => ka.cmp(kb),
-        }
-    });
-    let entries: Vec<FsEntry> = sortable.into_iter().map(|(_, e)| e).collect();
-
+    sort_fs_entries(&mut entries);
     Ok(entries)
 }
 
+/// Keep directories first and preserve source order for case-folding ties.
+/// A mixed-case SSH listing used to allocate two strings per comparison.
+pub(crate) fn sort_fs_entries(entries: &mut [FsEntry]) {
+    if entries.iter().all(|e| {
+        e.name
+            .bytes()
+            .all(|b| b.is_ascii() && !b.is_ascii_uppercase())
+    }) {
+        entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
+    } else {
+        entries.sort_by_cached_key(|e| (!e.is_dir, e.name.to_lowercase()));
+    }
+}
+
 fn is_file_search_ignored_dir(name: &str) -> bool {
-    FILE_SEARCH_IGNORED_DIRS.iter().any(|ignored| *ignored == name)
+    matches!(name, ".npm" | ".pnpm-store" | ".yarn") || FILE_SAMPLE_IGNORED_DIRS.contains(&name)
 }
 
 fn file_search_sort_key(name: &str) -> (bool, String) {
@@ -542,6 +556,15 @@ pub(crate) fn search_fs_entries_sync(
     query: String,
     limit: Option<usize>,
 ) -> Result<Vec<FsEntry>, String> {
+    search_files(root, query, limit, None)
+}
+
+fn search_files(
+    root: String,
+    query: String,
+    limit: Option<usize>,
+    scan: Option<picker::Scan>,
+) -> Result<Vec<FsEntry>, String> {
     let root = ensure_root_dir(Path::new(&root))?;
     path_to_utf8(&root)?;
     let query = query.trim().to_lowercase();
@@ -555,6 +578,9 @@ pub(crate) fn search_fs_entries_sync(
     let mut scanned_dirs = 0usize;
 
     while let Some(dir) = queue.pop_front() {
+        if scan.is_some_and(picker::Scan::cancelled) {
+            return Ok(Vec::new());
+        }
         if out.len() >= limit || scanned_dirs >= MAX_FILE_SEARCH_DIRS {
             break;
         }
@@ -565,17 +591,48 @@ pub(crate) fn search_fs_entries_sync(
             Err(_) => continue,
         };
         let mut dirs: Vec<(String, PathBuf)> = Vec::new();
-        // Store optional canonical target for symlinks; defer stat()/metadata() until query matches.
+        // Most entries do not match. Fold the parent only once and filter
+        // before allocating full paths or sorting a large directory.
+        let relative = dir
+            .strip_prefix(&root)
+            .map_err(|_| "file search path escaped root".to_string())?;
+        let mut folded = os_str_to_utf8(relative.as_os_str())?.to_lowercase();
+        if !folded.is_empty() {
+            folded.push(std::path::MAIN_SEPARATOR);
+        }
+        let prefix = folded.len();
+        let parent_matches = folded.contains(&query);
         let mut files: Vec<(String, PathBuf, Option<PathBuf>)> = Vec::new();
 
-        for item in read_dir.flatten() {
+        for (index, item) in read_dir.flatten().enumerate() {
+            if index % 64 == 0 && scan.is_some_and(picker::Scan::cancelled) {
+                return Ok(Vec::new());
+            }
             let file_name = item.file_name();
-            let name = os_str_to_utf8(&file_name)?.to_owned();
-            let path = item.path();
+            let name = os_str_to_utf8(&file_name)?;
             let file_type = match item.file_type() {
                 Ok(file_type) => file_type,
                 Err(_) => continue,
             };
+            if file_type.is_dir() {
+                if !is_file_search_ignored_dir(name) {
+                    dirs.push((name.to_owned(), item.path()));
+                }
+                continue;
+            }
+            if !parent_matches {
+                folded.truncate(prefix);
+                if name.is_ascii() {
+                    folded.push_str(name);
+                    folded[prefix..].make_ascii_lowercase();
+                } else {
+                    folded.push_str(&name.to_lowercase());
+                }
+                if !folded.contains(&query) {
+                    continue;
+                }
+            }
+            let path = item.path();
             // Search is rooted traversal, not a filesystem browser. Never
             // follow symlinked directories outside the root or into cycles.
             if file_type.is_symlink() {
@@ -583,42 +640,40 @@ pub(crate) fn search_fs_entries_sync(
                     Ok(target) if target.starts_with(&root) && target.is_file() => target,
                     _ => continue,
                 };
-                files.push((name, path, Some(target)));
+                files.push((name.to_owned(), path, Some(target)));
                 continue;
             }
-            if file_type.is_dir() {
-                if !is_file_search_ignored_dir(&name) {
-                    dirs.push((name, path));
-                }
-            } else if file_type.is_file() {
-                files.push((name, path, None));
+            if file_type.is_file() {
+                files.push((name.to_owned(), path, None));
             }
         }
 
-        dirs.sort_by_key(|(name, _)| file_search_sort_key(name));
-        files.sort_by_key(|(name, _path, _target)| file_search_sort_key(name));
+        dirs.sort_by_cached_key(|(name, _)| file_search_sort_key(name));
+        files.sort_by_cached_key(|(name, _path, _target)| file_search_sort_key(name));
 
         for (name, path, symlink_target) in files {
-            let rel_path = path
-                .strip_prefix(&root)
-                .map_err(|_| "file search path escaped root".to_string())?;
-            let rel = path_to_utf8(rel_path)?.to_lowercase();
-            if name.to_lowercase().contains(&query) || rel.contains(&query) {
-                let stat_path = symlink_target.as_deref().unwrap_or(path.as_path());
-                let size = fs::metadata(stat_path).map(|meta| meta.len()).unwrap_or(0);
-                out.push(FsEntry {
-                    name,
-                    path: path_to_utf8(&path)?,
-                    is_dir: false,
-                    size,
-                });
-                if out.len() >= limit {
-                    break;
-                }
+            let stat_path = symlink_target.as_deref().unwrap_or(path.as_path());
+            // The picker transfers paths only. Other callers still get sizes.
+            let size = if scan.is_some() {
+                0
+            } else {
+                fs::metadata(stat_path).map(|meta| meta.len()).unwrap_or(0)
+            };
+            out.push(FsEntry {
+                name,
+                path: path_to_utf8(&path)?,
+                is_dir: false,
+                size,
+            });
+            if out.len() >= limit {
+                break;
             }
         }
 
         for (_name, path) in dirs {
+            if scanned_dirs + queue.len() >= MAX_FILE_SEARCH_DIRS {
+                break;
+            }
             queue.push_back(path);
         }
     }
@@ -650,10 +705,7 @@ pub(crate) fn read_text_file_sync(root: String, path: String) -> Result<String, 
     }
 
     let bytes = fs::read(&file).map_err(|e| format!("read failed: {e}"))?;
-    if bytes[..bytes.len().min(BINARY_CHECK_BYTES)]
-        .iter()
-        .any(|b| *b == 0)
-    {
+    if bytes[..bytes.len().min(BINARY_CHECK_BYTES)].contains(&0) {
         return Err("binary files are not supported".to_string());
     }
 
@@ -661,13 +713,19 @@ pub(crate) fn read_text_file_sync(root: String, path: String) -> Result<String, 
 }
 
 #[tauri::command]
-pub async fn probe_file(root: String, path: String) -> Result<FileProbe, String> {
-    tauri::async_runtime::spawn_blocking(move || probe_file_sync(root, path))
-        .await
-        .map_err(|e| format!("probe_file task failed: {e}"))?
+pub async fn probe_file(
+    root: String,
+    path: String,
+    include_text: Option<bool>,
+) -> Result<FileProbe, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        probe_file_sync(root, path, include_text.unwrap_or(false))
+    })
+    .await
+    .map_err(|e| format!("probe_file task failed: {e}"))?
 }
 
-fn probe_file_sync(root: String, path: String) -> Result<FileProbe, String> {
+fn probe_file_sync(root: String, path: String, include_text: bool) -> Result<FileProbe, String> {
     let root = Path::new(&root);
     let path = Path::new(&path);
     let (root, file) = resolve_root_and_path(root, path)?;
@@ -685,6 +743,18 @@ fn probe_file_sync(root: String, path: String) -> Result<FileProbe, String> {
             .map_err(|e| format!("read failed: {e}"))?;
     }
     let mut probe = probe_from_sample(size, mtime_ms(&meta), &sample, Some(&file));
+    if include_text && probe.editable_text() {
+        // Continue on the same handle. One extra byte detects growth since
+        // fstat, including zero-sized virtual files. Never return a prefix.
+        let remaining = size as usize - sample.len() + 1;
+        if remaining > 1 {
+            sample.reserve_exact(remaining);
+        }
+        f.take(remaining as u64)
+            .read_to_end(&mut sample)
+            .map_err(|e| format!("read failed: {e}"))?;
+        probe.include_complete_text(sample);
+    }
     // Older projects may have a symlink as their initial root. Keep the
     // resolved root for tabs opened before the first folder change.
     probe.file_root = Some(path_to_utf8(&root)?);
@@ -1363,10 +1433,10 @@ mod tests {
 
     static TEST_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-    struct TestDir(PathBuf);
+    pub(super) struct TestDir(PathBuf);
 
     impl TestDir {
-        fn new(label: &str) -> Self {
+        pub(super) fn new(label: &str) -> Self {
             let unique = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .expect("system clock must be after Unix epoch")
@@ -1380,11 +1450,11 @@ mod tests {
             Self(path)
         }
 
-        fn path(&self) -> &Path {
+        pub(super) fn path(&self) -> &Path {
             &self.0
         }
 
-        fn utf8_path(&self) -> String {
+        pub(super) fn utf8_path(&self) -> String {
             path_to_utf8(self.path()).expect("test directory path must be UTF-8")
         }
     }
@@ -1393,6 +1463,61 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn editor_probe_reuses_only_complete_valid_text() {
+        let temp = TestDir::new("editor");
+        let path = temp.path().join("example.rs");
+        let read = |include| {
+            probe_file_sync(temp.utf8_path(), path_to_utf8(&path).unwrap(), include).unwrap()
+        };
+        for text in [
+            String::new(),
+            "\u{feff}let test = \"🚀\";\r\n".into(),
+            "x".repeat(PROBE_BYTES - 1) + "🚀\n",
+            "x".repeat(MAX_TEXT_FILE_BYTES as usize),
+        ] {
+            fs::write(&path, &text).unwrap();
+            let meta = serde_json::to_value(read(false)).unwrap();
+            assert!(meta.get("content").is_none());
+            let mut probe = read(true);
+            assert_eq!(probe.content.take(), Some(text));
+            assert_eq!(serde_json::to_value(probe).unwrap(), meta);
+        }
+        for bad in [
+            vec![b'x'; MAX_TEXT_FILE_BYTES as usize + 1],
+            b"%PDF-1.6\n".to_vec(),
+            b"hello\0world".to_vec(),
+            b"half\xf0\x9f".to_vec(),
+            [vec![b'a'; PROBE_BYTES], vec![0xff]].concat(),
+        ] {
+            fs::write(&path, &bad).unwrap();
+            assert!(read(true).content.is_none());
+        }
+    }
+
+    #[test]
+    fn editor_probe_never_promotes_partial_remote_samples() {
+        let sample = b"abc";
+        for size in [0, 2, 3, 4, u64::MAX] {
+            let mut probe = probe_from_sample(size, None, sample, None);
+            probe.include_complete_text(sample.as_slice());
+            assert_eq!(probe.content.as_deref(), (size == 3).then_some("abc"));
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn editor_probe_preserves_the_workspace_boundary() {
+        let temp = TestDir::new("editor-root");
+        let dir = temp.path().join("project");
+        fs::create_dir(&dir).unwrap();
+        let file = temp.path().join("outside.rs");
+        fs::write(&file, "example").unwrap();
+        let alias = dir.join("inside.rs");
+        std::os::unix::fs::symlink(&file, &alias).unwrap();
+        assert!(probe_file_sync(path_to_utf8(&dir).unwrap(), path_to_utf8(&alias).unwrap(), true).is_err());
     }
 
     #[test]
@@ -1413,7 +1538,7 @@ mod tests {
         assert_eq!(folder.path, empty.path);
         assert_eq!(folder.entries.len(), 1);
         assert_eq!(folder.entries[0].path, format!("{}/notes.txt", folder.path));
-        let probe = probe_file_sync(path.into(), folder.entries[0].path.clone()).unwrap();
+        let probe = probe_file_sync(path.into(), folder.entries[0].path.clone(), false).unwrap();
         assert_eq!(probe.file_root.as_deref(), Some(folder.path.as_str()));
         assert!(open_local_folder_sync(file.to_str().unwrap()).is_err());
         assert!(open_local_folder_sync("relative").is_err());
@@ -1883,6 +2008,45 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].name, "LowerCase");
         assert_eq!(fs::read(dir.path().join("LowerCase")).expect("read renamed file"), b"content");
+    }
+
+    #[test]
+    fn listing_sort_preserves_directory_order_unicode_and_ties() {
+        for names in [
+            ["file", ".x", "line\nbreak", "a", "file", "  "],
+            ["Ångström", "İ", "LINE\nbreak", "åNGSTRÖM", "i", "Σ"],
+        ] {
+            let mut entries: Vec<_> = names
+                .iter()
+                .cycle()
+                .take(names.len() * 2)
+                .enumerate()
+                .map(|(index, name)| FsEntry {
+                    name: name.to_string(),
+                    path: format!("/{index}"),
+                    is_dir: index >= names.len(),
+                    size: 0,
+                })
+                .collect();
+            let mut expected = entries.clone();
+            expected.sort_by_key(|e| (!e.is_dir, e.name.to_lowercase()));
+            sort_fs_entries(&mut entries);
+            assert!(entries == expected);
+        }
+    }
+
+    #[test]
+    fn local_search_matches_parent_and_file_across_path_boundaries() {
+        let root = TestDir::new("search-case");
+        let parent = root.path().join("Source");
+        fs::create_dir(&parent).unwrap();
+        fs::write(parent.join("Mod.rs"), b"").unwrap();
+        fs::write(parent.join(".mod.rs"), b"").unwrap();
+        let hits = search_fs_entries(root.utf8_path(), "SOURCE".into(), None).unwrap();
+        assert_eq!(hits.iter().map(|e| &*e.name).collect::<Vec<_>>(), ["Mod.rs", ".mod.rs"]);
+        let hits = search_fs_entries(root.utf8_path(), "ce/mo".into(), None).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].name, "Mod.rs");
     }
 
     #[cfg(unix)]

@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
+import { trackDivider } from "../utils/dividerDrag";
+import { holdTranscript } from "./transcriptResize";
+import { runAgentPrompt } from "./agentTransport";
 import { Icon } from "../components/Icon";
 import { showToast } from "../ui";
 import {
@@ -15,11 +17,13 @@ import { ConversationList } from "./ConversationList";
 import { CODEX_MODELS, DEFAULT_CODEX_MODEL, codexModel } from "./codexModels";
 import { OrchestratePanel } from "./OrchestratePanel";
 import { ChatRun, updateConversation } from "./chatRun";
+import { StreamSyntax } from "./streamSyntax";
+import type { Highlighted } from "./codeTokens";
 import {
   loadAgentSettings,
   saveAgentSettings,
   loadConversations,
-  saveConversations,
+  ConversationWriter,
 } from "./agentStorage";
 import type {
   AgentMessage,
@@ -38,6 +42,16 @@ type Props = {
   onCreateTaskSession?: (command: string, name: string) => Promise<string>;
   onActivateSession?: (sessionId: string) => void;
 };
+
+// Changing the selected terminal or typing into the composer leaves the
+// published message array intact. Skip walking the transcript in both cases.
+const Messages = React.memo(function Messages({ messages, highlight }: {
+  messages: AgentMessage[];
+  highlight?: Highlighted;
+}) {
+  return messages.map((message, index) => <AgentMessageView key={message.id} message={message}
+    highlight={index === messages.length - 1 ? highlight : undefined} />);
+});
 
 let runSeqCounter = 0;
 function nextClientRunId(prefix: string): string {
@@ -142,15 +156,9 @@ export function AgentPanel({ onClose, projectBasePath, onCreateTerminalSession, 
     // so users never land on a blank panel when projectBasePath is absent.
     return loaded.mode === "orchestrate" ? { ...loaded, mode: "chat" } : loaded;
   });
-  const [{ conversations: initialConversations, activeConvId: initialActiveConvId }] = useState(() => {
-    const conversations = loadConversations();
-    return {
-      conversations,
-      activeConvId: conversations.length > 0 ? conversations[0].id : null,
-    };
-  });
-  const [conversations, setConversations] = useState<AgentConversation[]>(initialConversations);
-  const [activeConvId, setActiveConvId] = useState<string | null>(initialActiveConvId);
+  const [writer] = useState(() => new ConversationWriter(loadConversations()));
+  const [conversations, setConversations] = useState(() => writer.current);
+  const [activeConvId, setActiveConvId] = useState<string | null>(() => writer.current[0]?.id ?? null);
   const [input, setInput] = useState("");
   const [runningConvId, setRunningConvId] = useState<string | null>(null);
   const running = runningConvId !== null;
@@ -162,10 +170,10 @@ export function AgentPanel({ onClose, projectBasePath, onCreateTerminalSession, 
   const [mcpRegResult, setMcpRegResult] = useState<McpRegistrationResult | null>(null);
   const [mcpRegLoading, setMcpRegLoading] = useState(false);
   const [inputAreaHeight, setInputAreaHeight] = useState<number | null>(null);
-  const inputAreaResizeRef = useRef<{ startY: number; startHeight: number } | null>(null);
   const inputAreaRef = useRef<HTMLDivElement | null>(null);
   const runRef = useRef<ChatRun | null>(null);
-  const listenersReadyRef = useRef<Promise<boolean> | null>(null);
+  const syntaxRef = useRef<StreamSyntax | null>(null);
+  const [highlight, setHighlight] = useState<Highlighted>();
   const resizeCleanupRef = useRef<(() => void) | null>(null);
   const messagesRef = useRef<HTMLDivElement | null>(null);
   const followReplyRef = useRef(true);
@@ -173,8 +181,6 @@ export function AgentPanel({ onClose, projectBasePath, onCreateTerminalSession, 
   const modelDropdownRef = useRef<HTMLDivElement | null>(null);
   const effortDropdownRef = useRef<HTMLDivElement | null>(null);
   const activeConvIdRef = useRef(activeConvId);
-  const latestConversationsRef = useRef<AgentConversation[]>(initialConversations);
-  const conversationSaveTimerRef = useRef<number | null>(null);
   const saveImmediatelyRef = useRef(false);
 
   const doMcpRegistration = useCallback(async () => {
@@ -233,42 +239,26 @@ export function AgentPanel({ onClose, projectBasePath, onCreateTerminalSession, 
     saveAgentSettings(settings);
   }, [settings]);
 
-  // Persist conversations. Debounced while streaming; a completed run saves
-  // immediately (saveImmediatelyRef) so quitting the app right after a
-  // response can't lose it to the debounce window.
+  // Debounce streaming updates. A completed run saves immediately.
   useEffect(() => {
-    latestConversationsRef.current = conversations;
-    if (conversationSaveTimerRef.current !== null) {
-      window.clearTimeout(conversationSaveTimerRef.current);
-      conversationSaveTimerRef.current = null;
-    }
-    if (saveImmediatelyRef.current) {
-      saveImmediatelyRef.current = false;
-      saveConversations(conversations);
-      return;
-    }
-    conversationSaveTimerRef.current = window.setTimeout(() => {
-      conversationSaveTimerRef.current = null;
-      saveConversations(latestConversationsRef.current);
-    }, 500);
-  }, [conversations, running]);
+    writer.update(conversations, saveImmediatelyRef.current);
+    saveImmediatelyRef.current = false;
+  }, [writer, conversations, running]);
 
   useEffect(() => {
     return () => {
-      if (conversationSaveTimerRef.current !== null) {
-        window.clearTimeout(conversationSaveTimerRef.current);
-        conversationSaveTimerRef.current = null;
-      }
+      resizeCleanupRef.current?.();
       const run = runRef.current;
+      syntaxRef.current?.close();
+      syntaxRef.current = null;
       if (run) {
         runRef.current = null;
-        latestConversationsRef.current = updateConversation(latestConversationsRef.current, run.finish());
+        writer.update(updateConversation(writer.current, run.finish()), true);
         clearSessionAttention(AGENT_PANEL_ATTENTION_ID, ["working"]);
         void invoke("stop_agent", { runId: run.id }).catch(() => {});
-      }
-      saveConversations(latestConversationsRef.current);
+      } else writer.flush();
     };
-  }, []);
+  }, [writer]);
 
   // Sync provider/model to active conversation when switching
   useEffect(() => {
@@ -332,35 +322,27 @@ export function AgentPanel({ onClose, projectBasePath, onCreateTerminalSession, 
     el.style.height = Math.min(el.scrollHeight, 150) + "px";
   }, []);
 
-  // Input area drag-to-resize
-  const onInputAreaResizeStart = useCallback((e: React.MouseEvent) => {
-    e.preventDefault();
-    const el = inputAreaRef.current;
-    if (!el) return;
+  const onInputAreaResizeStart = useCallback((event: React.PointerEvent<HTMLDivElement>) => {
+    const area = inputAreaRef.current;
+    if (!area || event.button !== 0 || !event.isPrimary) return;
     resizeCleanupRef.current?.();
-    inputAreaResizeRef.current = { startY: e.clientY, startHeight: el.offsetHeight };
-
-    const onMove = (ev: MouseEvent) => {
-      const drag = inputAreaResizeRef.current;
-      if (!drag) return;
-      const delta = drag.startY - ev.clientY;
-      const newHeight = Math.max(80, Math.min(drag.startHeight + delta, 500));
-      setInputAreaHeight(newHeight);
-    };
-    const cleanup = () => {
-      inputAreaResizeRef.current = null;
-      document.removeEventListener("mousemove", onMove);
-      document.removeEventListener("mouseup", cleanup);
-      if (resizeCleanupRef.current === cleanup) {
-        resizeCleanupRef.current = null;
-      }
-    };
-    resizeCleanupRef.current = cleanup;
-    document.addEventListener("mousemove", onMove);
-    document.addEventListener("mouseup", cleanup);
+    const start = area.offsetHeight;
+    const saved = area.style.height;
+    const releaseTranscript = holdTranscript(area.parentElement, false);
+    let height = start;
+    resizeCleanupRef.current = trackDivider(event, "y", delta => {
+      height = Math.max(80, Math.min(Math.round(start - delta), 500));
+      area.style.height = height + "px";
+    }, commit => {
+      resizeCleanupRef.current = null;
+      releaseTranscript?.();
+      if (commit && height !== start) setInputAreaHeight(height);
+      else area.style.height = saved;
+    });
   }, []);
 
-  const publishConversation = useCallback((snapshot: AgentConversation) => {
+  const publishConversation = useCallback((snapshot: AgentConversation, hint?: Highlighted) => {
+    setHighlight(hint);
     setConversations((prev) => updateConversation(prev, snapshot));
   }, []);
 
@@ -368,6 +350,8 @@ export function AgentPanel({ onClose, projectBasePath, onCreateTerminalSession, 
     // A cancelled start may reject after another prompt has already started.
     if (runRef.current !== run) return;
     runRef.current = null;
+    syntaxRef.current?.close();
+    syntaxRef.current = null;
     setRunningConvId(null);
     saveImmediatelyRef.current = true;
     publishConversation(run.finish(error));
@@ -385,34 +369,6 @@ export function AgentPanel({ onClose, projectBasePath, onCreateTerminalSession, 
     });
   }, [publishConversation]);
 
-  useEffect(() => {
-    let disposed = false;
-    const cleanups: (() => void)[] = [];
-    const subscribe = async <T extends { runId: string },>(event: string, handler: (run: ChatRun, payload: T) => void) => {
-      const unsubscribe = await listen<T>(event, ({ payload }) => {
-        const run = runRef.current;
-        if (!disposed && run && run.id === payload.runId) handler(run, payload);
-      });
-      if (disposed) unsubscribe();
-      else cleanups.push(unsubscribe);
-    };
-    type Output = { runId: string; data: string };
-    listenersReadyRef.current = Promise.all([
-      subscribe<Output>("agent-output", (run, payload) => run.addOutput(payload.data)),
-      subscribe<Output>("agent-stderr", (run, payload) => run.addStderr(payload.data)),
-      subscribe<{ runId: string; exitCode: number | null }>("agent-done", (run, payload) => {
-        finishRun(run, run.exitError(payload.exitCode));
-      }),
-    ]).then(() => !disposed, () => false);
-
-    return () => {
-      disposed = true;
-      listenersReadyRef.current = null;
-      resizeCleanupRef.current?.();
-      cleanups.forEach((fn) => fn());
-    };
-  }, [finishRun]);
-
   const createConversation = useCallback((): AgentConversation => {
     const provider = settings.provider === "terminal" ? "claude-code" : settings.provider;
     const conv: AgentConversation = {
@@ -429,12 +385,12 @@ export function AgentPanel({ onClose, projectBasePath, onCreateTerminalSession, 
   }, [settings.provider, settings.model]);
 
   const deleteConversation = useCallback((id: string) => {
-    const remaining = latestConversationsRef.current.filter((c) => c.id !== id);
+    const remaining = writer.current.filter((c) => c.id !== id);
     setConversations((prev) => prev.filter((c) => c.id !== id));
     if (id === activeConvId) {
       setActiveConvId(remaining.length > 0 ? remaining[0].id : null);
     }
-  }, [activeConvId]);
+  }, [activeConvId, writer]);
 
   const sendMessage = useCallback(async () => {
     const text = input.trim();
@@ -455,11 +411,13 @@ export function AgentPanel({ onClose, projectBasePath, onCreateTerminalSession, 
     const clientRunId = nextClientRunId("agent");
     const convProvider = normalizeProvider(conv.provider);
     const effectiveModel = effectiveModelForProvider(convProvider, settings.model);
+    const syntax = new StreamSyntax(publishConversation);
+    syntaxRef.current = syntax;
     const run = new ChatRun(clientRunId, {
       ...conv,
       messages: [...conv.messages, userMsg],
       model: effectiveModel,
-    }, publishConversation);
+    }, syntax.publish);
     runRef.current = run;
     followReplyRef.current = true;
     publishConversation(run.conversation);
@@ -473,11 +431,6 @@ export function AgentPanel({ onClose, projectBasePath, onCreateTerminalSession, 
     }
 
     try {
-      // An immediately exiting CLI can finish before the native listeners
-      // are registered on a freshly opened panel.
-      const ready = await listenersReadyRef.current;
-      if (runRef.current !== run) return;
-      if (!ready) throw new Error("Cannot receive agent output. Reopen the Agent panel and retry.");
       const launchSettings: AgentLaunchSettings = {
         provider: convProvider,
         model: effectiveModel,
@@ -485,13 +438,13 @@ export function AgentPanel({ onClose, projectBasePath, onCreateTerminalSession, 
         allowedTools: settings.allowedTools,
       };
 
-      const returnedRunId: string = await invoke("start_agent_prompt", {
+      const exitCode = await runAgentPrompt({
         prompt: text,
         sessionId: conv.sessionId,
         settings: launchSettings,
         runId: clientRunId,
-      });
-      if (runRef.current === run) run.id = returnedRunId;
+      }, record => run.addOutput(record), line => run.addStderr(line));
+      if (runRef.current === run) finishRun(run, run.exitError(exitCode));
     } catch (err) {
       finishRun(run, String(err));
     }
@@ -1029,9 +982,7 @@ export function AgentPanel({ onClose, projectBasePath, onCreateTerminalSession, 
             </div>
           </div>
         )}
-        {messages.map((msg) => (
-          <AgentMessageView key={msg.id} message={msg} />
-        ))}
+        <Messages messages={messages} highlight={activeConvId === runningConvId ? highlight : undefined} />
         {showTyping && <AgentTypingIndicator />}
       </div>
 
@@ -1040,7 +991,7 @@ export function AgentPanel({ onClose, projectBasePath, onCreateTerminalSession, 
         ref={inputAreaRef}
         style={inputAreaHeight ? { height: inputAreaHeight } : undefined}
       >
-        <div className="agentInputResizeHandle" onMouseDown={onInputAreaResizeStart}>
+        <div className="agentInputResizeHandle" onPointerDown={onInputAreaResizeStart}>
           <div className="agentInputResizeGrip" />
         </div>
         <div className="agentInputControls">

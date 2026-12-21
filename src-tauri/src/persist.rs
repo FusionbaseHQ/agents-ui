@@ -16,11 +16,40 @@ static NEXT_PERSIST_STAGE: AtomicU64 = AtomicU64::new(1);
 struct SaveOrder {
     writer: String,
     revision: u64,
+    file: Option<SavedFile>,
 }
 
 impl SaveOrder {
     fn is_outdated(&self, writer: &str, revision: u64) -> bool {
         self.writer == writer && revision < self.revision
+    }
+
+    fn can_update(&self, writer: &str, base: u64, file: Option<SavedFile>) -> bool {
+        self.writer == writer && self.revision == base && file.is_some() && self.file == file
+    }
+}
+
+// Keep only file identity across saves. Another app instance can replace
+// the profile between writes even if the page's revision is current.
+#[derive(PartialEq, Eq)]
+struct SavedFile {
+    size: u64,
+    modified: std::time::SystemTime,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+}
+
+impl SavedFile {
+    fn inspect(path: &Path) -> Option<Self> {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        let m = fs::metadata(path).ok()?;
+        Some(Self {
+            size: m.len(),
+            modified: m.modified().ok()?,
+            #[cfg(unix)]
+            identity: (m.dev(), m.ino(), m.ctime(), m.ctime_nsec()),
+        })
     }
 }
 
@@ -50,9 +79,48 @@ pub struct PersistedShellChoiceV1 {
 
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
+pub struct PersistedVncConfigV1 {
+    pub host: String,
+    pub port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trusted_cert_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view_only: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality_level: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compression_level: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared: Option<bool>,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedVncCredentialV1 {
+    pub id: String,
+    pub password: String,
+    pub created_at: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
 pub struct PersistedProjectV1 {
     pub id: String,
     pub title: String,
+    /// Opaque, independently versioned UI state. Preserve newer versions and
+    /// let the renderer recover individual windows without failing state load.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canvas: Option<serde_json::Value>,
     pub base_path: Option<String>,
     pub environment_id: Option<String>,
     pub assets_enabled: Option<bool>,
@@ -71,6 +139,10 @@ pub struct PersistedProjectV1 {
     /// topbar "Open in Browser" button.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview_url: Option<String>,
+    /// Default VNC endpoint when this project is a VNC remote desktop project
+    /// (or has a default VNC target attached).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vnc_config: Option<PersistedVncConfigV1>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -106,6 +178,10 @@ pub struct PersistedSessionV1 {
     pub symbol: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vnc_config: Option<PersistedVncConfigV1>,
     pub created_at: u64,
 }
 
@@ -164,6 +240,8 @@ pub struct PersistedStateV1 {
     pub environments: Vec<PersistedEnvironmentV1>,
     #[serde(default)]
     pub assets: Vec<PersistedAssetV1>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub vnc_credentials: Vec<PersistedVncCredentialV1>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_shortcut_ids: Option<Vec<String>>,
     pub asset_settings: Option<PersistedAssetSettingsV1>,
@@ -176,6 +254,7 @@ pub struct PersistedStateMetaV1 {
     pub environment_count: usize,
     pub encrypted_environment_count: usize,
     pub encrypted_asset_count: usize,
+    pub encrypted_vnc_credential_count: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub secure_storage_mode: Option<SecureStorageModeV1>,
 }
@@ -196,6 +275,7 @@ fn acquire_state_file_lock(dir: &Path, exclusive: bool) -> Option<StateFileLock>
     let lock_path = dir.join("state-v1.lock");
     let file = fs::OpenOptions::new()
         .create(true)
+        .truncate(false)
         .read(true)
         .write(true)
         .mode(0o600)
@@ -233,7 +313,7 @@ pub async fn load_persisted_state_meta(app: AppHandle) -> Result<Option<Persiste
 
 fn load_persisted_state_meta_sync(app: &AppHandle) -> Result<Option<PersistedStateMetaV1>, String> {
     let path = state_file_path(app)?;
-    let raw = match fs::read_to_string(&path) {
+    let raw = match fs::read_to_string(path) {
         Ok(s) => s,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("read failed: {e}")),
@@ -255,12 +335,18 @@ fn load_persisted_state_meta_sync(app: &AppHandle) -> Result<Option<PersistedSta
         .iter()
         .filter(|asset| crate::secure::is_probably_encrypted_value(&asset.content))
         .count();
+    let encrypted_vnc_credential_count = state
+        .vnc_credentials
+        .iter()
+        .filter(|cred| crate::secure::is_probably_encrypted_value(&cred.password))
+        .count();
 
     Ok(Some(PersistedStateMetaV1 {
         schema_version: state.schema_version,
         environment_count,
         encrypted_environment_count,
         encrypted_asset_count,
+        encrypted_vnc_credential_count,
         secure_storage_mode: state.secure_storage_mode,
     }))
 }
@@ -300,7 +386,7 @@ pub async fn load_persisted_state(
 }
 
 fn read_supported_state(path: &Path) -> Result<Option<PersistedStateV1>, String> {
-    let raw = match fs::read_to_string(&path) {
+    let raw = match fs::read_to_string(path) {
         Ok(s) => s,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("read failed: {e}")),
@@ -326,6 +412,9 @@ fn load_persisted_state_sync(app: &AppHandle, unlock: bool) -> Result<Option<Per
         return Ok(None);
     };
 
+    // Never hold a shared file lock across a Keychain prompt.
+    drop(_file_lock);
+
     // A previous plaintext profile may still contain locked items. Only an
     // explicit unlock action should prompt for Keychain access in that case.
     let decrypt_allowed = unlock || matches!(state.secure_storage_mode, Some(SecureStorageModeV1::Keychain));
@@ -337,7 +426,11 @@ fn load_persisted_state_sync(app: &AppHandle, unlock: bool) -> Result<Option<Per
             || state
                 .assets
                 .iter()
-                .any(|asset| crate::secure::is_probably_encrypted_value(&asset.content)));
+                .any(|asset| crate::secure::is_probably_encrypted_value(&asset.content))
+            || state
+                .vnc_credentials
+                .iter()
+                .any(|cred| crate::secure::is_probably_encrypted_value(&cred.password)));
     if needs_decrypt {
         let key = match get_or_create_master_key(app) {
             Ok(key) => Some(key),
@@ -376,6 +469,20 @@ fn load_persisted_state_sync(app: &AppHandle, unlock: bool) -> Result<Option<Per
                 }
             }
         }
+        for cred in &mut state.vnc_credentials {
+            if !crate::secure::is_probably_encrypted_value(&cred.password) {
+                continue;
+            }
+            let Some(key) = key.as_ref() else {
+                continue;
+            };
+            match decrypt_string_with_key(key.as_bytes(), SecretContext::VncCredential, &cred.password) {
+                Ok(plaintext) => cred.password = plaintext,
+                Err(e) => {
+                    eprintln!("Failed to decrypt VNC credential {}; leaving encrypted: {e}", cred.id);
+                }
+            }
+        }
     }
     Ok(Some(state))
 }
@@ -388,19 +495,70 @@ pub async fn save_persisted_state(
     revision: u64,
 ) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
-        save_persisted_state_sync(&app, state, writer, revision)
+        save_persisted_state_sync(&app, StateUpdate::Full(Box::new(state)), writer, revision)
+            .map(|_| ())
     })
         .await
         .map_err(|e| format!("save_persisted_state task failed: {e}"))?
 }
 
-fn save_persisted_state_sync(
-    app: &AppHandle,
-    state: PersistedStateV1,
+// Most saves while navigating change just these two fields. Reuse the
+// supported on-disk snapshot including its already encrypted values. Both
+// commands share the exact same ordering, lock and atomic write path.
+enum StateUpdate {
+    Full(Box<PersistedStateV1>),
+    Selection {
+        base_revision: u64,
+        project: String,
+        sessions: HashMap<String, String>,
+    },
+}
+
+fn update_selection(
+    state: &mut PersistedStateV1,
+    project: String,
+    sessions: HashMap<String, String>,
+) -> bool {
+    if state.active_project_id == project && state.active_session_by_project == sessions {
+        return false;
+    }
+    state.active_project_id = project;
+    state.active_session_by_project = sessions;
+    true
+}
+
+#[tauri::command]
+pub async fn save_workspace_selection(
+    webview: tauri::Webview,
+    app: AppHandle,
     writer: String,
     revision: u64,
-) -> Result<(), String> {
-    if state.schema_version != 1 {
+    base_revision: u64,
+    active_project_id: String,
+    active_session_by_project: HashMap<String, String>,
+) -> Result<bool, String> {
+    if webview.label() != "main" {
+        return Err("Workspace unavailable".into());
+    }
+    let update = StateUpdate::Selection {
+        base_revision,
+        project: active_project_id,
+        sessions: active_session_by_project,
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        save_persisted_state_sync(&app, update, writer, revision)
+    })
+    .await
+    .map_err(|e| format!("save_workspace_selection task failed: {e}"))?
+}
+
+fn save_persisted_state_sync(
+    app: &AppHandle,
+    update: StateUpdate,
+    writer: String,
+    revision: u64,
+) -> Result<bool, String> {
+    if matches!(&update, StateUpdate::Full(state) if state.schema_version != 1) {
         return Err("unsupported schema version".to_string());
     }
 
@@ -408,7 +566,7 @@ fn save_persisted_state_sync(
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     if last_saved.is_outdated(&writer, revision) {
-        return Ok(());
+        return Ok(true);
     }
 
     let path = state_file_path(app)?;
@@ -419,16 +577,34 @@ fn save_persisted_state_sync(
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
     }
-    let _file_lock = acquire_state_file_lock(dir, true);
+    let _file_lock = acquire_state_file_lock(dir, true)
+        .ok_or("cannot lock the workspace profile for saving")?;
     // Never replace an unreadable or newer profile with a default v1 snapshot.
     // Recheck under the write lock in case another instance changed it.
-    read_supported_state(&path)?;
+    let mut state = match update {
+        StateUpdate::Full(state) => {
+            read_supported_state(&path)?;
+            *state
+        }
+        StateUpdate::Selection { base_revision, project, sessions } => {
+            if !last_saved.can_update(&writer, base_revision, SavedFile::inspect(&path)) {
+                return Ok(false);
+            }
+            let Some(mut state) = read_supported_state(&path)? else { return Ok(false) };
+            if !update_selection(&mut state, project, sessions) {
+                last_saved.revision = revision;
+                return Ok(true);
+            }
+            state
+        }
+    };
 
-    let stage_id = NEXT_PERSIST_STAGE.fetch_add(1, Ordering::Relaxed);
-    let tmp = dir.join(format!(".state-v1.json.stage-{}-{stage_id}", std::process::id()));
-    let mut state = state;
     let encrypt_allowed = matches!(state.secure_storage_mode, Some(SecureStorageModeV1::Keychain));
-    if encrypt_allowed && (!state.environments.is_empty() || !state.assets.is_empty()) {
+    if encrypt_allowed
+        && (!state.environments.is_empty()
+            || !state.assets.is_empty()
+            || !state.vnc_credentials.is_empty())
+    {
         let key = get_or_create_master_key(app)?;
         for env in &mut state.environments {
             if crate::secure::is_probably_encrypted_value(&env.content) {
@@ -442,40 +618,68 @@ fn save_persisted_state_sync(
             }
             asset.content = encrypt_string_with_key(key.as_bytes(), SecretContext::State, &asset.content)?;
         }
+        for cred in &mut state.vnc_credentials {
+            if crate::secure::is_probably_encrypted_value(&cred.password) {
+                continue;
+            }
+            cred.password = encrypt_string_with_key(
+                key.as_bytes(),
+                SecretContext::VncCredential,
+                &cred.password,
+            )?;
+        }
     }
 
     let json = serde_json::to_string(&state).map_err(|e| format!("serialize failed: {e}"))?;
 
-    let write_result = (|| -> Result<(), String> {
-        let mut opts = fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(target_family = "unix")]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut file = opts
-            .open(&tmp)
-            .map_err(|e| format!("write temp failed: {e}"))?;
-        file.write_all(json.as_bytes())
-            .map_err(|e| format!("write temp failed: {e}"))?;
-        file.write_all(b"\n")
-            .map_err(|e| format!("write temp failed: {e}"))?;
-        file.sync_all().ok();
-        drop(file);
-
-        fs::rename(&tmp, &path).map_err(|e| format!("rename failed: {e}"))?;
-        Ok(())
-    })();
-    if write_result.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    write_result?;
-    *last_saved = SaveOrder { writer, revision };
+    publish_snapshot(
+        &path,
+        json.as_bytes(),
+        || NEXT_PERSIST_STAGE.fetch_add(1, Ordering::Relaxed),
+        fs::File::sync_all,
+    )?;
+    *last_saved = SaveOrder { writer, revision, file: SavedFile::inspect(&path) };
 
     // Best-effort: ensure the directory entry for the rename is durable.
     let _ = fs::File::open(dir).and_then(|dir_handle| dir_handle.sync_all());
-    Ok(())
+    Ok(true)
+}
+
+// A crash can leave a stage behind until the OS recycles our PID. Only
+// clean up a file we created, and never replace the last good profile after
+// a late write error (including a sync failure on a full disk).
+fn publish_snapshot(
+    path: &Path,
+    json: &[u8],
+    mut next_id: impl FnMut() -> u64,
+    sync: impl Fn(&fs::File) -> std::io::Result<()>,
+) -> Result<(), String> {
+    let dir = path.parent().ok_or("invalid state path")?;
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    for _ in 0..32 {
+        let tmp = dir.join(format!(".state-v1.json.stage-{}-{}", std::process::id(), next_id()));
+        let mut file = match opts.open(&tmp) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(format!("create state snapshot failed: {error}")),
+        };
+        let result = file.write_all(json)
+            .and_then(|_| file.write_all(b"\n"))
+            .and_then(|_| sync(&file));
+        drop(file);
+        let result = result.and_then(|_| fs::rename(&tmp, path));
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        return result.map_err(|error| format!("save state snapshot failed: {error}"));
+    }
+    Err("could not create a unique state snapshot".into())
 }
 
 #[derive(Serialize, Clone)]
@@ -635,10 +839,79 @@ mod tests {
 
     #[test]
     fn a_late_older_save_is_skipped_but_a_reloaded_page_starts_over() {
-        let saved = super::SaveOrder { writer: "page-1".into(), revision: 5 };
+        let saved = super::SaveOrder { writer: "page-1".into(), revision: 5, file: None };
         assert!(saved.is_outdated("page-1", 4));
         assert!(!saved.is_outdated("page-1", 6));
         assert!(!saved.is_outdated("page-2", 1));
+    }
+
+    #[test]
+    fn selection_update_requires_an_exact_committed_base_and_preserves_every_other_field() {
+        let stamp = |size| super::SavedFile {
+            size,
+            modified: std::time::UNIX_EPOCH,
+            #[cfg(unix)]
+            identity: (1, 2, 3, 4),
+        };
+        let saved = super::SaveOrder { writer: "page".into(), revision: 3, file: Some(stamp(32)) };
+        assert!(saved.can_update("page", 3, Some(stamp(32))));
+        assert!(!saved.can_update("page", 2, Some(stamp(32))));
+        assert!(!saved.can_update("other", 3, Some(stamp(32))));
+        assert!(!saved.can_update("page", 3, None));
+        assert!(!saved.can_update("page", 3, Some(stamp(33))));
+
+        let mut state: PersistedStateV1 = serde_json::from_value(json!({
+            "schemaVersion": 1,
+            "secureStorageMode": "keychain",
+            "projects": [{"id":"p","title":"A","canvas":{"schemaVersion":3,"content":"note 🚀"}},
+                         {"id":"q","title":"B"}],
+            "sessions": [{"persistId":"t","projectId":"q","name":"shell","createdAt":0}],
+            "activeProjectId":"p", "activeSessionByProject":{},
+            "prompts": [{"id":"prompt", "title":"example","content":"body","createdAt":9}],
+            "environments": [], "assets": [], "assetSettings": null
+        })).unwrap();
+        let mut expected = serde_json::to_value(&state).unwrap();
+        expected["activeProjectId"] = json!("q");
+        expected["activeSessionByProject"] = json!({"q":"t"});
+        let select = |s: &mut PersistedStateV1| {
+            super::update_selection(s, "q".into(), [("q".into(), "t".into())].into())
+        };
+        assert!(select(&mut state));
+        assert!(!select(&mut state));
+        assert_eq!(serde_json::to_value(&state).unwrap(), expected);
+    }
+
+    #[test]
+    fn failed_sync_and_name_collisions_keep_the_previous_profile_and_unrelated_stages() {
+        use super::{fs, publish_snapshot};
+        let pid = std::process::id();
+        let dir = std::env::temp_dir().join(format!(
+            "agents-ui-snapshot-{pid}-{}",
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("profile");
+        let other = dir.join(format!(".state-v1.json.stage-{pid}-1"));
+        fs::write(&path, "original").unwrap();
+        fs::write(&other, "other").unwrap();
+        assert!(publish_snapshot(&path, b"new", || 1, fs::File::sync_all).is_err());
+        assert!(publish_snapshot(&path, b"new", || 2, |_| {
+            Err(std::io::Error::other("simulated disk full"))
+        }).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "original");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+
+        let mut ids = 1..;
+        publish_snapshot(&path, b"new", || ids.next().unwrap(), fs::File::sync_all).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "new\n");
+        assert_eq!(fs::read_to_string(&other).unwrap(), "other");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -728,11 +1001,24 @@ mod tests {
 
     #[test]
     fn state_round_trip_preserves_frontend_metadata() {
+        let canvas = json!({
+            "schemaVersion": 1, "enabled": true, "activeCanvasId": "debug",
+            "canvases": [{
+                "id": "debug", "name": "Debug Layout",
+                "camera": { "panX": -275.25, "panY": 18, "zoom": 0.75 },
+                "items": [{
+                    "itemId": "terminal:session-1", "targetId": "session-1", "type": "terminal",
+                    "x": -4210, "y": 2070, "width": 830, "height": 400, "zIndex": 3,
+                    "visible": true, "minimized": false
+                }]
+            }]
+        });
         let output = round_trip(json!({
             "schemaVersion": 1,
             "projects": [{
                 "id": "project-1",
                 "title": "Project",
+                "canvas": canvas,
                 "basePath": "/tmp/project",
                 "environmentId": null,
                 "assetsEnabled": true,
@@ -775,6 +1061,7 @@ mod tests {
         }));
 
         assert_eq!(output["projects"][0]["symbol"], "rocket");
+        assert_eq!(output["projects"][0]["canvas"], canvas);
         assert_eq!(output["projects"][0]["color"], "80, 120, 240");
         assert_eq!(output["projects"][0]["sshTarget"], "dev@example.test");
         assert_eq!(output["projects"][0]["sshRemotePath"], "/srv/project");
@@ -821,7 +1108,72 @@ mod tests {
 
         assert!(output["projects"][0].get("color").is_none());
         assert!(output["projects"][0].get("previewUrl").is_none());
+        assert!(output["projects"][0].get("vncConfig").is_none());
         assert!(output["sessions"][0].get("color").is_none());
         assert!(output["sessions"][0].get("sidebarOrder").is_none());
+        assert!(output["sessions"][0].get("sessionKind").is_none());
+        assert!(output["sessions"][0].get("vncConfig").is_none());
+    }
+
+    #[test]
+    fn vnc_project_session_and_credentials_round_trip() {
+        let output = round_trip(json!({
+            "schemaVersion": 1,
+            "projects": [{
+                "id": "project-vnc",
+                "title": "Mac Studio",
+                "basePath": null,
+                "environmentId": null,
+                "assetsEnabled": false,
+                "vncConfig": {
+                    "host": "display.example",
+                    "port": 5900,
+                    "tls": true,
+                    "username": "test-user",
+                    "credentialId": "cred-1",
+                    "scaleMode": "fit"
+                }
+            }],
+            "activeProjectId": "project-vnc",
+            "sessions": [{
+                "persistId": "vnc-1",
+                "projectId": "project-vnc",
+                "name": "Mac Studio Desktop",
+                "launchCommand": null,
+                "restoreCommand": null,
+                "sshTarget": null,
+                "sshRootDir": null,
+                "lastRecordingId": null,
+                "cwd": null,
+                "persistent": false,
+                "sessionKind": "vnc",
+                "vncConfig": {
+                    "host": "127.0.0.1",
+                    "port": 5901,
+                    "sshTarget": "devbox",
+                    "trustedCertFingerprint": "AA:BB:CC",
+                    "viewOnly": true,
+                    "scaleMode": "remote-resize"
+                },
+                "createdAt": 999
+            }],
+            "activeSessionByProject": { "project-vnc": "vnc-1" },
+            "prompts": [],
+            "environments": [],
+            "assets": [],
+            "vncCredentials": [{
+                "id": "cred-1",
+                "password": "enc:v1:placeholder",
+                "createdAt": 999
+            }],
+            "assetSettings": null
+        }));
+
+        assert_eq!(output["projects"][0]["vncConfig"]["host"], "display.example");
+        assert_eq!(output["projects"][0]["vncConfig"]["tls"], true);
+        assert_eq!(output["sessions"][0]["sessionKind"], "vnc");
+        assert_eq!(output["sessions"][0]["vncConfig"]["sshTarget"], "devbox");
+        assert_eq!(output["sessions"][0]["vncConfig"]["trustedCertFingerprint"], "AA:BB:CC");
+        assert_eq!(output["vncCredentials"][0]["id"], "cred-1");
     }
 }

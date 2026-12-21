@@ -15,6 +15,11 @@ use tauri::{ipc::Channel, AppHandle, Emitter, State};
 use crate::files::{
     probe_from_sample, rename_no_replace, FileProbe, FsEntry, MAX_RANGE_READ_BYTES, PROBE_BYTES,
 };
+pub(crate) mod picker;
+#[cfg(unix)]
+mod pipes;
+#[cfg(unix)]
+use crate::child_pipes::configure_pipe_nonblocking;
 
 const MAX_TEXT_FILE_BYTES: usize = 2 * 1024 * 1024;
 const BINARY_CHECK_BYTES: usize = 8 * 1024;
@@ -121,7 +126,7 @@ fn program_path(name: &str) -> Result<PathBuf, String> {
     ))
 }
 
-fn normalize_posix_path(raw: &str) -> Result<String, String> {
+pub(crate) fn normalize_posix_path(raw: &str) -> Result<String, String> {
     if raw.is_empty() {
         return Err("path is empty".to_string());
     }
@@ -166,7 +171,7 @@ fn ensure_not_root(root: &str, path: &str, verb: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn join_posix_path(dir: &str, name: &str) -> String {
+pub(crate) fn join_posix_path(dir: &str, name: &str) -> String {
     if dir == "/" {
         format!("/{name}")
     } else {
@@ -583,16 +588,51 @@ pub fn cleanup_ssh_temp_downloads() {
     }
 }
 
-/// Per-target lock guarding control-master creation, so concurrent file ops
-/// don't each open their own connection when the master is down.
-fn ssh_master_lock(target: &str) -> Arc<Mutex<()>> {
+/// Serialize connection setup and recovery per host. A queued file search
+/// already owns host and global slots. It must be able to release them while
+/// another request is still establishing the shared connection.
+#[derive(Default)]
+struct MasterGate {
+    busy: Mutex<bool>,
+    released: Condvar,
+}
+
+struct MasterClaim<'a>(&'a MasterGate);
+
+impl MasterGate {
+    fn acquire(&self, scope: ReadScope) -> Result<MasterClaim<'_>, String> {
+        let mut busy = self.busy.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            scope.check()?;
+            if !*busy {
+                *busy = true;
+                return Ok(MasterClaim(self));
+            }
+            busy = if scope.interruptible() {
+                self.released
+                    .wait_timeout(busy, ReadScope::CHECK_INTERVAL)
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0
+            } else {
+                self.released.wait(busy).unwrap_or_else(|e| e.into_inner())
+            };
+        }
+    }
+}
+
+impl Drop for MasterClaim<'_> {
+    fn drop(&mut self) {
+        *self.0.busy.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        self.0.released.notify_all();
+    }
+}
+
+fn ssh_master_lock(target: &str) -> Arc<MasterGate> {
     record_master_target(target);
-    static LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
+    static LOCKS: OnceLock<Mutex<HashMap<String, Arc<MasterGate>>>> = OnceLock::new();
     let registry = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
     let mut map = registry.lock().unwrap_or_else(|e| e.into_inner());
-    map.entry(target.to_string())
-        .or_insert_with(|| Arc::new(Mutex::new(())))
-        .clone()
+    map.entry(target.to_string()).or_default().clone()
 }
 
 /// True for SSH transport failures worth retrying — the server rate-limited /
@@ -668,7 +708,7 @@ fn bump_master_epoch(target: &str) {
 /// one) with a short deadline. `-O check` only proves the master *process*
 /// exists; after sleep or a network change that process can sit on a dead TCP
 /// connection until keepalives expire, and every multiplexed command hangs.
-fn master_round_trip_ok(target: &str, renderer_generation: Option<u64>) -> bool {
+fn master_round_trip_ok(target: &str, scope: ReadScope) -> bool {
     let (Ok(ssh), Ok(common)) = (program_path("ssh"), ssh_common_args()) else {
         return false;
     };
@@ -684,7 +724,7 @@ fn master_round_trip_ok(target: &str, renderer_generation: Option<u64>) -> bool 
         command,
         None,
         SCP_DIAGNOSTIC_TAIL_BYTES,
-        renderer_generation,
+        scope,
         Some(SSH_MASTER_PROBE_LIMIT),
         "ssh connection probe",
     )
@@ -709,27 +749,41 @@ enum MasterHealth {
 fn recover_master(
     target: &str,
     observed_epoch: u64,
-    renderer_generation: Option<u64>,
+    scope: impl Into<ReadScope>,
 ) -> MasterHealth {
+    let scope = scope.into();
     let Ok(target) = validate_ssh_target(target) else {
         return MasterHealth::Healthy;
     };
     let lock = ssh_master_lock(target);
-    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(_guard) = lock.acquire(scope) else {
+        return MasterHealth::Healthy;
+    };
     if master_epoch(target) != observed_epoch {
         return MasterHealth::Replaced;
     }
-    invalidate_master_verified(target);
-    if !master_is_alive(target, renderer_generation) {
+    // A cancelled probe says nothing about the health of the shared master.
+    // Never close it or advance its epoch on behalf of an obsolete query.
+    let alive = master_is_alive(target, scope);
+    if scope.check().is_err() {
+        return MasterHealth::Healthy;
+    }
+    if !alive {
+        invalidate_master_verified(target);
         bump_master_epoch(target);
         return MasterHealth::Replaced;
     }
-    if master_round_trip_ok(target, renderer_generation) {
+    let healthy = master_round_trip_ok(target, scope);
+    if scope.check().is_err() {
+        return MasterHealth::Healthy;
+    }
+    if healthy {
         mark_master_verified(target);
         return MasterHealth::Healthy;
     }
+    invalidate_master_verified(target);
     eprintln!("[ssh] shared connection to {target} is unresponsive; recycling it");
-    close_master(target, renderer_generation);
+    close_master(target, scope.generation);
     bump_master_epoch(target);
     MasterHealth::Replaced
 }
@@ -837,7 +891,11 @@ fn ssh_target_op_slots() -> &'static (Mutex<HashMap<String, usize>>, std::sync::
     SLOTS.get_or_init(|| (Mutex::new(HashMap::new()), std::sync::Condvar::new()))
 }
 
-fn acquire_ssh_target_permit(target: &str, priority: SshOpPriority) -> Result<SshTargetPermit, String> {
+fn acquire_ssh_target_permit(
+    target: &str,
+    priority: SshOpPriority,
+    scope: ReadScope,
+) -> Result<SshTargetPermit, String> {
     let limit = match priority {
         SshOpPriority::Foreground => MAX_ACTIVE_SSH_OPS_PER_TARGET,
         SshOpPriority::Background => MAX_ACTIVE_SSH_OPS_PER_TARGET.saturating_sub(2).max(1),
@@ -850,6 +908,7 @@ fn acquire_ssh_target_permit(target: &str, priority: SshOpPriority) -> Result<Ss
     let deadline = Instant::now() + wait;
     let mut map = counts.lock().unwrap_or_else(|e| e.into_inner());
     loop {
+        scope.check()?;
         let active = map.get(target).copied().unwrap_or(0);
         if active < limit {
             map.insert(target.to_string(), active + 1);
@@ -869,7 +928,10 @@ fn acquire_ssh_target_permit(target: &str, priority: SshOpPriority) -> Result<Ss
             });
         }
         let (next, _) = available
-            .wait_timeout(map, deadline.saturating_duration_since(now))
+            .wait_timeout(
+                map,
+                scope.wait_slice(deadline.saturating_duration_since(now)),
+            )
             .unwrap_or_else(|e| e.into_inner());
         map = next;
     }
@@ -890,12 +952,14 @@ fn ssh_short_op_slot_limit(priority: SshOpPriority) -> usize {
 fn try_take_ssh_short_op_slot(
     priority: SshOpPriority,
     wait: Duration,
+    scope: ReadScope,
 ) -> Result<SshShortOpPermit, String> {
     let limit = ssh_short_op_slot_limit(priority);
     let (active, available) = ssh_short_op_slots();
     let deadline = Instant::now() + wait;
     let mut count = active.lock().unwrap_or_else(|e| e.into_inner());
     loop {
+        scope.check()?;
         if *count < limit {
             *count += 1;
             return Ok(SshShortOpPermit);
@@ -913,33 +977,92 @@ fn try_take_ssh_short_op_slot(
             });
         }
         count = available
-            .wait_timeout(count, deadline - now)
+            .wait_timeout(count, scope.wait_slice(deadline - now))
             .unwrap_or_else(|e| e.into_inner())
             .0;
     }
 }
 
-fn acquire_ssh_short_op_permit(priority: SshOpPriority) -> Result<SshShortOpPermit, String> {
+fn acquire_ssh_short_op_permit(
+    priority: SshOpPriority,
+    scope: ReadScope,
+) -> Result<SshShortOpPermit, String> {
     poll_deferred_ssh_fallback();
     let _ = deferred_ssh_child_sender()?;
     if deferred_ssh_child_count().load(Ordering::Acquire) >= MAX_DEFERRED_SSH_CHILDREN {
         return Err("SSH process cleanup is still pending; try again shortly".to_string());
     }
-    try_take_ssh_short_op_slot(priority, SSH_FOREGROUND_PERMIT_WAIT)
+    try_take_ssh_short_op_slot(priority, SSH_FOREGROUND_PERMIT_WAIT, scope)
+}
+
+const SEARCH_CANCELLED: &str = "Workspace search cancelled";
+
+// A superseded search should stop only its own short-lived SSH process.
+// Other operations and the shared control master keep their existing lifetime.
+#[derive(Clone, Copy)]
+pub(crate) struct ReadScope {
+    generation: Option<u64>,
+    scan: Option<crate::files::picker::Scan>,
+}
+
+impl From<Option<u64>> for ReadScope {
+    fn from(generation: Option<u64>) -> Self {
+        Self {
+            generation,
+            scan: None,
+        }
+    }
+}
+
+impl ReadScope {
+    const CHECK_INTERVAL: Duration = Duration::from_millis(25);
+
+    fn interruptible(self) -> bool {
+        self.scan.is_some() || self.generation.is_some()
+    }
+
+    fn check(self) -> Result<(), String> {
+        if self.scan.is_some_and(crate::files::picker::Scan::cancelled) {
+            Err(SEARCH_CANCELLED.to_owned())
+        } else if self
+            .generation
+            .is_some_and(|generation| generation != current_ssh_transfer_generation())
+        {
+            Err("SSH operation belonged to a terminated renderer".into())
+        } else {
+            Ok(())
+        }
+    }
+
+    // Recheck cancellation even when no connection or slot becomes available.
+    fn wait_slice(self, remaining: Duration) -> Duration {
+        if self.interruptible() {
+            remaining.min(Self::CHECK_INTERVAL)
+        } else {
+            remaining
+        }
+    }
+
+    fn retry_delay(self, duration: Duration) -> Result<(), String> {
+        let start = std::time::Instant::now();
+        while start.elapsed() < duration {
+            self.check()?;
+            std::thread::sleep(self.wait_slice(duration.saturating_sub(start.elapsed())));
+        }
+        Ok(())
+    }
 }
 
 fn run_command_bounded(
     mut command: Command,
     stdin: Option<&[u8]>,
     stdout_limit: usize,
-    renderer_generation: Option<u64>,
+    scope: impl Into<ReadScope>,
     runtime_limit: Option<Duration>,
     label: &str,
 ) -> Result<Output, String> {
-    if renderer_generation.is_some_and(|generation| generation != current_ssh_transfer_generation())
-    {
-        return Err("SSH operation belonged to a terminated renderer".to_string());
-    }
+    let scope = scope.into();
+    scope.check()?;
 
     command.stdin(if stdin.is_some() {
         Stdio::piped()
@@ -959,6 +1082,31 @@ fn run_command_bounded(
             .spawn()
             .map_err(|error| format!("spawn {label} failed: {error}"))?,
     );
+    #[cfg(unix)]
+    {
+        let process_group_id = child.id();
+        let result = pipes::run(&mut child, stdin, stdout_limit, scope, runtime_limit, label);
+        if result.is_err() {
+            terminate_scp_process(&mut child);
+        }
+        if scp_process_group_exists(process_group_id) {
+            terminate_remaining_scp_process_group(process_group_id);
+        }
+        result
+    }
+    #[cfg(not(unix))]
+    run_with_pipe_threads(child, stdin, stdout_limit, scope, runtime_limit, label)
+}
+
+#[cfg(not(unix))]
+fn run_with_pipe_threads(
+    mut child: SupervisedChild,
+    stdin: Option<&[u8]>,
+    stdout_limit: usize,
+    scope: ReadScope,
+    runtime_limit: Option<Duration>,
+    label: &str,
+) -> Result<Output, String> {
     let process_group_id = child.id();
     let stdout = match child.stdout.take() {
         Some(stdout) => stdout,
@@ -1072,11 +1220,8 @@ fn run_command_bounded(
                 "{label} output exceeded the {stdout_limit}-byte safety limit"
             ));
         }
-        if failure.is_none()
-            && renderer_generation
-                .is_some_and(|generation| generation != current_ssh_transfer_generation())
-        {
-            failure = Some("SSH operation belonged to a terminated renderer".to_string());
+        if failure.is_none() {
+            failure = scope.check().err();
         }
         if failure.is_none() && runtime_limit.is_some_and(|limit| started_at.elapsed() >= limit) {
             let seconds = runtime_limit.map(|limit| limit.as_secs()).unwrap_or(0);
@@ -1111,10 +1256,6 @@ fn run_command_bounded(
             }
         };
     }
-    #[cfg(target_family = "unix")]
-    if scp_process_group_exists(process_group_id) {
-        terminate_remaining_scp_process_group(process_group_id);
-    }
     if stdout_overflowed.load(Ordering::Acquire) && failure.is_none() {
         failure = Some(format!(
             "{label} output exceeded the {stdout_limit}-byte safety limit"
@@ -1132,7 +1273,7 @@ fn run_command_bounded(
 }
 
 /// Whether a multiplexing master process is currently registered for `target`.
-fn master_is_alive(target: &str, renderer_generation: Option<u64>) -> bool {
+fn master_is_alive(target: &str, scope: impl Into<ReadScope>) -> bool {
     let Ok(target) = validate_ssh_target(target) else {
         return false;
     };
@@ -1145,7 +1286,7 @@ fn master_is_alive(target: &str, renderer_generation: Option<u64>) -> bool {
         command,
         None,
         SCP_DIAGNOSTIC_TAIL_BYTES,
-        renderer_generation,
+        scope,
         Some(SSH_CONTROL_RUNTIME_LIMIT),
         "ssh control check",
     )
@@ -1181,7 +1322,8 @@ fn close_master(target: &str, renderer_generation: Option<u64>) {
 const SSH_CONNECT_FAILED_PREFIX: &str = "ssh connect failed: ";
 
 fn supervisor_error_is_retryable(error: &str) -> bool {
-    !error.contains("terminated renderer")
+    error != SEARCH_CANCELLED
+        && !error.contains("terminated renderer")
         && !error.contains("output exceeded")
         && !error.contains("not found")
         && !error.contains("invalid SSH")
@@ -1197,10 +1339,12 @@ fn is_safety_deadline_error(error: &str) -> bool {
 /// every concurrent op racing to open its own connection — a burst the server
 /// rate-limits, surfacing as "Connection reset by peer" /
 /// "kex_exchange_identification" / "Session open refused by peer".
-fn ensure_master(target: &str, renderer_generation: Option<u64>) -> Result<(), String> {
+fn ensure_master(target: &str, scope: impl Into<ReadScope>) -> Result<(), String> {
+    let scope = scope.into();
+    let renderer_generation = scope.generation;
     let target = validate_ssh_target(target)?;
     let lock = ssh_master_lock(target);
-    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = lock.acquire(scope)?;
 
     // Skip the `ssh -O check` process spawn when the master was verified
     // recently — per-op this check used to dominate burst latency (probe +
@@ -1209,24 +1353,27 @@ fn ensure_master(target: &str, renderer_generation: Option<u64>) -> Result<(), S
         return Ok(());
     }
 
-    if master_is_alive(target, renderer_generation) {
+    if master_is_alive(target, scope) {
         mark_master_verified(target);
         return Ok(());
     }
 
+    scope.check()?;
     let ssh = program_path("ssh")?;
     let common = ssh_common_args()?;
     let mut last_err = String::new();
     for attempt in 0..SSH_OP_ATTEMPTS {
         if attempt > 0 {
-            std::thread::sleep(Duration::from_millis(250 * attempt as u64));
-            if master_is_alive(target, renderer_generation) {
+            scope.retry_delay(Duration::from_millis(250 * attempt as u64))?;
+            if master_is_alive(target, scope) {
                 mark_master_verified(target);
                 return Ok(());
             }
         }
+        scope.check()?;
         // `true` is a trivial remote command; with ControlMaster=auto it opens
-        // and persists the shared master, then returns immediately.
+        // and persists the shared master, then returns immediately. Once
+        // started, this connection setup can also serve the next search.
         let mut command = Command::new(&ssh);
         command.args(&common).arg(target).arg("true");
         let output = match run_command_bounded(
@@ -1334,9 +1481,10 @@ pub(crate) fn run_ssh_mutation(
     label: &str,
 ) -> Result<Output, String> {
     let target = validate_ssh_target(target)?;
-    let _target_permit = acquire_ssh_target_permit(target, SshOpPriority::Foreground)?;
-    let _permit = acquire_ssh_short_op_permit(SshOpPriority::Foreground)?;
-    ensure_master(target, renderer_generation)?;
+    let scope = ReadScope::from(renderer_generation);
+    let _target_permit = acquire_ssh_target_permit(target, SshOpPriority::Foreground, scope)?;
+    let _permit = acquire_ssh_short_op_permit(SshOpPriority::Foreground, scope)?;
+    ensure_master(target, scope)?;
     let result = execute_single_mutation_attempt(label, || {
         run_ssh_once(target, remote_args, stdin, renderer_generation)
     });
@@ -1371,7 +1519,7 @@ fn run_ssh_read_only_once(
     target: &str,
     remote_args: &[String],
     stdin: Option<&[u8]>,
-    renderer_generation: Option<u64>,
+    scope: ReadScope,
     stdout_limit: usize,
     label: &str,
 ) -> Result<Output, String> {
@@ -1384,7 +1532,7 @@ fn run_ssh_read_only_once(
         command,
         stdin,
         stdout_limit,
-        renderer_generation,
+        scope,
         Some(SSH_FS_QUERY_RUNTIME_LIMIT),
         label,
     )
@@ -1474,34 +1622,31 @@ fn run_ssh_read_only_with_stdin(
     target: &str,
     remote_args: &[String],
     stdin: Option<&[u8]>,
-    renderer_generation: Option<u64>,
+    scope: impl Into<ReadScope>,
     stdout_limit: usize,
     priority: SshOpPriority,
     label: &str,
 ) -> Result<Output, String> {
+    let scope = scope.into();
+    scope.check()?;
     let target = validate_ssh_target(target)?;
-    let _target_permit = acquire_ssh_target_permit(target, priority)?;
-    let _permit = acquire_ssh_short_op_permit(priority)?;
+    let _target_permit = acquire_ssh_target_permit(target, priority, scope)?;
+    let _permit = acquire_ssh_short_op_permit(priority, scope)?;
     let observed_epoch = std::cell::Cell::new(master_epoch(target));
     let result = run_retry_safe_query_attempts(
         label,
         |attempt| {
             if attempt > 0 {
-                std::thread::sleep(Duration::from_millis(250 * attempt as u64));
+                scope.retry_delay(Duration::from_millis(250 * attempt as u64))?;
             }
-            ensure_master(target, renderer_generation)?;
+            scope.check()?;
+            ensure_master(target, scope)?;
             observed_epoch.set(master_epoch(target));
-            run_ssh_read_only_once(
-                target,
-                remote_args,
-                stdin,
-                renderer_generation,
-                stdout_limit,
-                label,
-            )
+            run_ssh_read_only_once(target, remote_args, stdin, scope, stdout_limit, label)
         },
-        || recover_master(target, observed_epoch.get(), renderer_generation),
+        || recover_master(target, observed_epoch.get(), scope),
     );
+    scope.check()?;
     if let Err(error) = &result {
         eprintln!("[ssh] {label} on {target} failed: {error}");
     }
@@ -1520,7 +1665,7 @@ pub(crate) fn run_ssh_read_only_script(
     target: &str,
     script: &str,
     args: &[String],
-    renderer_generation: Option<u64>,
+    scope: impl Into<ReadScope>,
     stdout_limit: usize,
     priority: SshOpPriority,
     label: &str,
@@ -1535,7 +1680,7 @@ pub(crate) fn run_ssh_read_only_script(
         target,
         &[command],
         Some(wrapped.as_bytes()),
-        renderer_generation,
+        scope,
         stdout_limit,
         priority,
         label,
@@ -1576,10 +1721,10 @@ fn unique_nul_field_start(bytes: &[u8], marker: &[u8]) -> Result<usize, ()> {
     }
     let mut found = None;
     for (index, window) in bytes.windows(marker.len() + 1).enumerate() {
-        if &window[..marker.len()] == marker && window[marker.len()] == 0 {
-            if found.replace(index).is_some() {
-                return Err(());
-            }
+        if window[marker.len()] == 0 && &window[..marker.len()] == marker
+            && found.replace(index).is_some()
+        {
+            return Err(());
         }
     }
     found.ok_or(())
@@ -1720,15 +1865,7 @@ fn parse_remote_directory_frame_with_tokens(
             size: if is_dir { 0 } else { size },
         });
     }
-    entries.sort_by(|a, b| {
-        match (a.is_dir, b.is_dir) {
-            (true, false) => return std::cmp::Ordering::Less,
-            (false, true) => return std::cmp::Ordering::Greater,
-            _ => {}
-        }
-        a.name.to_lowercase().cmp(&b.name.to_lowercase())
-    });
-
+    crate::files::sort_fs_entries(&mut entries);
     Ok(entries)
 }
 
@@ -2070,6 +2207,16 @@ fn ssh_search_fs_entries_sync(
     limit: Option<usize>,
     renderer_generation: u64,
 ) -> Result<Vec<FsEntry>, String> {
+    search_remote_files(target, root, query, limit, Some(renderer_generation).into())
+}
+
+fn search_remote_files(
+    target: String,
+    root: String,
+    query: String,
+    limit: Option<usize>,
+    scope: ReadScope,
+) -> Result<Vec<FsEntry>, String> {
     let target = target.trim();
     if target.is_empty() {
         return Err("missing ssh target".to_string());
@@ -2095,7 +2242,7 @@ fn ssh_search_fs_entries_sync(
         &query,
         limit,
         false,
-        renderer_generation,
+        scope,
         &mut seen,
         &mut out,
     )?;
@@ -2106,7 +2253,7 @@ fn ssh_search_fs_entries_sync(
             &query,
             limit - out.len(),
             true,
-            renderer_generation,
+            scope,
             &mut seen,
             &mut out,
         )?;
@@ -2241,7 +2388,7 @@ fn ssh_search_pass(
     query: &str,
     limit: usize,
     include_hidden_dirs: bool,
-    renderer_generation: u64,
+    scope: ReadScope,
     seen: &mut HashSet<String>,
     out: &mut Vec<FsEntry>,
 ) -> Result<(), String> {
@@ -2270,7 +2417,7 @@ fn ssh_search_pass(
         target,
         REMOTE_FILE_SEARCH_SCRIPT,
         &args,
-        Some(renderer_generation),
+        scope,
         SSH_COMMAND_STDOUT_LIMIT,
         SshOpPriority::Foreground,
         "ssh file search",
@@ -2365,10 +2512,7 @@ fn ssh_read_text_file_sync(target: String, root: String, path: String) -> Result
             "file too large (>{MAX_TEXT_FILE_BYTES} bytes); open smaller files only"
         ));
     }
-    if bytes[..bytes.len().min(BINARY_CHECK_BYTES)]
-        .iter()
-        .any(|b| *b == 0)
-    {
+    if bytes[..bytes.len().min(BINARY_CHECK_BYTES)].contains(&0) {
         return Err("binary files are not supported".to_string());
     }
     String::from_utf8(bytes.to_vec()).map_err(|_| "file is not valid UTF-8".to_string())
@@ -2379,10 +2523,13 @@ pub async fn ssh_probe_file(
     target: String,
     root: String,
     path: String,
+    include_text: Option<bool>,
 ) -> Result<FileProbe, String> {
-    tauri::async_runtime::spawn_blocking(move || ssh_probe_file_sync(target, root, path))
-        .await
-        .map_err(|e| format!("ssh task join failed: {e:?}"))?
+    tauri::async_runtime::spawn_blocking(move || {
+        ssh_probe_file_sync(target, root, path, include_text.unwrap_or(false))
+    })
+    .await
+    .map_err(|e| format!("ssh task join failed: {e:?}"))?
 }
 
 fn probe_script() -> String {
@@ -2412,7 +2559,12 @@ printf '\000%s\000' "$trailer"
     )
 }
 
-fn ssh_probe_file_sync(target: String, root: String, path: String) -> Result<FileProbe, String> {
+fn ssh_probe_file_sync(
+    target: String,
+    root: String,
+    path: String,
+    include_text: bool,
+) -> Result<FileProbe, String> {
     let target = target.trim();
     if target.is_empty() {
         return Err("missing ssh target".to_string());
@@ -2437,12 +2589,11 @@ fn ssh_probe_file_sync(target: String, root: String, path: String) -> Result<Fil
     }
     let (size, mtime_ms) = parse_remote_file_meta(&output.stderr, "AGENTS_UI_PROBE ")?;
     let sample = extract_framed_payload(&output.stdout, &magic, &trailer, "ssh file probe")?;
-    Ok(probe_from_sample(
-        size,
-        mtime_ms,
-        sample,
-        Some(Path::new(&path)),
-    ))
+    let mut probe = probe_from_sample(size, mtime_ms, sample, Some(Path::new(&path)));
+    if include_text {
+        probe.include_complete_text(sample);
+    }
+    Ok(probe)
 }
 
 #[tauri::command]
@@ -2926,7 +3077,7 @@ fn ssh_transfer_generation() -> &'static AtomicU64 {
     &GENERATION
 }
 
-fn current_ssh_transfer_generation() -> u64 {
+pub(crate) fn current_ssh_transfer_generation() -> u64 {
     ssh_transfer_generation().load(Ordering::Acquire)
 }
 
@@ -3033,7 +3184,7 @@ fn scp_defaults_to_sftp() -> bool {
             .output()
             .ok()
             .and_then(|output| openssh_major_version(&String::from_utf8_lossy(&output.stderr)))
-            .map_or(true, |major| major >= 9)
+            .is_none_or(|major| major >= 9)
     })
 }
 
@@ -3138,19 +3289,6 @@ fn push_bounded_tail(out: &mut Vec<u8>, bytes: &[u8], limit: usize) {
     out.extend_from_slice(bytes);
 }
 
-#[cfg(target_family = "unix")]
-fn configure_pipe_nonblocking(pipe: &impl std::os::fd::AsRawFd) -> std::io::Result<()> {
-    let fd = pipe.as_raw_fd();
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
-    if flags < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(())
-}
-
 #[cfg(not(target_family = "unix"))]
 fn configure_pipe_nonblocking<T>(_pipe: &T) -> std::io::Result<()> {
     Ok(())
@@ -3174,6 +3312,7 @@ fn wait_pipe_readable<T>(_pipe: &T, timeout_ms: i32) {
     std::thread::sleep(Duration::from_millis(timeout_ms.max(1) as u64));
 }
 
+#[cfg(not(unix))]
 fn read_bounded_prefix(
     mut reader: std::process::ChildStdout,
     limit: usize,
@@ -5729,13 +5868,14 @@ pub fn shutdown_all_ssh_watchers(state: &SshFsWatcherState) {
 }
 
 #[cfg(test)]
+fn registry_test_lock() -> &'static Mutex<()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    &LOCK
+}
+
+#[cfg(test)]
 mod download_safety_tests {
     use super::*;
-
-    fn registry_test_lock() -> &'static Mutex<()> {
-        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| Mutex::new(()))
-    }
 
     fn unique_test_path(label: &str) -> PathBuf {
         static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -7680,32 +7820,129 @@ mod download_safety_tests {
     }
 
     #[test]
+    fn cancelled_picker_releases_waiters_while_ssh_slots_are_occupied() {
+        let (scan, _guard) = crate::files::picker::Scan::test_run();
+        let _lock = registry_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let scope = ReadScope {
+            generation: None,
+            scan: Some(scan),
+        };
+        let priority = SshOpPriority::Foreground;
+        const HOST: &str = "picker-fixture";
+        let mut hosts = Vec::new();
+        let mut slots = Vec::new();
+        for _ in 0..MAX_ACTIVE_SSH_OPS_PER_TARGET {
+            hosts.push(acquire_ssh_target_permit(HOST, priority, scope).unwrap());
+        }
+        for _ in 0..MAX_ACTIVE_SSH_SHORT_OPS {
+            slots.push(try_take_ssh_short_op_slot(priority, Duration::ZERO, scope).unwrap());
+        }
+        let master = Arc::new(MasterGate::default());
+        let owner = master.acquire(None.into()).unwrap();
+        let queued = master.clone();
+        let (send, receive) = std::sync::mpsc::channel();
+        let start = Instant::now();
+        let waiter = std::thread::spawn(move || {
+            send.send(queued.acquire(scope).err()).unwrap();
+        });
+        let host =
+            std::thread::spawn(move || acquire_ssh_target_permit(HOST, priority, scope).err());
+        let slot = std::thread::spawn(move || {
+            try_take_ssh_short_op_slot(priority, Duration::from_secs(5), scope).err()
+        });
+        std::thread::sleep(Duration::from_millis(75));
+        crate::files::picker::cancel_all();
+        let err = receive.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(err.as_deref(), Some(SEARCH_CANCELLED));
+        waiter.join().unwrap();
+        assert_eq!(host.join().unwrap().as_deref(), Some(SEARCH_CANCELLED));
+        assert_eq!(slot.join().unwrap().as_deref(), Some(SEARCH_CANCELLED));
+        assert!(start.elapsed() < Duration::from_secs(2));
+        assert!(*master.busy.lock().unwrap());
+        drop(owner);
+        assert_eq!(master.acquire(scope).err().as_deref(), Some(SEARCH_CANCELLED));
+        assert!(master.acquire(None.into()).is_ok());
+    }
+
+    #[test]
+    fn ssh_master_gate_wakes_live_requests_and_skips_stale_renderers() {
+        let gate = Arc::new(MasterGate::default());
+        let owner = gate.acquire(None.into()).unwrap();
+        let stale = ReadScope::from(Some(u64::MAX));
+        assert_eq!(
+            gate.acquire(stale).err().as_deref(),
+            Some("SSH operation belonged to a terminated renderer")
+        );
+        let (send, receive) = std::sync::mpsc::channel();
+        let workers: Vec<_> = (0..6)
+            .map(|_| {
+                let gate = gate.clone();
+                let send = send.clone();
+                std::thread::spawn(move || {
+                    let _claim = gate.acquire(None.into()).unwrap();
+                    send.send(()).unwrap();
+                })
+            })
+            .collect();
+        assert!(receive.recv_timeout(Duration::from_millis(25)).is_err());
+        drop(owner);
+        for _ in &workers {
+            receive.recv_timeout(Duration::from_secs(2)).unwrap();
+        }
+        for worker in workers {
+            worker.join().unwrap();
+        }
+        assert!(!*gate.busy.lock().unwrap());
+    }
+
+    #[test]
     fn ssh_op_slots_reserve_headroom_for_user_actions_and_queue_fairly() {
-        let _lock = registry_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = registry_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let background_limit = ssh_short_op_slot_limit(SshOpPriority::Background);
         assert!(background_limit < MAX_ACTIVE_SSH_SHORT_OPS);
 
         let mut held = Vec::new();
-        while let Ok(permit) = try_take_ssh_short_op_slot(SshOpPriority::Background, Duration::ZERO) {
+        while let Ok(permit) =
+            try_take_ssh_short_op_slot(SshOpPriority::Background, Duration::ZERO, None.into())
+        {
             held.push(permit);
         }
-        assert_eq!(held.len(), background_limit, "background must stop at its share");
+        assert_eq!(
+            held.len(),
+            background_limit,
+            "background must stop at its share"
+        );
         // User actions still get the reserved slots.
         for _ in background_limit..MAX_ACTIVE_SSH_SHORT_OPS {
             held.push(
-                try_take_ssh_short_op_slot(SshOpPriority::Foreground, Duration::ZERO)
+                try_take_ssh_short_op_slot(SshOpPriority::Foreground, Duration::ZERO, None.into())
                     .expect("reserved foreground slot"),
             );
         }
-        assert!(try_take_ssh_short_op_slot(SshOpPriority::Foreground, Duration::ZERO).is_err());
+        assert!(
+            try_take_ssh_short_op_slot(SshOpPriority::Foreground, Duration::ZERO, None.into())
+                .is_err()
+        );
 
         // A queued user action is admitted as soon as a slot frees up.
         let waiter = std::thread::spawn(|| {
-            try_take_ssh_short_op_slot(SshOpPriority::Foreground, Duration::from_secs(5)).is_ok()
+            try_take_ssh_short_op_slot(
+                SshOpPriority::Foreground,
+                Duration::from_secs(5),
+                None.into(),
+            )
+            .is_ok()
         });
         std::thread::sleep(Duration::from_millis(100));
         held.pop();
-        assert!(waiter.join().unwrap(), "waiting foreground op should get the freed slot");
+        assert!(
+            waiter.join().unwrap(),
+            "waiting foreground op should get the freed slot"
+        );
         drop(held);
         assert_eq!(*ssh_short_op_slots().0.lock().unwrap(), 0);
     }
@@ -7739,17 +7976,21 @@ mod download_safety_tests {
     }
 
     /// End-to-end against a real sshd in Docker (users with a tcsh login shell,
-    /// a noisy .bashrc, and a quiet account, reachable as 127.0.0.1:2222).
+    /// a noisy .bashrc, and a quiet account on a private loopback port).
     /// Run via `scripts/ssh-e2e/run.sh`, which builds the container and points
     /// HOME at a throwaway ~/.ssh.
     #[cfg(target_family = "unix")]
     #[test]
     #[ignore = "needs the dockerized sshd harness"]
     fn e2e_file_browser_against_real_sshd() {
-        assert!(std::env::var("AGENTS_UI_SSH_E2E").is_ok(), "set AGENTS_UI_SSH_E2E=1");
+        let container = std::env::var("AGENTS_UI_SSH_E2E_CONTAINER").expect("use scripts/ssh-e2e/run.sh");
+        assert!(container.len() == 64 && container.bytes().all(|c| c.is_ascii_hexdigit()));
+        let port = std::env::var("AGENTS_UI_SSH_E2E_PORT").expect("use scripts/ssh-e2e/run.sh")
+            .parse::<u16>().expect("Docker loopback port");
+        assert_ne!(port, 0);
         let generation = current_ssh_transfer_generation();
         for user in ["bashuser", "tcshuser"] {
-            let target = format!("ssh://{user}@127.0.0.1:2222");
+            let target = format!("ssh://{user}@127.0.0.1:{port}");
             let home = ssh_default_root_sync(target.clone(), None).expect("default root");
             assert_eq!(home, format!("/home/{user}"), "login-shell noise must not leak into the root");
             assert_eq!(
@@ -7761,6 +8002,8 @@ mod download_safety_tests {
                 format!("/home/{user}/proj")
             );
             assert_eq!(ssh_effective_user_sync(target.clone()).unwrap(), user);
+            crate::model::tests::remote_assets(&target, &home);
+            crate::media::tests::remote_assets(&target, &home);
 
             let entries = ssh_list_fs_entries_sync(
                 target.clone(),
@@ -7800,7 +8043,8 @@ mod download_safety_tests {
                 ssh_read_text_file_sync(target.clone(), home.clone(), file.clone()).unwrap().as_bytes(),
                 content
             );
-            let probe = ssh_probe_file_sync(target.clone(), home.clone(), file.clone()).unwrap();
+            let probe =
+                ssh_probe_file_sync(target.clone(), home.clone(), file.clone(), false).unwrap();
             assert_eq!(probe.size, content.len() as u64);
             assert_eq!(
                 ssh_read_file_range_sync(target.clone(), home.clone(), file.clone(), 1, 2).unwrap(),
@@ -7825,7 +8069,7 @@ mod download_safety_tests {
         }
 
         // scp with an ssh:// (non-default port) target on a quiet account.
-        let quiet = "ssh://quietuser@127.0.0.1:2222".to_string();
+        let quiet = format!("ssh://quietuser@127.0.0.1:{port}");
         let local = unique_test_path("e2e-download");
         ssh_download_file_sync(
             quiet.clone(),
@@ -7885,7 +8129,7 @@ mod download_safety_tests {
         // Restarting a watch must not leave the old one running on the host.
         let running = || {
             let out = Command::new("docker")
-                .args(["exec", "agentsui-sshd", "sh", "-c", "ps -eo args | grep -c '^sh -s --'"])
+                .args(["exec", &container, "sh", "-c", "ps -eo args | grep -c '^sh -s --'"])
                 .output()
                 .unwrap();
             String::from_utf8_lossy(&out.stdout).trim().parse::<usize>().unwrap()
@@ -7907,7 +8151,8 @@ mod download_safety_tests {
 
         // A healthy master survives a recovery check; a wedged one is recycled
         // quickly and the next operation succeeds on a fresh connection.
-        let target = "ssh://bashuser@127.0.0.1:2222";
+        let target = format!("ssh://bashuser@127.0.0.1:{port}");
+        let target = target.as_str();
         ensure_master(target, None).unwrap();
         let epoch = master_epoch(target);
         assert_eq!(recover_master(target, epoch, None), MasterHealth::Healthy);
@@ -7916,7 +8161,7 @@ mod download_safety_tests {
 
         let docker = |verb: &str| {
             assert!(Command::new("docker")
-                .args([verb, "agentsui-sshd"])
+                .args([verb, &container])
                 .status()
                 .unwrap()
                 .success());

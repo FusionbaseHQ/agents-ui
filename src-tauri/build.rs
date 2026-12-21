@@ -11,6 +11,76 @@ const RELEASE_SOURCE_CHECKS: &[&str] = &[
 ];
 const RUST_ONLY_RELEASE_ENV: &str = "AGENTS_UI_RUST_ONLY_RELEASE";
 
+fn native_canvas() {
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
+        return;
+    }
+    let output = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let arch = match env::var("CARGO_CFG_TARGET_ARCH").unwrap().as_str() {
+        "aarch64" => "arm64",
+        "x86_64" => "x86_64",
+        other => panic!("unsupported macOS architecture {other}"),
+    };
+    let deployment = env::var("MACOSX_DEPLOYMENT_TARGET").unwrap_or_else(|_| "11.0".into());
+    println!("cargo:rerun-if-changed=src/native_canvas/host.m");
+    println!("cargo:rerun-if-env-changed=MACOSX_DEPLOYMENT_TARGET");
+    let object = output.join("native_canvas.o");
+    let status = Command::new("xcrun")
+        .args([
+            "--sdk",
+            "macosx",
+            "clang",
+            "-arch",
+            arch,
+            "-fobjc-arc",
+            "-fblocks",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror=return-type",
+            "-c",
+            "src/native_canvas/host.m",
+            "-o",
+        ])
+        .arg(&object)
+        .arg(format!("-mmacosx-version-min={deployment}"))
+        .status()
+        .expect("launch Apple clang");
+    assert!(status.success(), "native canvas host compilation failed");
+    println!("cargo:rustc-link-arg={}", object.display());
+    // Rust links with -nodefaultlibs. Clang's @available checks in host.m
+    // need the matching compiler-rt builtins even when release dead stripping
+    // removes every other reference. Resolve them with the same SDK and arch.
+    let runtime = Command::new("xcrun")
+        .args([
+            "--sdk",
+            "macosx",
+            "clang",
+            "-arch",
+            arch,
+            "-print-file-name=libclang_rt.osx.a",
+        ])
+        .output()
+        .expect("locate Apple clang runtime");
+    let path = std::str::from_utf8(&runtime.stdout).unwrap().trim();
+    assert!(
+        runtime.status.success() && Path::new(path).is_absolute() && Path::new(path).is_file(),
+        "Apple clang runtime is unavailable for {arch}"
+    );
+    println!("cargo:rustc-link-arg={path}");
+    for framework in [
+        "AppKit",
+        "Metal",
+        "QuartzCore",
+        "CoreText",
+        "CoreGraphics",
+        "ImageIO",
+        "WebKit",
+    ] {
+        println!("cargo:rustc-link-lib=framework={framework}");
+    }
+}
+
 fn run_release_source_check(repository_root: &Path, relative_script: &str) {
     let script = repository_root.join(relative_script);
     let status = Command::new("node")
@@ -83,5 +153,6 @@ fn main() {
         }
     }
 
+    native_canvas();
     tauri_build::build()
 }

@@ -35,6 +35,7 @@ pub fn set_auto_caffeinate(enabled: bool) {
 mod imp {
     use super::ENABLED;
     use crate::pty::AppState;
+    use crate::vnc::VncState;
     use std::collections::{HashMap, HashSet, VecDeque};
     use std::ffi::{c_char, c_void, CString};
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -70,7 +71,7 @@ mod imp {
     // column and `pmset -g assertions`, so make it self-explanatory.
     fn create_assertion() -> Option<u32> {
         let assertion_type = CString::new("PreventUserIdleSystemSleep").ok()?;
-        let name = CString::new("agents-ui: active SSH session").ok()?;
+        let name = CString::new("agents-ui: active remote session (SSH/VNC)").ok()?;
         unsafe {
             let type_ref = CFStringCreateWithCString(
                 std::ptr::null(),
@@ -107,7 +108,7 @@ mod imp {
     const SCAN_INTERVAL: Duration = Duration::from_secs(20);
     const RELEASE_GRACE_SCANS: u32 = 2;
 
-    pub fn start(app: AppHandle, state: AppState) {
+    pub fn start(app: AppHandle, state: AppState, vnc_state: VncState) {
         if STARTED.swap(true, Ordering::SeqCst) {
             return; // a single watcher is enough
         }
@@ -129,7 +130,7 @@ mod imp {
                     let enabled = ENABLED.load(Ordering::SeqCst);
                     // Short-circuit keeps the watcher free of `ps` calls while
                     // the feature is off or no sessions exist.
-                    let active = enabled && ssh_activity(&state);
+                    let active = enabled && (ssh_activity(&state) || vnc_state.has_active_bridges());
 
                     if active {
                         idle_scans = 0;
@@ -261,8 +262,8 @@ mod imp {
 
 /// Start the auto-caffeinate watcher. No-op on non-macOS platforms.
 #[cfg(target_os = "macos")]
-pub fn start(app: tauri::AppHandle, state: crate::pty::AppState) {
-    imp::start(app, state);
+pub fn start(app: tauri::AppHandle, state: crate::pty::AppState, vnc_state: crate::vnc::VncState) {
+    imp::start(app, state, vnc_state);
 }
 
 /// Ask the watcher to re-evaluate SSH activity promptly (≤1s) instead of
@@ -274,7 +275,7 @@ pub fn poke() {
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn start(_app: tauri::AppHandle, _state: crate::pty::AppState) {}
+pub fn start(_app: tauri::AppHandle, _state: crate::pty::AppState, _vnc_state: crate::vnc::VncState) {}
 
 #[cfg(not(target_os = "macos"))]
 pub fn poke() {}

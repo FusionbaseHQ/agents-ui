@@ -10,6 +10,8 @@ import {
   consumeImeSubmitSuppression,
 } from "../filesystemInput";
 import { normalizePreviewUrl } from "../../previewUrl";
+import { useRememberPassword } from "../../vnc/RememberPassword";
+import { parseVncEndpoint, retainedVncIdentity, type VncScaleMode, type VncSessionConfig } from "../../vnc/vncTypes";
 
 function normalizeSmartQuotes(input: string): string {
   return input.replace(/[""„‟«»]/g, '"').replace(/[''‚‛‹›]/g, "'");
@@ -64,6 +66,11 @@ export type ProjectSubmitData = {
   defaultShell: ShellChoice | null;
   /** Normalized http(s) URL, or null when the field is blank. */
   previewUrl: string | null;
+  /** Default VNC configuration when this project is a VNC remote desktop project. */
+  vncConfig: VncSessionConfig | null;
+  /** Optional password supplied when creating/editing a VNC project. */
+  vncPassword?: string | null;
+  vncRememberPassword?: boolean;
 };
 
 /** Which field to focus when the modal opens (default: the title). */
@@ -85,6 +92,7 @@ type ProjectModalProps = {
   initialSshRemotePath: string;
   initialDefaultShell: ShellChoice | null;
   initialPreviewUrl: string;
+  initialVncConfig?: VncSessionConfig | null;
   initialFocus?: ProjectModalFocus;
   shells: ShellInfo[];
   shellsLoading: boolean;
@@ -121,7 +129,7 @@ export const ProjectModal = forwardRef<ProjectModalHandle, ProjectModalProps>(
       mode, initialTitle, initialBasePath, basePathPlaceholder,
       initialEnvironmentId, initialAssetsEnabled,
       initialSshTarget, initialSshRemotePath,
-      initialDefaultShell, initialPreviewUrl, initialFocus = "title",
+      initialDefaultShell, initialPreviewUrl, initialVncConfig, initialFocus = "title",
       shells, shellsLoading, onLoadShells,
       sshHosts, sshHostsLoading,
       canUseCurrentTab, currentTabCwd, canUseHome, homeDir,
@@ -132,9 +140,28 @@ export const ProjectModal = forwardRef<ProjectModalHandle, ProjectModalProps>(
     const [basePath, setBasePath] = useState(initialBasePath);
     const [environmentId, setEnvironmentId] = useState(initialEnvironmentId);
     const [assetsEnabled, setAssetsEnabled] = useState(initialAssetsEnabled);
-    const [projectType, setProjectType] = useState<"local" | "ssh">(initialSshTarget ? "ssh" : "local");
+    const [projectType, setProjectType] = useState<"local" | "ssh" | "vnc">(
+      initialVncConfig ? "vnc" : initialSshTarget ? "ssh" : "local",
+    );
     const [sshTarget, setSshTarget] = useState(initialSshTarget);
     const [sshRemotePath, setSshRemotePath] = useState(initialSshRemotePath);
+    const [vncTransport, setVncTransport] = useState<"direct" | "ssh">(
+      initialVncConfig?.sshTarget ? "ssh" : "direct",
+    );
+    const [vncHost, setVncHost] = useState(initialVncConfig?.host ?? "");
+    const [vncPort, setVncPort] = useState(String(initialVncConfig?.port ?? 5900));
+    const [vncSshTarget, setVncSshTarget] = useState(initialVncConfig?.sshTarget ?? "");
+    const [vncTls, setVncTls] = useState(Boolean(initialVncConfig?.tls));
+    const [vncUsername, setVncUsername] = useState(initialVncConfig?.username ?? "");
+    const [vncPassword, setVncPassword] = useState("");
+    const { remember: vncRememberPassword, control: passwordControl } = useRememberPassword();
+    const [vncScaleMode, setVncScaleMode] = useState<VncScaleMode>(initialVncConfig?.scaleMode ?? "fit");
+    const [vncViewOnly, setVncViewOnly] = useState(Boolean(initialVncConfig?.viewOnly));
+    const parsedVnc = parseVncEndpoint(vncHost, vncPort, vncTls);
+    const vncIdentity = "error" in parsedVnc ? null : retainedVncIdentity(initialVncConfig, {
+      ...parsedVnc, sshTarget: vncTransport === "ssh" ? vncSshTarget.trim() : null, username: vncUsername.trim(),
+    });
+    const [vncError, setVncError] = useState<string | null>(null);
     const { appDefaultShell } = useShellsStore();
     const appDefaultLabel = useMemo(
       () => shellChoiceLabel(appDefaultShell, shells),
@@ -193,9 +220,11 @@ export const ProjectModal = forwardRef<ProjectModalHandle, ProjectModalProps>(
     }, [shells, initialDefaultShell]);
 
     const isSsh = projectType === "ssh";
+    const isVnc = projectType === "vnc";
+    const activeSshQuery = isVnc ? vncSshTarget : sshTarget;
 
     const hostCandidates = useMemo(() => {
-      const q = sshTarget.trim().toLowerCase();
+      const q = activeSshQuery.trim().toLowerCase();
       if (!q) return [];
       const scored = sshHosts
         .map((h) => {
@@ -214,14 +243,14 @@ export const ProjectModal = forwardRef<ProjectModalHandle, ProjectModalProps>(
         .slice(0, 6)
         .map((x) => x.h);
       return scored;
-    }, [sshHosts, sshTarget]);
+    }, [sshHosts, activeSshQuery]);
 
     const selectedHostDetails = useMemo(() => {
-      const q = sshTarget.trim().toLowerCase();
+      const q = activeSshQuery.trim().toLowerCase();
       if (!q) return null;
       const match = sshHosts.find((h) => h.alias.toLowerCase() === q);
       return match ? formatHostDetails(match) : null;
-    }, [sshHosts, sshTarget]);
+    }, [sshHosts, activeSshQuery]);
 
     const handleSubmit = (e: React.FormEvent) => {
       e.preventDefault();
@@ -232,16 +261,51 @@ export const ProjectModal = forwardRef<ProjectModalHandle, ProjectModalProps>(
         previewUrlInputRef.current?.focus();
         return;
       }
+
+      let resolvedVncConfig: VncSessionConfig | null = null;
+      if (isVnc) {
+        setVncError(null);
+        const parsed = parsedVnc;
+        if ("error" in parsed) {
+          setVncError(parsed.error);
+          return;
+        }
+        const trimmedVncSsh = vncTransport === "ssh" ? vncSshTarget.trim() : "";
+        if (vncTransport === "ssh" && !trimmedVncSsh) {
+          setVncError("Enter an SSH host for the VNC tunnel.");
+          return;
+        }
+        if (mode === "rename" && vncPassword && !vncRememberPassword) {
+          setVncError("To change the saved password, choose Remember password. Otherwise leave the password field empty.");
+          return;
+        }
+        resolvedVncConfig = {
+          host: parsed.host,
+          port: parsed.port,
+          sshTarget: trimmedVncSsh || null,
+          tls: parsed.tls,
+          trustedCertFingerprint: vncIdentity?.trustedCertFingerprint ?? null,
+          username: vncUsername.trim() || null,
+          credentialId: vncIdentity?.credentialId ?? null,
+          scaleMode: vncScaleMode,
+          viewOnly: vncViewOnly,
+          shared: initialVncConfig?.shared ?? true,
+        };
+      }
+
       onSubmit({
         title,
         basePath: basePathInputRef.current?.value ?? basePath,
         environmentId,
         assetsEnabled,
-        sshTarget: isSsh ? sshTarget : "",
+        sshTarget: isSsh ? sshTarget : (isVnc && resolvedVncConfig?.sshTarget ? resolvedVncConfig.sshTarget : ""),
         sshRemotePath: isSsh ? (sshRemotePathInputRef.current?.value ?? sshRemotePath) : "",
         // Shell choice applies to local projects only.
-        defaultShell: isSsh ? null : keyToChoice(defaultShellKey, shells, initialDefaultShell),
+        defaultShell: isSsh || isVnc ? null : keyToChoice(defaultShellKey, shells, initialDefaultShell),
         previewUrl: normalizedPreviewUrl,
+        vncConfig: resolvedVncConfig,
+        vncPassword: isVnc && vncPassword ? vncPassword : null,
+        vncRememberPassword: Boolean(isVnc && vncPassword && vncRememberPassword),
       });
     };
 
@@ -278,7 +342,7 @@ export const ProjectModal = forwardRef<ProjectModalHandle, ProjectModalProps>(
             <div className="segmentedControl">
               <button
                 type="button"
-                className={`segmentedBtn segmentedBtnLocal ${!isSsh ? "segmentedBtnActive" : ""}`}
+                className={`segmentedBtn segmentedBtnLocal ${projectType === "local" ? "segmentedBtnActive" : ""}`}
                 onClick={() => setProjectType("local")}
               >
                 Local
@@ -290,10 +354,164 @@ export const ProjectModal = forwardRef<ProjectModalHandle, ProjectModalProps>(
               >
                 SSH
               </button>
+              <button
+                type="button"
+                className={`segmentedBtn segmentedBtnVnc ${isVnc ? "segmentedBtnActive" : ""}`}
+                onClick={() => setProjectType("vnc")}
+              >
+                VNC
+              </button>
             </div>
           </div>
 
-          {isSsh ? (
+          {isVnc ? (
+            <>
+              <div className="formRow">
+                <div className="label">VNC transport</div>
+                <div className="segmentedControl">
+                  <button
+                    type="button"
+                    className={`segmentedBtn ${vncTransport === "direct" ? "segmentedBtnActive" : ""}`}
+                    onClick={() => {
+                      setVncTransport("direct");
+                      if (vncHost === "127.0.0.1") setVncHost("");
+                    }}
+                  >
+                    Direct
+                  </button>
+                  <button
+                    type="button"
+                    className={`segmentedBtn segmentedBtnSsh ${vncTransport === "ssh" ? "segmentedBtnActive" : ""}`}
+                    onClick={() => {
+                      setVncTransport("ssh");
+                      if (!vncHost.trim()) setVncHost("127.0.0.1");
+                    }}
+                  >
+                    Via SSH Tunnel
+                  </button>
+                </div>
+              </div>
+              {vncTransport === "ssh" && (
+                <div className="formRow">
+                  <div className="label">SSH tunnel host</div>
+                  <input
+                    className="input"
+                    value={vncSshTarget}
+                    onChange={(e) => setVncSshTarget(e.target.value)}
+                    placeholder="Start typing an SSH host…"
+                    autoComplete="off"
+                    autoCapitalize="off"
+                    autoCorrect="off"
+                    spellCheck={false}
+                  />
+                  {!sshHostsLoading && vncSshTarget.trim() && hostCandidates.length > 0 && (
+                    <div className="sshHostList" aria-label="SSH config hosts">
+                      <div className="sshHostListItems" role="listbox" aria-label="Matches">
+                        {hostCandidates.map((h) => {
+                          const isSelected = h.alias === vncSshTarget.trim();
+                          const meta = formatHostDetails(h);
+                          return (
+                            <button
+                              key={h.alias}
+                              type="button"
+                              className={`sshHostItem ${isSelected ? "sshHostItemActive" : ""}`}
+                              onClick={() => setVncSshTarget(h.alias)}
+                            >
+                              <div className="sshHostItemMain">
+                                <div className="sshHostAlias">{h.alias}</div>
+                                {meta && <div className="sshHostMeta">{meta}</div>}
+                              </div>
+                              <div className="sshHostPick" aria-hidden="true">
+                                {isSelected ? "✓" : ""}
+                              </div>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+              <div className="formRow">
+                <div className="label">{vncTransport === "ssh" ? "Remote VNC host & port" : "VNC host & port"}</div>
+                <div className="vncHostPortRow">
+                  <input
+                    className="input vncHostInput"
+                    value={vncHost}
+                    onChange={(e) => {
+                      setVncHost(e.target.value);
+                      setVncError(null);
+                    }}
+                    placeholder={vncTransport === "ssh" ? "127.0.0.1" : "desktop.example or 192.0.2.10"}
+                    autoComplete="off"
+                    autoCapitalize="off"
+                    autoCorrect="off"
+                    spellCheck={false}
+                  />
+                  <input
+                    className="input vncPortInput"
+                    value={vncPort}
+                    onChange={(e) => {
+                      setVncPort(e.target.value);
+                      setVncError(null);
+                    }}
+                    placeholder="5900"
+                    inputMode="numeric"
+                    aria-label="VNC port"
+                  />
+                </div>
+                <div className="hint">Supports macOS Screen Sharing, TigerVNC, TightVNC, VeNCrypt, and <code>vncs://</code>.</div>
+              </div>
+              <div className="formRow">
+                <div className="label">Credentials (optional)</div>
+                <div className="vncCredRow">
+                  <input
+                    className="input"
+                    value={vncUsername}
+                    onChange={(e) => setVncUsername(e.target.value)}
+                    placeholder="Username (macOS / Plain)"
+                    autoComplete="off"
+                  />
+                  <input
+                    className="input"
+                    type="password"
+                    value={vncPassword}
+                    onChange={(e) => setVncPassword(e.target.value)}
+                    placeholder={vncIdentity?.credentialId ? "Saved (leave blank to keep)" : "Password"}
+                    autoComplete="new-password"
+                  />
+                </div>
+                {vncPassword && passwordControl}
+                {initialVncConfig?.credentialId && !vncIdentity?.credentialId && !vncPassword &&
+                  <div className="hint">The saved password stays with the original host and account.</div>}
+              </div>
+              <div className="formRow">
+                <div className="vncOptionsGrid">
+                  <label className="checkRow">
+                    <input type="checkbox" checked={vncTls} onChange={(e) => setVncTls(e.target.checked)} />
+                    Direct TLS (<code>vncs://</code>)
+                  </label>
+                  <label className="checkRow">
+                    <input type="checkbox" checked={vncViewOnly} onChange={(e) => setVncViewOnly(e.target.checked)} />
+                    View only
+                  </label>
+                </div>
+                <label className="vncInlineField" style={{ marginTop: 6 }}>
+                  <span>Scale mode</span>
+                  <select
+                    className="input"
+                    value={vncScaleMode}
+                    onChange={(e) => setVncScaleMode(e.target.value as VncScaleMode)}
+                  >
+                    <option value="fit">Fit viewport</option>
+                    <option value="remote-resize">Resize remote desktop</option>
+                    <option value="actual">1:1 pixels</option>
+                  </select>
+                </label>
+                {vncError ? <div className="hint hintError" role="alert">{vncError}</div> : null}
+              </div>
+            </>
+          ) : isSsh ? (
             <>
               <div className="formRow">
                 <div className="label">SSH host</div>
@@ -434,7 +652,7 @@ export const ProjectModal = forwardRef<ProjectModalHandle, ProjectModalProps>(
             </div>
             <div className="hint">Applied to new sessions in this project.</div>
           </div>
-          {!isSsh && (
+          {!isSsh && !isVnc && (
             <div className="formRow">
               <div className="label">Default shell</div>
               <select

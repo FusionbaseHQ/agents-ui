@@ -19,12 +19,14 @@ type WelcomeAction = {
 type WelcomePaneProps = {
   projectTitle: string | null;
   isSshProject: boolean;
+  isVncProject?: boolean;
   /** Configured agent quick-starts (same list and icons as the sidebar). */
   agents: WelcomeAgent[];
   onNewTerminal: () => void;
   onNewTerminalWithShell: () => void;
   onStartAgent: (agentId: string) => void;
   onConnectSsh: () => void;
+  onConnectVnc: () => void;
   onShowShortcuts: () => void;
 };
 
@@ -38,23 +40,39 @@ const WELCOME_SHORTCUT_IDS = ["palette.open", "session.new", "files.search", "sh
  */
 export function WelcomePane(props: WelcomePaneProps) {
   const {
-    projectTitle, isSshProject, agents,
-    onNewTerminal, onNewTerminalWithShell, onStartAgent, onConnectSsh, onShowShortcuts,
+    projectTitle, isSshProject, isVncProject, agents,
+    onNewTerminal, onNewTerminalWithShell, onStartAgent, onConnectSsh, onConnectVnc, onShowShortcuts,
   } = props;
 
   const actions: WelcomeAction[] = [
-    {
-      id: "terminal",
-      title: "New terminal",
-      hint: isSshProject ? "Connect to the project host" : "Opens the project's default shell",
-      icon: (
-        <span className="welcomeCardIcon welcomeCardIconTerminal">
-          <Icon name="terminal" size={14} />
-        </span>
-      ),
-      onClick: onNewTerminal,
-    },
-    ...(!isSshProject
+    ...(isVncProject
+      ? [
+          {
+            id: "vnc-project",
+            title: "Open remote desktop",
+            hint: "Connect to this project's VNC desktop",
+            icon: (
+              <span className="welcomeCardIcon welcomeCardIconVnc">
+                <Icon name="monitor" size={14} />
+              </span>
+            ),
+            onClick: onNewTerminal,
+          },
+        ]
+      : [
+          {
+            id: "terminal",
+            title: "New terminal",
+            hint: isSshProject ? "Connect to the project host" : "Opens the project's default shell",
+            icon: (
+              <span className="welcomeCardIcon welcomeCardIconTerminal">
+                <Icon name="terminal" size={14} />
+              </span>
+            ),
+            onClick: onNewTerminal,
+          },
+        ]),
+    ...(!isSshProject && !isVncProject
       ? [
           {
             id: "shell",
@@ -94,6 +112,17 @@ export function WelcomePane(props: WelcomePaneProps) {
         </span>
       ),
       onClick: onConnectSsh,
+    },
+    {
+      id: "vnc",
+      title: "Connect VNC",
+      hint: "Open a remote desktop",
+      icon: (
+        <span className="welcomeCardIcon welcomeCardIconVnc">
+          <Icon name="monitor" size={14} />
+        </span>
+      ),
+      onClick: onConnectVnc,
     },
   ];
 

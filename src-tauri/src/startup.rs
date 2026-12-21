@@ -1,38 +1,51 @@
 use serde::Serialize;
 use std::fs;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::{AppHandle, Manager};
 
-#[derive(Serialize, Clone)]
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StartupFlags {
     pub clear_data: bool,
+    pub clear_error: Option<String>,
 }
 
-static FLAGS: OnceLock<StartupFlags> = OnceLock::new();
-
-pub fn init_startup_flags() {
-    let clear_data = std::env::args().any(|arg| arg == "--clear-data");
-    let _ = FLAGS.set(StartupFlags { clear_data });
+pub struct Startup {
+    pending_clear: AtomicBool,
+    clear_error: Option<String>,
 }
 
-fn flags() -> StartupFlags {
-    FLAGS
-        .get()
-        .cloned()
-        .unwrap_or(StartupFlags { clear_data: false })
+impl Startup {
+    pub fn initialize(app: &AppHandle) -> Self {
+        let reset = std::env::args_os()
+            .any(|arg| arg == "--clear-data")
+            .then(|| clear_app_data(app));
+        Self::from_reset(reset)
+    }
+
+    fn from_reset(reset: Option<Result<(), String>>) -> Self {
+        Self {
+            pending_clear: AtomicBool::new(matches!(reset, Some(Ok(())))),
+            clear_error: reset.and_then(Result::err),
+        }
+    }
+
+    fn take_flags(&self) -> StartupFlags {
+        // A replacement renderer after display sleep must never repeat an
+        // earlier reset and wipe the new workspace's cache or drafts.
+        StartupFlags {
+            clear_data: self.pending_clear.swap(false, Ordering::AcqRel),
+            clear_error: self.clear_error.clone(),
+        }
+    }
 }
 
 #[tauri::command]
-pub fn get_startup_flags() -> StartupFlags {
-    flags()
+pub fn get_startup_flags(startup: tauri::State<'_, Startup>) -> StartupFlags {
+    startup.take_flags()
 }
 
-pub fn clear_app_data_if_requested(app: &AppHandle) -> Result<(), String> {
-    if !flags().clear_data {
-        return Ok(());
-    }
-
+fn clear_app_data(app: &AppHandle) -> Result<(), String> {
     let dir = app
         .path()
         .app_data_dir()
@@ -82,4 +95,22 @@ pub fn clear_app_data_if_requested(app: &AppHandle) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_successful_reset_clears_the_web_cache_exactly_once() {
+        let normal = Startup::from_reset(None);
+        assert!(!normal.take_flags().clear_data);
+        assert!(normal.take_flags().clear_error.is_none());
+        let reset = Startup::from_reset(Some(Ok(())));
+        assert!(reset.take_flags().clear_data);
+        assert!(!reset.take_flags().clear_data);
+        let failed = Startup::from_reset(Some(Err("busy".into())));
+        assert!(!failed.take_flags().clear_data);
+        assert_eq!(failed.take_flags().clear_error.as_deref(), Some("busy"));
+    }
 }

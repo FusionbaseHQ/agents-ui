@@ -1,3 +1,4 @@
+import { useWorkingSessions } from "../stores/workingSessions";
 import { temporaryPath, type TemporaryTerminal } from "../utils/temporaryTerminals";
 import React from "react";
 import { createPortal } from "react-dom";
@@ -10,6 +11,10 @@ import { EmptyState, Menu, type MenuEntry } from "../ui";
 import { TAB_SYMBOLS, TabSymbolIcon, normalizeTabSymbolValue } from "../tabSymbols";
 import { useAttentionStore, type AttentionLevel } from "../stores/attention";
 import type { SessionWorktreeInfo } from "./modals/WorktreeModal";
+import { sidebarWindows, type SidebarAction, type SidebarWindow } from "../canvas/sidebar";
+import { widgets, type PanelType } from "../canvas/widgetRegistry";
+import type { ProjectCanvas } from "../canvas/projectCanvas";
+import type { VncSessionConfig } from "../vnc/vncTypes";
 
 /* -------------------------------------------------------------------------- */
 /* Types (structurally compatible with App.tsx)                               */
@@ -31,6 +36,8 @@ export type WorkspaceDeleteOptions = {
 };
 
 export type SidebarProject = {
+  canvas?: ProjectCanvas;
+  supportsCanvas?: boolean;
   id: string;
   title: string;
   basePath: string | null;
@@ -40,9 +47,12 @@ export type SidebarProject = {
   sshRemotePath?: string | null;
   branch?: string | null;
   previewUrl?: string | null;
+  vncConfig?: VncSessionConfig | null;
 };
 
 export type SidebarSession = {
+  persistId: string;
+  displayCount?: number;
   temporary?: TemporaryTerminal;
   sshReportedCwd?: string | null;
   id: string;
@@ -67,6 +77,8 @@ export type SidebarSession = {
   worktree?: SessionWorktreeInfo | null;
   symbol?: string | null;
   color?: string | null;
+  sessionKind?: "terminal" | "vnc";
+  vncConfig?: VncSessionConfig | null;
 };
 
 export type SidebarSplitView = {
@@ -155,10 +167,14 @@ type SessionLaunchInfo = {
   effect: ProcessEffect | null;
   isAgent: boolean;
   isSsh: boolean;
+  isVnc: boolean;
   isPersistent: boolean;
 };
 
 function sessionLaunchInfo(s: SidebarSession): SessionLaunchInfo {
+  if (s.sessionKind === "vnc") {
+    return { effect: null, isAgent: false, isSsh: false, isVnc: true, isPersistent: false };
+  }
   const launchOrRestore =
     s.launchCommand ?? (s.restoreCommand?.trim() ? s.restoreCommand.trim() : null) ?? null;
   const effect =
@@ -167,14 +183,13 @@ function sessionLaunchInfo(s: SidebarSession): SessionLaunchInfo {
   // the whole point is to tell remote from local at a glance.
   const isSsh = Boolean(s.sshTarget?.trim()) || isSshCommand(launchOrRestore);
   const isPersistent = Boolean(s.persistent) && !isSsh;
-  return { effect, isAgent: Boolean(effect?.iconSrc), isSsh, isPersistent };
+  return { effect, isAgent: Boolean(effect?.iconSrc), isSsh, isVnc: false, isPersistent };
 }
 
 type SessionStatus = "working" | "recording" | "running" | "reconnecting" | "disconnected" | "exited" | "idle";
 
 function sessionStatus(s: SidebarSession, isAgentWorking: boolean): SessionStatus {
-  if (s.exited) return "exited";
-  if (s.closing) return "exited";
+  if (s.closing || (s.exited && !s.manualReconnectAvailable)) return "exited";
   const conn = s.connectionState ?? "connected";
   if (conn === "reconnecting") return "reconnecting";
   // A disconnected session is dead regardless of whether a manual reconnect is
@@ -191,7 +206,25 @@ function sessionStatus(s: SidebarSession, isAgentWorking: boolean): SessionStatu
 /* Session row                                                                */
 /* -------------------------------------------------------------------------- */
 
+function WindowButtons({ row, projectId, act }: { row: SidebarWindow; projectId: string; act: SidebarAction }) {
+  const show = row.shown ? "Hide" : "Show";
+  const linked = row.linkedHidden ? "Show linked" : "Hide linked";
+  return <span className="wsCanvasControls" onKeyDown={(e) => e.stopPropagation()} onClick={(e) => e.stopPropagation()}>
+    {row.hasLinked && <button type="button" className="wsCanvasAction" title={linked}
+      aria-label={`${linked} · ${row.label}`} aria-expanded={!row.linkedHidden}
+      onClick={() => act(projectId, row.id, "toggle-linked")}>
+      <Icon name={row.linkedHidden ? "chevron-right" : "chevron-down"} size={14} />
+    </button>}
+    <button type="button" className="wsCanvasAction wsCanvasVisibility" title={`${show} on canvas`}
+      aria-label={`${show} ${row.label} on canvas`} onClick={() => act(projectId, row.id, row.shown ? "hide" : "open")}>
+      <Icon name="eye" size={14} />
+    </button>
+  </span>;
+}
+
 type SessionRowProps = {
+  canvasRow?: SidebarWindow;
+  onCanvasAction: SidebarAction;
   session: SidebarSession;
   isActive: boolean;
   isHighlighted: boolean;
@@ -216,6 +249,8 @@ type SessionRowProps = {
 
 const SessionRow = React.memo(function SessionRow({
   session: s,
+  canvasRow,
+  onCanvasAction,
   isActive,
   isHighlighted,
   isAgentWorking,
@@ -248,13 +283,15 @@ const SessionRow = React.memo(function SessionRow({
             ? "done"
             : baseStatus;
 
-  const typeClass = info.isAgent
-    ? `wsSessionIcon wsSessionIconAgent chip-${info.effect?.id ?? "agent"}`
-    : info.isSsh
-      ? "wsSessionIcon wsSessionIconSsh"
-      : info.isPersistent
-        ? "wsSessionIcon wsSessionIconPersistent"
-        : "wsSessionIcon wsSessionIconTerminal";
+  const typeClass = info.isVnc
+    ? "wsSessionIcon wsSessionIconVnc"
+    : info.isAgent
+      ? `wsSessionIcon wsSessionIconAgent chip-${info.effect?.id ?? "agent"}`
+      : info.isSsh
+        ? "wsSessionIcon wsSessionIconSsh"
+        : info.isPersistent
+          ? "wsSessionIcon wsSessionIconPersistent"
+          : "wsSessionIcon wsSessionIconTerminal";
 
   return (
     <div
@@ -262,7 +299,7 @@ const SessionRow = React.memo(function SessionRow({
         "wsSessionItem",
         isActive ? "wsSessionItemActive" : "",
         isHighlighted ? "wsNavHighlight" : "",
-        s.exited || s.closing ? "wsSessionItemExited" : "",
+        status === "exited" ? "wsSessionItemExited" : "",
         s.color ? "wsSessionItemColored" : "",
         isDragging ? "wsSessionItemDragging" : "",
         dropPosition === "before" ? "wsSessionItemDropBefore" : "",
@@ -271,6 +308,7 @@ const SessionRow = React.memo(function SessionRow({
         .filter(Boolean)
         .join(" ")}
       style={s.color ? ({ "--tab-color": s.color } as React.CSSProperties) : undefined}
+      data-canvas-hidden={canvasRow && !canvasRow.shown || undefined}
       data-session-id={s.id}
       data-project-id={s.projectId}
       role="treeitem"
@@ -288,6 +326,7 @@ const SessionRow = React.memo(function SessionRow({
       }}
       title={[
         s.name,
+        status === "disconnected" || status === "reconnecting" || status === "exited" ? status : null,
         s.worktree ? `worktree: ${s.worktree.branch} (${s.worktree.path})` : null,
         attentionReason ? `attention: ${attentionReason}` : null,
         s.cwd ? shortenPathSmart(s.cwd, 52) : null,
@@ -309,6 +348,8 @@ const SessionRow = React.memo(function SessionRow({
       <span className={typeClass} aria-hidden="true">
         {s.symbol ? (
           <TabSymbolIcon symbol={s.symbol} />
+        ) : info.isVnc ? (
+          <Icon name="monitor" size={12} />
         ) : info.isAgent && info.effect?.iconSrc ? (
           <img src={info.effect.iconSrc} alt="" />
         ) : info.isSsh ? (
@@ -358,6 +399,7 @@ const SessionRow = React.memo(function SessionRow({
         <span className="wsSessionMeta">disconnected</span>
       ) : null}
 
+      {canvasRow && <WindowButtons row={canvasRow} projectId={s.projectId} act={onCanvasAction} />}
       <span className="wsSessionEnd">
         {status === "disconnected" && s.manualReconnectAvailable ? (
           <button
@@ -424,9 +466,11 @@ export type WorkspaceSidebarProps = {
   sessionsByProject: Map<string, SidebarSession[]>;
   temporarySessions: SidebarSession[];
   homeDir: string | null;
-  workingSessionIds: ReadonlySet<string>;
   agentShortcuts: ProcessEffect[];
 
+  onCanvasAction: SidebarAction;
+  onOpenProjectCanvas: (projectId: string) => void;
+  onNewPanel: (projectId: string, type: PanelType) => void;
   onSelectProject: (id: string) => void;
   onNewProject: () => void;
   onOpenProjectSettings: (id: string, focus?: ProjectModalFocus) => void;
@@ -448,6 +492,7 @@ export type WorkspaceSidebarProps = {
   onNewTerminalForProject: (projectId: string) => void;
   onNewTerminalWithShellForProject: (projectId: string) => void;
   onNewSshForProject: (projectId: string) => void;
+  onNewVncForProject: (projectId: string) => void;
   onQuickStartForProject: (projectId: string, effect: ProcessEffect) => void;
   onNewWorktreeForProject?: (projectId: string) => void;
   onManageWorktree?: (sessionId: string) => void;
@@ -485,9 +530,11 @@ export const WorkspaceSidebar = React.memo(function WorkspaceSidebar(props: Work
     sessionsByProject,
     temporarySessions,
     homeDir,
-    workingSessionIds,
     agentShortcuts,
     onSelectProject,
+    onCanvasAction,
+    onOpenProjectCanvas,
+    onNewPanel,
     onNewProject,
     onOpenProjectSettings,
     onRequestDeleteProject,
@@ -506,6 +553,7 @@ export const WorkspaceSidebar = React.memo(function WorkspaceSidebar(props: Work
     onNewTerminalForProject,
     onNewTerminalWithShellForProject,
     onNewSshForProject,
+    onNewVncForProject,
     onQuickStartForProject,
     onNewWorktreeForProject,
     onManageWorktree,
@@ -528,6 +576,7 @@ export const WorkspaceSidebar = React.memo(function WorkspaceSidebar(props: Work
   const activeWorkspace =
     workspaces.find((w) => w.id === activeWorkspaceId) ?? workspaces[0] ?? null;
   const attention = useAttentionStore();
+  const workingSessionIds = useWorkingSessions();
 
   const [collapsedProjects, setCollapsedProjects] = React.useState<Set<string>>(loadCollapsedProjects);
   const [query, setQuery] = React.useState("");
@@ -713,37 +762,31 @@ export const WorkspaceSidebar = React.memo(function WorkspaceSidebar(props: Work
     !normalizedQuery || ["Temporary", session.name, session.sshTarget ? "SSH" : "local", temporaryPath(session)]
       .some((value) => value.toLowerCase().includes(normalizedQuery)),
   ), [temporarySessions, normalizedQuery]);
-  const filtered = React.useMemo(() => {
-    if (!normalizedQuery) {
-      return projects.map((p) => ({ project: p, sessions: sessionsByProject.get(p.id) ?? [] }));
-    }
-    const out: { project: SidebarProject; sessions: SidebarSession[] }[] = [];
-    for (const p of projects) {
-      const sessions = sessionsByProject.get(p.id) ?? [];
-      const projectMatches =
-        p.title.toLowerCase().includes(normalizedQuery) ||
-        (p.basePath ?? "").toLowerCase().includes(normalizedQuery);
-      const matchedSessions = sessions.filter(
-        (s) =>
-          s.name.toLowerCase().includes(normalizedQuery) ||
-          (s.cwd ?? "").toLowerCase().includes(normalizedQuery),
-      );
-      if (projectMatches) out.push({ project: p, sessions });
-      else if (matchedSessions.length) out.push({ project: p, sessions: matchedSessions });
-    }
-    return out;
-  }, [projects, sessionsByProject, normalizedQuery]);
+  // Search changes frequently. Reconcile canvas windows only when the
+  // projects or their sessions actually change.
+  const navigation = React.useMemo(() => projects.map(project => {
+    const all = sessionsByProject.get(project.id) ?? [];
+    return { project, all, canvas: sidebarWindows(project.canvas, all) };
+  }), [projects, sessionsByProject]);
+  const filtered = React.useMemo(() => navigation.flatMap(({ project, all, canvas }) => {
+    const matches = (value?: string | null) => value?.toLowerCase().includes(normalizedQuery);
+    const whole = !normalizedQuery || matches(project.title) || matches(project.basePath);
+    const sessions = whole ? all : all.filter((s) => matches(s.name) || matches(s.cwd));
+    const windows = whole ? canvas.rows : canvas.rows.filter((row) => matches(row.label) || matches(row.detail));
+    return whole || sessions.length || windows.length ? [{ project, sessions, windows, canvas }] : [];
+  }), [navigation, normalizedQuery]);
 
   /* ---- Keyboard quick-switch (type → arrow → Enter to jump) ---- */
-  type NavItem = { kind: "project" | "session"; id: string };
+  type NavItem = { kind: "project" | "session"; id: string } | { kind: "window"; projectId: string; id: string };
   const navItems = React.useMemo<NavItem[]>(() => {
     const items: NavItem[] = filteredTemporary.map(({ id }) => ({ kind: "session", id }));
-    for (const { project, sessions } of filtered) {
+    for (const { project, sessions, windows } of filtered) {
       items.push({ kind: "project", id: project.id });
       // Only expanded projects expose their sessions to keyboard nav (search
       // forces expansion, so all matches are reachable while filtering).
       if (!collapsedProjects.has(project.id) || normalizedQuery) {
         for (const s of sessions) items.push({ kind: "session", id: s.id });
+        for (const row of windows) items.push({ kind: "window", projectId: project.id, id: row.id });
       }
     }
     return items;
@@ -758,7 +801,7 @@ export const WorkspaceSidebar = React.memo(function WorkspaceSidebar(props: Work
       setHighlightIndex(-1);
       return;
     }
-    const firstSession = navItems.findIndex((i) => i.kind === "session");
+    const firstSession = navItems.findIndex((i) => i.kind !== "project");
     setHighlightIndex(firstSession >= 0 ? firstSession : navItems.length ? 0 : -1);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [normalizedQuery]);
@@ -774,12 +817,13 @@ export const WorkspaceSidebar = React.memo(function WorkspaceSidebar(props: Work
     (item: NavItem | null) => {
       if (!item) return;
       if (item.kind === "session") onSelectSession(item.id);
+      else if (item.kind === "window") onCanvasAction(item.projectId, item.id, "open");
       else onSelectProject(item.id);
       setQuery("");
       setHighlightIndex(-1);
       searchInputRef.current?.blur();
     },
-    [onSelectSession, onSelectProject],
+    [onSelectSession, onSelectProject, onCanvasAction],
   );
 
   const handleSearchKeyDown = React.useCallback(
@@ -1179,12 +1223,12 @@ export const WorkspaceSidebar = React.memo(function WorkspaceSidebar(props: Work
         <input
           ref={searchInputRef}
           className="wsSearchInput"
-          placeholder="Search projects & sessions"
+          placeholder="Search projects & windows"
           value={query}
           onChange={(e) => setQuery(e.target.value)}
           onKeyDown={handleSearchKeyDown}
           spellCheck={false}
-          aria-label="Search projects and sessions"
+          aria-label="Search projects, sessions and windows"
         />
         {/* Always present (just hidden when empty) so the input width never
             changes between empty and typing states. */}
@@ -1284,7 +1328,8 @@ export const WorkspaceSidebar = React.memo(function WorkspaceSidebar(props: Work
             />
           )
         ) : (
-          filtered.map(({ project: p, sessions }) => {
+          filtered.map(({ project: p, sessions, windows, canvas }) => {
+            const canvasActive = p.canvas?.enabled && (!splitPane || p.id !== activeProjectId);
             const isExpanded = !collapsedProjects.has(p.id) || Boolean(normalizedQuery);
             const isActiveProject = p.id === activeProjectId;
             const workingCount = sessions.reduce(
@@ -1430,7 +1475,7 @@ export const WorkspaceSidebar = React.memo(function WorkspaceSidebar(props: Work
                         const r = e.currentTarget.getBoundingClientRect();
                         setNewMenu({ projectId: p.id, x: r.right - 220, y: r.bottom + 6 });
                       }}
-                      title="New session"
+                      title="Add a session or canvas window"
                       aria-label={`New session in ${p.title}`}
                       aria-haspopup="menu"
                     >
@@ -1470,7 +1515,7 @@ export const WorkspaceSidebar = React.memo(function WorkspaceSidebar(props: Work
                     className={`wsSessionList ${isActiveProject ? "wsSessionListActive" : ""}`}
                     role="group"
                   >
-                    {sessions.length === 0 ? (
+                    {sessions.length === 0 && !windows.length ? (
                       <button
                         type="button"
                         className="wsSessionEmpty"
@@ -1487,7 +1532,9 @@ export const WorkspaceSidebar = React.memo(function WorkspaceSidebar(props: Work
                         <SessionRow
                           key={s.id}
                           session={s}
-                          isActive={s.id === activeSessionId}
+                          canvasRow={canvasActive ? canvas.sessionRows.get(s.id) : undefined}
+                          onCanvasAction={onCanvasAction}
+                          isActive={canvasActive && canvas.front ? isActiveProject && canvas.sessionRows.get(s.id)?.id === canvas.front : s.id === activeSessionId}
                           isHighlighted={highlightedItem?.kind === "session" && highlightedItem.id === s.id}
                           isAgentWorking={workingSessionIds.has(s.id)}
                           attentionLevel={attention.bySession.get(s.id)?.level}
@@ -1512,6 +1559,22 @@ export const WorkspaceSidebar = React.memo(function WorkspaceSidebar(props: Work
                         />
                       ))
                     )}
+                    {windows.map((row) => {
+                      const selected = !!canvasActive && isActiveProject && canvas.front === row.id;
+                      const highlight = highlightedItem?.kind === "window" && highlightedItem.projectId === p.id && highlightedItem.id === row.id;
+                      const open = () => onCanvasAction(p.id, row.id, "open");
+                      return <div key={row.id} role="treeitem" tabIndex={0} aria-selected={selected}
+                        data-window-id={row.id} data-canvas-hidden={!row.shown || undefined}
+                        className={`wsSessionItem wsCanvasRow${selected ? " wsSessionItemActive" : ""}${highlight ? " wsNavHighlight" : ""}`}
+                        title={row.detail || row.label} onClick={open} onKeyDown={(event) => {
+                          if (event.key === "Enter" || event.key === " ") { event.preventDefault(); open(); }
+                        }}>
+                        <span className="wsSessionIcon"><Icon name={widgets[row.type].icon} size={13} /></span>
+                        <span className="wsSessionName">{row.label}</span>
+                        {row.parentId && <Icon name="link" size={12} className="wsCanvasLinked" />}
+                        <WindowButtons row={row} projectId={p.id} act={onCanvasAction} />
+                      </div>;
+                    })}
                   </div>
                 ) : null}
               </div>
@@ -1760,6 +1823,23 @@ export const WorkspaceSidebar = React.memo(function WorkspaceSidebar(props: Work
               ),
               onSelect: () => onNewSshForProject(newMenu.projectId),
             },
+            {
+              label: "VNC / Remote Desktop…",
+              icon: (
+                <span className="wsMenuIcon wsSessionIconVnc">
+                  <Icon name="monitor" size={13} />
+                </span>
+              ),
+              onSelect: () => onNewVncForProject(newMenu.projectId),
+            },
+            ...(projects.find((p) => p.id === newMenu.projectId)?.supportsCanvas ? [
+              { type: "separator" as const },
+              { type: "label" as const, label: "Canvas windows" },
+              ...(["file", "file-tree", "browser", "note"] as const).map((type) => ({
+                label: widgets[type].label, icon: <Icon name={widgets[type].icon} />,
+                onSelect: () => onNewPanel(newMenu.projectId, type),
+              })),
+            ] : []),
             ...(onNewWorktreeForProject && !projects.find((p) => p.id === newMenu.projectId)?.sshTarget?.trim()
               ? [
                   { type: "separator" as const },
@@ -1815,6 +1895,11 @@ export const WorkspaceSidebar = React.memo(function WorkspaceSidebar(props: Work
                 ]
               : []),
             { type: "separator" },
+            ...(contextProject.supportsCanvas ? [{
+              label: "Canvas",
+              icon: <Icon name="layers" size={15} />,
+              onSelect: () => onOpenProjectCanvas(contextProject.id),
+            }] : []),
             {
               label: contextProject.previewUrl ? "Edit preview URL…" : "Set preview URL…",
               onSelect: () => onOpenProjectSettings(contextProject.id, "previewUrl"),
@@ -2141,7 +2226,7 @@ export const WorkspaceSidebar = React.memo(function WorkspaceSidebar(props: Work
                         <span className="wsConfirmRadio" aria-hidden="true" />
                         <span className="wsConfirmOptionBody">
                           <span className="wsConfirmOptionLabel">Move projects to another workspace</span>
-                          <span className="wsConfirmOptionHint">Keeps the projects and their sessions.</span>
+                          <span className="wsConfirmOptionHint">Keeps sessions, Canvas layouts, notes and files.</span>
                         </span>
                       </button>
                       {deleteWsMode === "move" ? (
@@ -2171,7 +2256,7 @@ export const WorkspaceSidebar = React.memo(function WorkspaceSidebar(props: Work
                       <span className="wsConfirmRadio" aria-hidden="true" />
                       <span className="wsConfirmOptionBody">
                         <span className="wsConfirmOptionLabel">Delete projects and close their sessions</span>
-                        <span className="wsConfirmOptionHint">Permanently removes the projects in this workspace.</span>
+                        <span className="wsConfirmOptionHint">Removes their Canvas layouts, notes and unsaved edits. Files on disk stay in place.</span>
                       </span>
                     </button>
                   </div>

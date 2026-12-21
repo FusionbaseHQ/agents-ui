@@ -22,37 +22,45 @@ export const PROCESS_EFFECTS: ProcessEffect[] = [
   },
 ];
 
+// Most lines of a pasted script contain no agent name. Avoid tokenizing
+// every line, but still check the actual executable for candidate matches.
+const AGENT_NAME = new RegExp(PROCESS_EFFECTS.flatMap(effect => effect.matchCommands)
+  .map(name => name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|"), "i");
+
+export function startsAgent(line: string): boolean {
+  return AGENT_NAME.test(line) && detectProcessEffect({ command: line }) !== null;
+}
+
 function normalizeCommandToken(token: string): string {
-  const base = token.trim().split(/[\\/]/).pop() ?? token.trim();
+  const text = token.trim();
+  const base = text.slice(1 + Math.max(text.lastIndexOf("/"), text.lastIndexOf("\\")));
   return base.toLowerCase().replace(/\.exe$/, "");
 }
 
 const SHELL_COMMAND_WRAPPERS = new Set(["env", "exec", "command", "nohup", "time"]);
 
 function firstToken(commandLine: string): string | null {
-  const trimmed = commandLine.trim();
-  if (!trimmed) return null;
-  const parts = trimmed.split(/\s+/);
-  let i = 0;
-  while (i < parts.length) {
-    const raw = parts[i];
+  // The prompt following the command can be megabytes. Read only the
+  // leading assignments and wrappers required to find the executable.
+  const words = /\S+/g;
+  const first = words.exec(commandLine)?.[0];
+  if (!first) return null;
+  let raw: string | undefined = first;
+  while (raw) {
     // Skip leading shell env assignments like FOO=bar
     if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(raw)) {
-      i += 1;
+      raw = words.exec(commandLine)?.[0];
       continue;
     }
     const norm = normalizeCommandToken(raw);
     if (SHELL_COMMAND_WRAPPERS.has(norm)) {
-      i += 1;
       // Skip wrapper flags like `env -u FOO` or `command -p`
-      while (i < parts.length && parts[i].startsWith("-")) {
-        i += 1;
-      }
+      do { raw = words.exec(commandLine)?.[0]; } while (raw?.startsWith("-"));
       continue;
     }
     return norm;
   }
-  return normalizeCommandToken(parts[0]);
+  return normalizeCommandToken(first);
 }
 
 export function commandTagFromCommandLine(commandLine: string | null | undefined): string | null {

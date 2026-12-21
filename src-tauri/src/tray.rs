@@ -8,7 +8,8 @@ const RECENT_LIMIT: usize = 10;
 pub struct StatusTrayState {
     tray: Option<TrayIcon>,
     recent_items: Vec<MenuItem<tauri::Wry>>,
-    recent_targets: Mutex<Vec<Option<TrayRecentTarget>>>,
+    recent_slots: Mutex<Vec<RecentSlot>>,
+    last_status: Mutex<Option<TrayStatus>>,
     working_item: Option<MenuItem<tauri::Wry>>,
     attention_item: Option<MenuItem<tauri::Wry>>,
     sessions_item: Option<MenuItem<tauri::Wry>>,
@@ -32,6 +33,70 @@ pub struct TrayRecentSessionInput {
     pub label: String,
     pub project_id: String,
     pub persist_id: String,
+}
+
+#[derive(Clone)]
+struct RecentSlot {
+    label: String,
+    target: Option<TrayRecentTarget>,
+}
+
+impl RecentSlot {
+    fn empty() -> Self {
+        Self {
+            label: "—".into(),
+            target: None,
+        }
+    }
+
+    // AppKit invalidates menu layout on set_text, even for the same string.
+    // The target may still change when two terminals have identical names.
+    fn update(
+        &mut self,
+        input: Option<&TrayRecentSessionInput>,
+        set_label: impl FnOnce(&str) -> Result<(), String>,
+        set_enabled: impl FnOnce(bool) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let input = input.filter(|s| {
+            !s.label.trim().is_empty()
+                && !s.project_id.trim().is_empty()
+                && !s.persist_id.trim().is_empty()
+        });
+        let Some(input) = input else {
+            // Disable before clearing so a failed setter cannot leave a
+            // placeholder that still activates a different terminal.
+            if self.target.is_some() {
+                set_enabled(false)?;
+                self.target = None;
+            }
+            if self.label != "—" {
+                set_label("—")?;
+                self.label = "—".into();
+            }
+            return Ok(());
+        };
+        let label = input.label.trim();
+        if self.label != label {
+            set_label(label)?;
+            self.label = label.to_owned();
+        }
+        if self.target.is_none() {
+            set_enabled(true)?;
+        }
+        self.target = Some(TrayRecentTarget {
+            project_id: input.project_id.trim().to_owned(),
+            persist_id: input.persist_id.trim().to_owned(),
+        });
+        Ok(())
+    }
+}
+
+struct TrayStatus {
+    project: Option<String>,
+    session: Option<String>,
+    sessions: u32,
+    recording: u32,
+    working: u32,
 }
 
 #[derive(serde::Serialize, Clone)]
@@ -153,8 +218,8 @@ fn on_menu_event(app: &AppHandle, event: MenuEvent) {
             };
 
             let state = app.state::<StatusTrayState>();
-            let target = match state.recent_targets.lock() {
-                Ok(targets) => targets.get(index).and_then(|t| t.clone()),
+            let target = match state.recent_slots.lock() {
+                Ok(slots) => slots.get(index).and_then(|slot| slot.target.clone()),
                 Err(_) => None,
             };
             let Some(target) = target else {
@@ -182,7 +247,8 @@ impl StatusTrayState {
         Self {
             tray: None,
             recent_items: Vec::new(),
-            recent_targets: Mutex::new(vec![None; RECENT_LIMIT]),
+            recent_slots: Mutex::new(vec![RecentSlot::empty(); RECENT_LIMIT]),
+            last_status: Mutex::new(None),
             working_item: None,
             attention_item: None,
             sessions_item: None,
@@ -197,33 +263,28 @@ impl StatusTrayState {
             return Ok(());
         }
 
-        let mut targets: Vec<Option<TrayRecentTarget>> = Vec::with_capacity(RECENT_LIMIT);
-        for (index, item) in self.recent_items.iter().enumerate() {
-            let input = sessions.get(index);
-            if let Some(input) = input {
-                let label = input.label.trim();
-                let project_id = input.project_id.trim();
-                let persist_id = input.persist_id.trim();
-                if !label.is_empty() && !project_id.is_empty() && !persist_id.is_empty() {
-                    item.set_text(label.to_string())
-                        .map_err(|e| e.to_string())?;
-                    item.set_enabled(true).map_err(|e| e.to_string())?;
-                    targets.push(Some(TrayRecentTarget {
-                        project_id: project_id.to_string(),
-                        persist_id: persist_id.to_string(),
-                    }));
-                    continue;
-                }
-            }
-
-            item.set_text("—".to_string()).map_err(|e| e.to_string())?;
-            item.set_enabled(false).map_err(|e| e.to_string())?;
-            targets.push(None);
-        }
-
-        let mut state = self.recent_targets.lock().map_err(|_| "state poisoned")?;
-        *state = targets;
-        Ok(())
+        // Synchronous commands and menu updates run on the UI thread.
+        // Never hold the click handler's mutex over a native menu call.
+        let mut slots = self
+            .recent_slots
+            .lock()
+            .map_err(|_| "state poisoned")?
+            .clone();
+        let result = self
+            .recent_items
+            .iter()
+            .enumerate()
+            .try_for_each(|(i, item)| {
+                slots[i].update(
+                    sessions.get(i),
+                    |label| item.set_text(label).map_err(|e| e.to_string()),
+                    |enabled| item.set_enabled(enabled).map_err(|e| e.to_string()),
+                )
+            });
+        // Keep any successfully updated items in sync even if a later
+        // menu call failed. A retry can pick up where it left off.
+        *self.recent_slots.lock().map_err(|_| "state poisoned")? = slots;
+        result
     }
 
     fn set_attention_counts(&self, waiting_count: u32, done_count: u32) -> Result<(), String> {
@@ -231,7 +292,7 @@ impl StatusTrayState {
             let total = waiting_count.saturating_add(done_count);
             if total == 0 {
                 attention_item
-                    .set_text("Attention queue: clear".to_string())
+                    .set_text("Attention queue: clear")
                     .map_err(|e| e.to_string())?;
                 attention_item
                     .set_enabled(false)
@@ -261,70 +322,82 @@ impl StatusTrayState {
         active_session: Option<String>,
         recording_count: u32,
     ) -> Result<(), String> {
-        if let Some(project_item) = &self.project_item {
-            let label = active_project
-                .as_deref()
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty())
-                .unwrap_or("—");
-            project_item
-                .set_text(format!("Project: {label}"))
-                .map_err(|e| e.to_string())?;
-        }
-
-        if let Some(session_item) = &self.session_item {
-            let label = active_session
-                .as_deref()
-                .map(|s| s.trim())
-                .filter(|s| !s.is_empty())
-                .unwrap_or("—");
-            session_item
-                .set_text(format!("Session: {label}"))
-                .map_err(|e| e.to_string())?;
-        }
-
-        if let Some(sessions_item) = &self.sessions_item {
-            sessions_item
-                .set_text(format!("Sessions open: {sessions_open}"))
-                .map_err(|e| e.to_string())?;
-        }
-
-        if let Some(recording_item) = &self.recording_item {
-            recording_item
-                .set_text(format!("Recordings active: {recording_count}"))
-                .map_err(|e| e.to_string())?;
-        }
-
-        if let Some(working_item) = &self.working_item {
-            working_item
-                .set_text(format!("Active terminals: {working_count}"))
-                .map_err(|e| e.to_string())?;
-        }
-
         let Some(tray) = &self.tray else {
             return Ok(());
         };
-
-        #[cfg(not(windows))]
-        {
-            // `None` is a no-op in Tauri, so it won't clear an existing title.
-            // Use an empty string to explicitly remove the count when idle.
-            let title = if working_count == 0 {
-                Some(String::new())
-            } else {
-                Some(working_count.to_string())
-            };
-            let _ = tray.set_title(title);
-        }
-
-        let tooltip = if working_count == 0 {
-            format!("Agents UI — {sessions_open} sessions open")
-        } else {
-            format!(
-                "Agents UI — {working_count} active • {sessions_open} sessions open"
-            )
+        let previous = self
+            .last_status
+            .lock()
+            .map_err(|_| "state poisoned")?
+            .take();
+        let prev = previous.as_ref();
+        let update = |item: &Option<MenuItem<tauri::Wry>>, text: String| -> Result<(), String> {
+            if let Some(item) = item {
+                item.set_text(text).map_err(|e| e.to_string())?;
+            }
+            Ok(())
         };
-        let _ = tray.set_tooltip(Some(tooltip));
+        if prev.is_none_or(|p| p.project != active_project) {
+            let label = active_project
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("—");
+            update(&self.project_item, format!("Project: {label}"))?;
+        }
+        if prev.is_none_or(|p| p.session != active_session) {
+            let label = active_session
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("—");
+            update(&self.session_item, format!("Session: {label}"))?;
+        }
+        let count_changed = prev.is_none_or(|p| p.sessions != sessions_open);
+        let working_changed = prev.is_none_or(|p| p.working != working_count);
+        if count_changed {
+            update(
+                &self.sessions_item,
+                format!("Sessions open: {sessions_open}"),
+            )?;
+        }
+        if prev.is_none_or(|p| p.recording != recording_count) {
+            update(
+                &self.recording_item,
+                format!("Recordings active: {recording_count}"),
+            )?;
+        }
+        if working_changed {
+            update(
+                &self.working_item,
+                format!("Active terminals: {working_count}"),
+            )?;
+            #[cfg(not(windows))]
+            {
+                // An empty string explicitly clears the count when idle.
+                let title = if working_count == 0 {
+                    String::new()
+                } else {
+                    working_count.to_string()
+                };
+                let _ = tray.set_title(Some(title));
+            }
+        }
+        if count_changed || working_changed {
+            let tooltip = if working_count == 0 {
+                format!("Agents UI — {sessions_open} sessions open")
+            } else {
+                format!("Agents UI — {working_count} active • {sessions_open} sessions open")
+            };
+            let _ = tray.set_tooltip(Some(tooltip));
+        }
+        *self.last_status.lock().map_err(|_| "state poisoned")? = Some(TrayStatus {
+            project: active_project,
+            session: active_session,
+            sessions: sessions_open,
+            recording: recording_count,
+            working: working_count,
+        });
 
         Ok(())
     }
@@ -335,10 +408,9 @@ pub fn build_status_tray(app: &AppHandle) -> Result<StatusTrayState, String> {
         .build(app)
         .map_err(|e| e.to_string())?;
     #[cfg(target_os = "macos")]
-    let recover_display_item =
-        MenuItemBuilder::with_id("tray-recover-display", "Recover display")
-            .build(app)
-            .map_err(|e| e.to_string())?;
+    let recover_display_item = MenuItemBuilder::with_id("tray-recover-display", "Recover display")
+        .build(app)
+        .map_err(|e| e.to_string())?;
     let attention_item = MenuItemBuilder::with_id("tray-attention-next", "Attention queue: clear")
         .enabled(false)
         .build(app)
@@ -429,12 +501,14 @@ pub fn build_status_tray(app: &AppHandle) -> Result<StatusTrayState, String> {
         .tooltip("Agents UI")
         .menu(&menu)
         .on_menu_event(on_menu_event)
-        .on_tray_icon_event(|tray, event| on_tray_click(tray, event))
+        .on_tray_icon_event(on_tray_click)
         .show_menu_on_left_click(false);
 
     #[cfg(target_os = "macos")]
     {
-        tray_builder = tray_builder.icon_as_template(true).show_menu_on_left_click(true);
+        tray_builder = tray_builder
+            .icon_as_template(true)
+            .show_menu_on_left_click(true);
     }
 
     let tray = tray_builder.build(app).map_err(|e| e.to_string())?;
@@ -442,7 +516,8 @@ pub fn build_status_tray(app: &AppHandle) -> Result<StatusTrayState, String> {
     Ok(StatusTrayState {
         tray: Some(tray),
         recent_items,
-        recent_targets: Mutex::new(vec![None; RECENT_LIMIT]),
+        recent_slots: Mutex::new(vec![RecentSlot::empty(); RECENT_LIMIT]),
+        last_status: Mutex::new(None),
         working_item: Some(working_item),
         attention_item: Some(attention_item),
         sessions_item: Some(sessions_item),
@@ -490,4 +565,71 @@ pub fn set_tray_attention_count(
     done_count: u32,
 ) -> Result<(), String> {
     state.set_attention_counts(waiting_count, done_count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(id: usize) -> TrayRecentSessionInput {
+        TrayRecentSessionInput {
+            label: format!("Shell {id}"),
+            project_id: format!("project-{}", id / 2),
+            persist_id: id.to_string(),
+        }
+    }
+
+    #[test]
+    fn switch_only_relabels_the_changed_slots_and_keeps_equal_names_distinct() {
+        let mut slots = vec![RecentSlot::empty(); RECENT_LIMIT];
+        let mut rows: Vec<_> = (0..RECENT_LIMIT).map(row).collect();
+        let mut apply = |rows: &[TrayRecentSessionInput]| {
+            let (mut text, mut enabled) = (0, 0);
+            for (i, slot) in slots.iter_mut().enumerate() {
+                slot.update(
+                    rows.get(i),
+                    |_| {
+                        text += 1;
+                        Ok(())
+                    },
+                    |_| {
+                        enabled += 1;
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            }
+            (text, enabled)
+        };
+        assert_eq!(apply(&rows), (10, 10));
+        rows.swap(0, 1);
+        assert_eq!(apply(&rows), (2, 0));
+        assert_eq!(apply(&rows), (0, 0));
+        rows[0].persist_id = "reconnected".into();
+        assert_eq!(apply(&rows), (0, 0));
+        assert_eq!(apply(&rows[..9]), (1, 1));
+        assert_eq!(slots[0].target.as_ref().unwrap().persist_id, "reconnected");
+        assert!(slots[9].target.is_none());
+    }
+
+    #[test]
+    fn menu_failure_leaves_click_targets_safe_for_retry() {
+        let mut slot = RecentSlot::empty();
+        assert!(slot
+            .update(Some(&row(0)), |_| Ok(()), |_| Err("offline".into()))
+            .is_err());
+        assert!(slot.target.is_none());
+        slot.update(Some(&row(0)), |_| panic!(), |_| Ok(()))
+            .unwrap();
+        assert!(slot
+            .update(Some(&row(1)), |_| Err("offline".into()), |_| panic!())
+            .is_err());
+        assert_eq!(slot.target.as_ref().unwrap().persist_id, "0");
+        assert!(slot
+            .update(None, |_| Err("offline".into()), |_| Ok(()))
+            .is_err());
+        assert!(slot.target.is_none());
+        slot.update(None, |_| Ok(()), |_| panic!()).unwrap();
+        assert_eq!(slot.label, "—");
+    }
 }

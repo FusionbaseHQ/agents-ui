@@ -8,7 +8,6 @@ use tokio::sync::oneshot;
 pub struct HandlerContext {
     pub app_handle: tauri::AppHandle,
     pub pending: ApiPendingRequests,
-    #[allow(dead_code)]
     pub event_bus: ApiEventBus,
     pub app_version: String,
 }
@@ -60,18 +59,12 @@ async fn dispatch_direct(
 ) -> Result<Value, JsonRpcError> {
     match method {
         // sessions
-        "sessions.write" => {
-            let app = ctx.app_handle.clone();
-            run_blocking_handler(move || handle_sessions_write(&app, params)).await
-        }
+        "sessions.write" => handle_sessions_write(&ctx.app_handle, params).await,
         "sessions.resize" => {
             let app = ctx.app_handle.clone();
             run_blocking_handler(move || handle_sessions_resize(&app, params)).await
         }
-        "sessions.detach" => {
-            let app = ctx.app_handle.clone();
-            run_blocking_handler(move || handle_sessions_detach(&app, params)).await
-        }
+        "sessions.detach" => handle_sessions_detach(&ctx.app_handle, params).await,
 
         // persistent_sessions
         "persistent_sessions.list" => {
@@ -169,6 +162,7 @@ async fn dispatch_bridge(
 
     let timeout = match method {
         "capture.screenshot" => Duration::from_secs(8),
+        "model.render_sheet" => Duration::from_secs(30),
         _ => Duration::from_secs(5),
     };
 
@@ -196,7 +190,7 @@ async fn dispatch_bridge(
             let message = if method == "capture.screenshot" {
                 "CAPTURE_SCREENSHOT_FAILED: frontend did not finish capture_screenshot within 8s. The file viewer or browser tab may have been closed, hidden, replaced, or left in a loading state while capture was running. Call list_file_viewer_tabs and retry with a current tabId after the viewer is idle.".into()
             } else {
-                "Frontend bridge timed out (5s)".into()
+                format!("Frontend bridge timed out ({}s)", timeout.as_secs())
             };
             Err(JsonRpcError {
                 code: FRONTEND_TIMEOUT,
@@ -209,15 +203,35 @@ async fn dispatch_bridge(
 
 // ── Session handlers (direct) ──
 
-fn handle_sessions_write(app: &tauri::AppHandle, params: Value) -> Result<Value, JsonRpcError> {
+async fn handle_sessions_write(app: &tauri::AppHandle, mut params: Value) -> Result<Value, JsonRpcError> {
     let id = require_str(&params, "id")?;
-    let data = require_str(&params, "data")?;
+    // Take ownership of the decoded payload, which can be a large paste.
+    let data = match params.get_mut("data") {
+        Some(Value::String(data)) => std::mem::take(data),
+        _ => return Err(missing_parameter("data")),
+    };
     let source = params.get("source").and_then(|v| v.as_str()).map(String::from);
 
     let state = app.state::<crate::pty::AppState>();
-    crate::pty::write_to_session_sync(app, state.inner(), id, data, source)
+    crate::pty::write_to_session(app.clone(), state, id, data, source, None)
+        .await
         .map(|_| Value::Null)
         .map_err(|e| op_failed(&e))
+}
+
+pub(crate) async fn send_command(
+    app: &tauri::AppHandle,
+    id: &str,
+    command: &str,
+) -> Result<(), String> {
+    let data = if command.is_empty() {
+        String::new()
+    } else {
+        format!("\x1b[200~{command}\x1b[201~")
+    };
+    let state = app.state::<crate::pty::AppState>();
+    let submit = crate::pty::input::Submit::once(50);
+    crate::pty::write_to_session(app.clone(), state, id.to_owned(), data, None, Some(submit)).await
 }
 
 fn handle_sessions_resize(app: &tauri::AppHandle, params: Value) -> Result<Value, JsonRpcError> {
@@ -225,15 +239,15 @@ fn handle_sessions_resize(app: &tauri::AppHandle, params: Value) -> Result<Value
     let cols = require_u16(&params, "cols")?;
     let rows = require_u16(&params, "rows")?;
 
-    crate::pty::resize_session(app.state(), id, cols, rows)
+    crate::pty::resize_session_sync(app.state::<crate::pty::AppState>().inner(), &id, cols, rows)
         .map(|_| Value::Null)
         .map_err(|e| op_failed(&e))
 }
 
-fn handle_sessions_detach(app: &tauri::AppHandle, params: Value) -> Result<Value, JsonRpcError> {
+async fn handle_sessions_detach(app: &tauri::AppHandle, params: Value) -> Result<Value, JsonRpcError> {
     let id = require_str(&params, "id")?;
 
-    crate::pty::detach_session(app.state(), id)
+    crate::pty::detach_session(app.state(), id).await
         .map(|_| Value::Null)
         .map_err(|e| op_failed(&e))
 }
@@ -516,23 +530,27 @@ fn handle_api_methods() -> Result<Value, JsonRpcError> {
 fn handle_api_describe(params: Value) -> Result<Value, JsonRpcError> {
     let method_name = require_str(&params, "method")?;
     let catalog = method_catalog();
-    let info = catalog.into_iter().find(|m| m.name == method_name)
+    let info = catalog.iter().find(|m| m.name == method_name)
         .ok_or_else(|| not_found("method"))?;
     serde_json::to_value(info).map_err(|e| internal(&e.to_string()))
 }
 
 // ── Helpers ──
 
+fn missing_parameter(key: &str) -> JsonRpcError {
+    JsonRpcError {
+        code: INVALID_PARAMS,
+        message: format!("Missing required parameter: {key}"),
+        data: None,
+    }
+}
+
 fn require_str(params: &Value, key: &str) -> Result<String, JsonRpcError> {
     params
         .get(key)
         .and_then(|v| v.as_str())
         .map(String::from)
-        .ok_or_else(|| JsonRpcError {
-            code: INVALID_PARAMS,
-            message: format!("Missing required parameter: {key}"),
-            data: None,
-        })
+        .ok_or_else(|| missing_parameter(key))
 }
 
 fn require_u16(params: &Value, key: &str) -> Result<u16, JsonRpcError> {
@@ -540,11 +558,7 @@ fn require_u16(params: &Value, key: &str) -> Result<u16, JsonRpcError> {
         .get(key)
         .and_then(|v| v.as_u64())
         .map(|v| v as u16)
-        .ok_or_else(|| JsonRpcError {
-            code: INVALID_PARAMS,
-            message: format!("Missing required parameter: {key}"),
-            data: None,
-        })
+        .ok_or_else(|| missing_parameter(key))
 }
 
 fn op_failed(msg: &str) -> JsonRpcError {

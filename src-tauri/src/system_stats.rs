@@ -6,6 +6,14 @@ use std::time::{Duration, Instant};
 
 use crate::ssh_fs::run_ssh_script;
 
+#[cfg(target_os = "macos")]
+mod macos;
+
+#[cfg(target_os = "macos")]
+pub fn prime_cpu() {
+    let _ = macos::cpu_percent();
+}
+
 const LOCAL_COMMAND_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_COMMAND_STDOUT_BYTES: usize = 2 * 1024 * 1024;
 
@@ -235,6 +243,12 @@ fn cached_logical_cores() -> f64 {
 }
 
 fn local_cpu_percent() -> Option<f64> {
+    #[cfg(target_os = "macos")]
+    if let Some(percent) = macos::cpu_percent() {
+        return Some(percent);
+    }
+    // Keep a current reading on platforms without host counters, after
+    // extended sleep or when the kernel could not provide a usable delta.
     let cores = cached_logical_cores();
     let stdout = command_stdout("/bin/ps", &["-A", "-o", "%cpu="])
         .or_else(|| command_stdout("/usr/bin/ps", &["-A", "-o", "%cpu="]))?;
@@ -260,7 +274,7 @@ fn parse_vm_stat_memory(stdout: &str, total_override: Option<u64>) -> Option<(u6
             if let Some(value) = line
                 .split("page size of")
                 .nth(1)
-                .and_then(|rest| digits_to_u64(rest))
+                .and_then(digits_to_u64)
             {
                 page_size = value;
             }
@@ -316,10 +330,13 @@ fn cached_macos_total_memory() -> Option<u64> {
 fn local_memory_bytes() -> Option<(u64, u64, u64)> {
     #[cfg(target_os = "macos")]
     {
+        if let Some(memory) = macos::memory_bytes() {
+            return Some(memory);
+        }
         let total = cached_macos_total_memory();
         let vm_stat = command_stdout("/usr/bin/vm_stat", &[])
             .or_else(|| command_stdout("/bin/vm_stat", &[]))?;
-        return parse_vm_stat_memory(&vm_stat, total);
+        parse_vm_stat_memory(&vm_stat, total)
     }
 
     #[cfg(target_os = "linux")]
@@ -348,15 +365,17 @@ fn local_memory_bytes() -> Option<(u64, u64, u64)> {
 #[cfg(unix)]
 fn local_disk_bytes_statvfs() -> Option<(u64, u64, u64)> {
     let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
-    let rc = unsafe { libc::statvfs(b"/\0".as_ptr().cast(), &mut stat) };
+    let rc = unsafe { libc::statvfs(c"/".as_ptr(), &mut stat) };
     if rc != 0 {
         return None;
     }
     let block_size = if stat.f_frsize > 0 {
-        stat.f_frsize as u64
+        stat.f_frsize
     } else {
-        stat.f_bsize as u64
+        stat.f_bsize
     };
+    #[cfg(target_pointer_width = "32")]
+    let block_size = u64::from(block_size);
     if block_size == 0 {
         return None;
     }

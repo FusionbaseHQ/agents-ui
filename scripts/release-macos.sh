@@ -20,7 +20,8 @@
 #   bash scripts/release-macos.sh --skip-build   # notarize/staple an existing dmg only
 #
 # Optional: BUILD_NUMBER=<n> stamps the build number into CFBundleVersion (the
-# About panel shows "Version 0.12.0 (n)"); used for internal builds.
+# About panel shows "Version 0.14.0 (n)"); used for internal builds.
+# AGENTS_UI_MACOS_TARGET=x86_64-apple-darwin builds a separate Intel image.
 #
 set -euo pipefail
 
@@ -32,6 +33,24 @@ export PATH="/usr/bin:$PATH"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 cd "$ROOT"
+source "$SCRIPT_DIR/macos-bundle.sh"
+macos_bundle_paths "$ROOT"
+
+SKIP_BUILD=0
+if [ "$#" -gt 1 ] || { [ "$#" -eq 1 ] && [ "$1" != "--skip-build" ]; }; then
+  echo "Usage: bash scripts/release-macos.sh [--skip-build]" >&2
+  exit 1
+fi
+[ "${1:-}" = "--skip-build" ] && SKIP_BUILD=1
+if [ "$SKIP_BUILD" -eq 0 ]; then
+  if [ -n "$(git status --porcelain)" ]; then
+    echo "Commit changes first so the release is traceable." >&2
+    exit 1
+  fi
+  SOURCE="$(git rev-parse HEAD)"
+  echo "> source: $SOURCE"
+  bash scripts/check-release.sh
+fi
 
 # --- load .env (git-ignored) if present -------------------------------------
 if [ -f "$ROOT/.env" ]; then
@@ -39,48 +58,40 @@ if [ -f "$ROOT/.env" ]; then
   set -a; . "$ROOT/.env"; set +a
 fi
 
-SKIP_BUILD=0
-[ "${1:-}" = "--skip-build" ] && SKIP_BUILD=1
-
 VERSION="$(node -p "require('./package.json').version")"
-DMG_DIR="$ROOT/src-tauri/target/release/bundle/dmg"
 
 # --- 1) build (Tauri signs + notarizes + staples the app, signs the dmg) -----
 if [ "$SKIP_BUILD" -eq 0 ]; then
-  if [ -n "$(git status --porcelain)" ]; then
-    echo "x working tree has uncommitted changes; commit first so the build is traceable" >&2
-    exit 1
-  fi
-  echo "> source: $(git rev-parse HEAD)"
-  node scripts/check-filesystem-input-policy.mjs
-  node scripts/check-jsx-text-escapes.mjs
-  node scripts/check-path-display-graphemes.mjs
-  node scripts/check-release-workflows.mjs
-  node scripts/check-display-recovery.mjs
   BUILD_STARTED="$(date +%s)"
+  set --
+  if [ -n "${AGENTS_UI_MACOS_TARGET:-}" ]; then
+    set -- --target "$AGENTS_UI_MACOS_TARGET"
+  fi
   if [ -n "${BUILD_NUMBER:-}" ]; then
     case "$BUILD_NUMBER" in
-      ''|*[!0-9]*) echo "x BUILD_NUMBER must be a positive integer" >&2; exit 1 ;;
+      0*|*[!0-9]*) echo "BUILD_NUMBER must be a positive integer without leading zeros." >&2; exit 1 ;;
     esac
     echo "> Building v$VERSION, build $BUILD_NUMBER"
-    bash scripts/build-macos.sh --config "{\"bundle\":{\"macOS\":{\"bundleVersion\":\"$BUILD_NUMBER\"}}}"
+    set -- "$@" --config "{\"bundle\":{\"macOS\":{\"bundleVersion\":\"$BUILD_NUMBER\"}}}"
   else
     echo "> Building v$VERSION"
-    bash scripts/build-macos.sh
+  fi
+  bash scripts/build-macos.sh "$@" -- --locked
+  if [ "$(git rev-parse HEAD)" != "$SOURCE" ] || [ -n "$(git status --porcelain)" ]; then
+    echo "Source or sidecars changed during packaging. Review the changes and rebuild from a clean commit." >&2
+    exit 1
+  fi
+  BUILT_BIN="$BUNDLE_DIR/macos/Agents UI.app/Contents/MacOS/agents-ui"
+  if [ "$("$BUILT_BIN" --version)" != "Agents UI $VERSION" ]; then
+    echo "Built app and package versions do not match." >&2
+    exit 1
   fi
 else
   echo "> --skip-build: notarizing the existing dmg"
 fi
 
 # --- locate this version's dmg ----------------------------------------------
-shopt -s nullglob
-DMGS=( "$DMG_DIR/Agents UI_${VERSION}_"*.dmg )
-shopt -u nullglob
-if [ "${#DMGS[@]}" -ne 1 ]; then
-  echo "Expected exactly one v$VERSION disk image. Found ${#DMGS[@]}. Use a separate output directory per architecture." >&2
-  exit 1
-fi
-DMG="${DMGS[0]}"
+select_macos_dmg "$VERSION"
 if [ "$SKIP_BUILD" -eq 0 ] && [ "$(stat -f %m "$DMG")" -lt "$BUILD_STARTED" ]; then
   echo "The matching dmg predates this build. Refusing to notarize it." >&2
   exit 1
@@ -98,7 +109,11 @@ codesign --verify --strict --verbose=2 "$DMG"
   trap cleanup_mount EXIT
   hdiutil attach -nobrowse -readonly -mountpoint "$MOUNT" "$DMG" >/dev/null
   APP="$MOUNT/Agents UI.app"
-  node scripts/check-macos-paths.mjs "$APP"
+  node scripts/check-macos-paths.mjs "$APP" "$ARCH"
+  if [ "$SKIP_BUILD" -eq 0 ] && ! cmp -s "$BUILT_BIN" "$APP/Contents/MacOS/agents-ui"; then
+    echo "The disk image does not contain the freshly built executable." >&2
+    exit 1
+  fi
   codesign --verify --deep --strict --verbose=2 "$APP"
   if ! cmp -s "$ROOT/src-tauri/icons/icon.icns" "$APP/Contents/Resources/icon.icns"; then
     echo "The signed app is missing the expected Agents UI icon." >&2
@@ -106,6 +121,10 @@ codesign --verify --strict --verbose=2 "$DMG"
   fi
   spctl -a -vvv -t execute "$APP"
   xcrun stapler validate "$APP"
+  if [ "$SKIP_BUILD" -eq 1 ] && [ "$("$APP/Contents/MacOS/agents-ui" --version)" != "Agents UI $VERSION" ]; then
+    echo "Signed disk image and package versions do not match." >&2
+    exit 1
+  fi
   echo "> SHA-256 of bundled tools"
   shasum -a 256 "$APP/Contents/MacOS/"{agsh,nu,zellij}
 )
@@ -127,7 +146,10 @@ fi
 
 # --- 3) submit + wait, fail loudly if not Accepted --------------------------
 echo "> submitting dmg to Apple notary service (waiting for result)..."
-SUBMIT_OUT="$(xcrun notarytool submit "$DMG" "${NOTARY_ARGS[@]}" --wait 2>&1)"
+if ! SUBMIT_OUT="$(xcrun notarytool submit "$DMG" "${NOTARY_ARGS[@]}" --wait 2>&1)"; then
+  echo "$SUBMIT_OUT" >&2
+  exit 1
+fi
 echo "$SUBMIT_OUT"
 if ! grep -q "status: Accepted" <<<"$SUBMIT_OUT"; then
   echo "x notarization did not reach 'Accepted'." >&2

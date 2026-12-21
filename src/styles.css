@@ -571,10 +571,14 @@ body::after {
   display: flex;
   height: 100%;
   width: 100%;
+  /* Only the panels scroll. A wide toolbar must not add a page scrollbar
+     and resize the workspace again while switching to compact controls. */
+  overflow: clip;
 }
 
 .sidebar {
-  width: 270px;
+  /* Leave room for a terminal, its divider and the Files panel. */
+  width: clamp(192px, calc(100vw - 448px), 270px);
   background: rgba(var(--paper-panel-rgb), 0.96);
   border-right: 1px solid rgba(var(--ink-rgb), 0.06);
   display: flex;
@@ -973,7 +977,7 @@ body::after {
 .projectItemDragging .projectDragHandle,
 .projectItemDropBefore .projectDragHandle,
 .projectItemDropAfter .projectDragHandle,
-.projectItem:focus-within .projectDragHandle {
+.projectItem[data-workspace-focus] .projectDragHandle {
   opacity: 0.5;
 }
 
@@ -1759,7 +1763,7 @@ body::after {
 .sessionItemDragging .sessionDragHandle,
 .sessionItemDropBefore .sessionDragHandle,
 .sessionItemDropAfter .sessionDragHandle,
-.sessionItem:focus-within .sessionDragHandle {
+.sessionItem[data-workspace-focus] .sessionDragHandle {
   opacity: 0.5;
 }
 
@@ -1819,6 +1823,8 @@ body::after {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  overflow: hidden;
+  white-space: nowrap;
   width: 16px;
   height: 16px;
   flex-shrink: 0;
@@ -2205,11 +2211,12 @@ body::after {
 .topbar {
   position: relative;
   z-index: 120;
-  height: 38px;
+  min-height: 38px;
+  flex: none;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 0 12px;
+  padding: 4px 12px;
   gap: 12px;
   border-bottom: 1px solid rgba(var(--ink-rgb), 0.06);
   background: rgba(var(--paper-panel-rgb), 0.94);
@@ -2231,6 +2238,7 @@ body::after {
   border-right: 1px solid rgba(var(--ink-rgb), 0.06);
   padding-right: 10px;
 }
+.topbarExternalActions svg { display: none; }
 
 .activeTitle {
   display: flex;
@@ -2529,11 +2537,21 @@ body::after {
   flex: 1;
   min-height: 0;
   display: flex;
-  overflow: hidden;
+  /* Once all open panels reach their minimum width, keep their controls
+     reachable without scrolling the header or the entire application. */
+  overflow: auto hidden;
+  overscroll-behavior-x: contain;
 }
 
 .workspaceResizing {
   user-select: none;
+}
+
+.workspaceResize,
+.terminalSplitDivider,
+.slidePanelResize,
+.agentInputResizeHandle {
+  touch-action: none;
 }
 
 .workspaceResize {
@@ -2589,16 +2607,72 @@ body::after {
   background: var(--terminal-bg);
 }
 
+.terminalPaneSplit { --split-header-height: 26px; }
+
 .terminalContainer {
   position: absolute;
   inset: 0;
-  padding: 6px 8px 8px 20px;
   contain: strict;
   background: var(--terminal-bg);
   box-shadow: inset 0 1px 4px rgba(var(--shadow-rgb), 0.25);
   border-radius: var(--radius-control);
   border: 1px solid rgba(var(--ink-rgb), 0.03);
 }
+
+.terminalContainer[data-searching] { container: terminal / size; }
+
+/* Bound the live grid even while xterm is between fits. Keep the clickable
+   shell-integration dots to its left inside the clip but outside FitAddon’s
+   measured area. Explicit insets also avoid WebKit's flex percentage sizing. */
+.terminalClip {
+  position: absolute;
+  inset: calc(var(--split-header-height, 0px) + 6px) 8px 8px 0;
+  overflow: clip;
+}
+.terminalRestore {
+  display: grid;
+  justify-items: center;
+  align-content: safe center;
+  gap: 10px;
+  overflow: auto;
+  padding: 16px;
+  color: var(--muted);
+  font-size: 13px;
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+.terminalRestore strong { color: var(--text); font-size: 15px; }
+.terminalRestore span { max-width: 52ch; }
+.terminalSurface {
+  position: absolute;
+  inset: 0 0 0 20px;
+}
+
+.terminalClipboardNotice {
+  position: absolute;
+  right: 12px;
+  bottom: 12px;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  max-width: min(460px, calc(100% - 24px));
+  padding: 6px 9px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--panel);
+  color: var(--text);
+  font-size: 13px;
+  box-shadow: 0 4px 16px rgba(var(--shadow-rgb), 0.3);
+  pointer-events: none;
+}
+.terminalClipboardNotice span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  unicode-bidi: isolate;
+}
+.terminalClipboardNotice button { flex-shrink: 0; pointer-events: auto; }
 
 .terminalHidden {
   visibility: hidden;
@@ -2612,14 +2686,14 @@ body::after {
   top: 0;
   left: 0;
   right: 0;
-  height: 26px;
+  height: var(--split-header-height);
   z-index: 5;
   display: flex;
   align-items: center;
   gap: 6px;
   padding: 0 6px 0 10px;
-  font-size: 11px;
-  line-height: 26px;
+  font-size: 12px;
+  line-height: normal;
   background: linear-gradient(180deg, rgba(var(--terminal-fg-rgb), 0.12) 0%, rgba(var(--terminal-fg-rgb), 0.06) 100%);
   border-bottom: 1px solid rgba(var(--terminal-fg-rgb), 0.18);
   border-top: 2px solid rgba(var(--split-header-color, var(--accent-rgb)), 0.6);
@@ -2630,12 +2704,16 @@ body::after {
 }
 .splitPaneHeaderTitle {
   font-weight: 600;
-  color: rgba(var(--split-header-color, var(--accent-rgb)), 1);
+  color: color-mix(in srgb, rgb(var(--split-header-color, var(--accent-rgb))) 35%, rgb(var(--terminal-fg-rgb)));
   white-space: nowrap;
-  flex-shrink: 0;
+  min-width: 0;
+  text-overflow: ellipsis;
+  overflow: hidden;
 }
+.splitPaneHeader[data-compact] .splitPaneHeaderPath { display: none; }
 .splitPaneHeaderPath {
-  opacity: 0.5;
+  flex-shrink: 3;
+  color: rgba(var(--terminal-fg-rgb), 0.68);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -2644,8 +2722,8 @@ body::after {
 .splitPaneHeaderClose {
   margin-left: auto;
   flex-shrink: 0;
-  width: 18px;
-  height: 18px;
+  width: 20px;
+  height: 20px;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -2686,24 +2764,22 @@ body::after {
 /* Terminal Search Bar */
 .terminalSearchBar {
   position: absolute;
-  top: 8px;
+  top: calc(var(--split-header-height, 0px) + 8px);
   right: 16px;
+  max-width: calc(100% - 24px);
   z-index: 20;
   display: flex;
   align-items: center;
   gap: 4px;
   padding: 4px 6px;
-  background: rgba(var(--paper-panel-rgb), 0.92);
-  backdrop-filter: blur(12px);
+  background: var(--panel);
   border: 1px solid rgba(var(--ink-rgb), 0.1);
   border-radius: var(--radius-control);
   box-shadow: 0 4px 16px rgba(var(--shadow-rgb), 0.4);
 }
-.terminalPaneSplit .terminalSearchBar {
-  top: 34px;
-}
 .terminalSearchInput {
   width: 180px;
+  min-width: 0;
   height: 24px;
   padding: 0 6px;
   border: 1px solid rgba(var(--ink-rgb), 0.1);
@@ -2724,6 +2800,32 @@ body::after {
   padding: 0 4px;
   min-width: 48px;
   text-align: center;
+}
+@container terminal (max-width: 300px) {
+  .terminalSearchBar {
+    right: 6px;
+    width: calc(100% - 12px);
+    max-width: none;
+    gap: 2px;
+    padding: 4px;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) repeat(4, 24px);
+    justify-items: center;
+  }
+  .terminalSearchInput { width: 100%; grid-column: 1 / -1; }
+  .terminalSearchCount { min-width: 0; max-width: 100%; padding: 0; overflow: hidden; text-overflow: ellipsis; }
+  .terminalSearchCaseBtn { grid-column: 2; }
+}
+@container terminal (max-width: 205px) {
+  .terminalSearchBar { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .terminalSearchCount { grid-column: 1 / -1; }
+  .terminalSearchCaseBtn { grid-column: 1; }
+  .terminalSearchBar button { max-width: 100%; }
+}
+@container terminal (min-width: 205px) and (max-height: 100px) {
+  .terminalSearchBar { display: flex; padding: 3px; gap: 2px; }
+  .terminalSearchInput { flex: 1; }
+  .terminalSearchBar button { flex: none; }
 }
 .terminalSearchCaseBtn,
 .terminalSearchNavBtn,
@@ -2946,6 +3048,8 @@ body::after {
 .fileExplorerList {
   flex: 1;
   min-height: 0;
+  /* Isolate virtual row replacement from the terminal and editor layout. */
+  contain: layout;
   overflow: auto;
   padding: 6px 0;
 }
@@ -3729,7 +3833,7 @@ body::after {
 }
 
 .modalBackdrop {
-  position: absolute;
+  position: fixed;
   inset: 0;
   background: rgba(var(--shadow-rgb), 0.55);
   backdrop-filter: blur(8px);
@@ -3746,6 +3850,10 @@ body::after {
 
 .modal {
   width: min(520px, calc(100% - 24px));
+  max-height: calc(100% - 24px);
+  overflow: auto;
+  overscroll-behavior: contain;
+  overflow-wrap: anywhere;
   border: 1px solid rgba(var(--ink-rgb), 0.06);
   background: rgba(var(--paper-panel-rgb), 0.97);
   border-radius: var(--radius-lg);
@@ -5080,6 +5188,7 @@ select.input {
 
 .modalActions {
   display: flex;
+  flex-wrap: wrap;
   justify-content: flex-end;
   gap: 10px;
   margin: 16px -24px -22px;
@@ -5095,6 +5204,13 @@ select.input {
 .hint.hintError {
   color: rgb(var(--danger-rgb));
 }
+
+.updatesModal {
+  line-height: 1.5;
+}
+.updatesModal details { margin-top: 14px; }
+.updatesModal summary { cursor: pointer; color: var(--text-bright); }
+.updatesModal details div { margin-top: 6px; user-select: text; }
 
 /* Shell picker (bring-your-own-shell) — uses shared .modal chrome */
 .shellList {
@@ -5468,7 +5584,7 @@ select.input {
 }
 
 .panelCard:hover .panelCardActions,
-.panelCard:focus-within .panelCardActions {
+.panelCard[data-workspace-focus] .panelCardActions {
   opacity: 1;
 }
 
@@ -5638,6 +5754,7 @@ select.input {
 }
 
 .commandPaletteGroup {
+  position: relative;
   margin-bottom: 8px;
 }
 
@@ -5651,6 +5768,9 @@ select.input {
 }
 
 .commandPaletteItem {
+  position: absolute;
+  left: 0;
+  right: 0;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -5704,6 +5824,7 @@ select.input {
 }
 
 .commandPaletteItemTitle {
+  line-height: 16px;
   font-size: 12px;
   white-space: nowrap;
   overflow: hidden;
@@ -5711,6 +5832,7 @@ select.input {
 }
 
 .commandPaletteItemSubtitle {
+  line-height: 12px;
   font-size: 10px;
   color: var(--muted);
   white-space: nowrap;
@@ -5720,6 +5842,7 @@ select.input {
 }
 
 .commandPaletteItemTerminalMatch {
+  line-height: 13px;
   font-size: 10px;
   color: rgba(var(--accent-rgb), 0.7);
   white-space: nowrap;
@@ -6235,10 +6358,6 @@ select.input {
   gap: 4px;
 }
 
-@media (max-width: 940px) {
-  .topbar .shortcutHint { display: none; }
-}
-
 .shortcutHint kbd {
   background: rgba(var(--ink-rgb), 0.06);
   padding: 2px 6px;
@@ -6291,6 +6410,11 @@ select.input {
 .sshHeaderText {
   min-width: 0;
 }
+.sshHeaderText .modalTitle {
+  margin: 0 0 4px;
+  padding: 0;
+}
+.sshModal .modalActions { margin: 14px 0 0; padding: 0; }
 
 .sshHostRow {
   display: flex;
@@ -6560,6 +6684,16 @@ select.input {
   max-height: 420px;
   padding-right: 2px;
 }
+@media (max-width: 750px) {
+  .sshModalBody { flex-direction: column; }
+  .sshHistoryPanel {
+    width: 100%;
+    margin: 18px 0 0;
+    padding: 14px 0 0;
+    border-left: none;
+    border-top: 1px solid var(--border-subtle);
+  }
+}
 
 .sshHistoryItem {
   border: 1px solid rgba(var(--ink-rgb), 0.06);
@@ -6670,7 +6804,7 @@ select.input {
 /* ─── Agent Panel ─── */
 .agentPanel {
   width: var(--workspaceAgentWidthPx, 420px);
-  flex: 0 0 var(--workspaceAgentWidthPx, 420px);
+  flex: 0 1 var(--workspaceAgentWidthPx, 420px);
   min-width: 320px;
   max-width: 700px;
   min-height: 0;
@@ -6818,6 +6952,8 @@ select.input {
 
 /* Message bubbles */
 .agentMessage {
+  /* Keep the measured height when an offscreen reply defers layout. */
+  flex-shrink: 0;
   max-width: 100%;
   font-size: 12.5px;
   line-height: 1.55;
@@ -8332,7 +8468,7 @@ select.input {
   border-radius: var(--radius-control);
   transition: border-color 0.12s ease, background 0.12s ease;
 }
-.wsSearch:focus-within {
+.wsSearch[data-workspace-focus] {
   border-color: rgba(var(--accent-rgb), 0.5);
   background: rgba(var(--ink-rgb), 0.045);
 }
@@ -8648,6 +8784,7 @@ select.input {
 
 /* ---- Session list (nested) ---- */
 .wsSessionList {
+  container: project-sessions / inline-size;
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -9367,11 +9504,11 @@ select.input {
 }
 
 /* Keyboard shortcuts cheat sheet (ShortcutsModal). */
-.shortcutsModal { width: min(640px, calc(100% - 24px)); }
+.shortcutsModal { width: min(690px, calc(100% - 24px)); }
 
 .shortcutsGrid {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 236px), 1fr));
   gap: 6px 28px;
   margin-bottom: 12px;
 }
@@ -9398,9 +9535,8 @@ select.input {
 .shortcutsLabel {
   font-size: 12px;
   color: var(--text);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
 }
 
 .shortcutsKeys {
@@ -9541,7 +9677,7 @@ select.input {
 .welcomeShortcut:not(:disabled):hover { color: var(--text); }
 
 /* Unified settings modal (SettingsModal). */
-.settingsModal { width: min(720px, calc(100% - 24px)); }
+.settingsModal { width: min(740px, calc(100% - 24px)); }
 
 .settingsLayout {
   display: flex;
@@ -9581,6 +9717,18 @@ select.input {
   min-width: 0;
   max-height: 420px;
   overflow-y: auto;
+}
+
+@media (max-width: 610px) {
+  .settingsLayout { flex-direction: column; gap: 12px; }
+  .settingsNav {
+    flex: none;
+    flex-direction: row;
+    flex-wrap: wrap;
+    padding: 0 0 10px;
+    border: 0;
+    border-bottom: 1px solid var(--border-subtle);
+  }
 }
 
 .settingsSectionTitle {
@@ -9685,14 +9833,16 @@ select.input {
 
 /* Bottom status bar (StatusBar). */
 .statusBar {
+  height: 100%;
   flex: 0 0 clamp(180px, 28%, 340px);
   max-width: 46%;
   min-width: 0;
-  justify-content: flex-end;
   display: flex;
   align-items: center;
-  gap: 12px;
-  padding: 0 10px;
+  gap: 6px;
+  padding: 0 6px;
+  overflow: auto hidden;
+  scrollbar-width: none;
   font-size: 11px;
   color: var(--muted);
   user-select: none;
@@ -9706,7 +9856,12 @@ select.input {
   min-width: 0;
 }
 
-.statusBarRight { flex-shrink: 0; }
+.statusBarLeft {
+  height: 100%;
+  flex: 1 0 22px;
+  justify-content: flex-end;
+}
+.statusBarRight { flex-shrink: 0; gap: 4px; }
 .statusBarLeft .statusChip {
   display: block;
   overflow: hidden;
@@ -9735,6 +9890,14 @@ select.input {
   background: rgba(var(--accent-rgb), 0.12);
 }
 .statusChipButton.accent:hover { background: rgba(var(--accent-rgb), 0.2); }
+.updateStatus { display: inline-flex; gap: 2px; }
+.updateStatus .accent span {
+  max-width: 90px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-weight: 600;
+}
+.updateStatus .statusChipButton + button { padding: 1px 5px; }
 
 .statusChip.warn { color: rgb(var(--danger-rgb)); background: rgba(var(--danger-rgb), 0.1); }
 
@@ -9751,23 +9914,59 @@ select.input {
 
 .statusVersion { opacity: 0.7; }
 
+/* Preserve the recent tab positions while session and app indicators come
+   and go. The session label gets the remaining space after the actions.
+   Scope :has() to action classes so WebKit can skip unrelated tab changes. */
+.statusBar .statusCompact { display: none; }
+.statusBarRight:has(> .statusChip:nth-child(2), > .updateStatus:nth-child(2)) .statusDetail { display: none; }
+.statusBarRight:has(> .statusChip:nth-child(2), > .updateStatus:nth-child(2)) .statusCompact { display: block; }
+.statusBar .statusChip { min-height: 18px; padding-inline: 5px; }
+.statusBar[data-compact] .statusVersion:not(:only-child) { display: none; }
+.statusBar[data-icons] .statusBarRight { gap: 2px; }
+.statusBar[data-icons] .statusChip { padding-inline: 3px; }
+.statusBar[data-icons] .statusBarRight .statusDetail { display: none; }
+.statusBar[data-icons] .statusBarRight .statusCompact { display: block; }
+.statusBar[data-dot] .statusChipRec > span:last-child { display: none; }
+.statusBarLeft:not([data-compact]) .statusChip:not(:only-child) { max-width: calc(100% - 48px); }
+.statusBarLeft[data-compact] .statusCwd:not(:only-child) { display: none; }
+.statusBarLeft[data-icons] .statusDetail { display: none; }
+.statusBarLeft[data-icons] .statusCompact { display: block; }
+.statusBarLeft[data-icons] .statusChip { padding-inline: 4px; }
+
 /* Session command timeline (SessionTimeline, SlidePanel "Timeline" tab). */
 .timelineList {
   display: flex;
   flex-direction: column;
-  gap: 4px;
   padding: 8px;
   overflow-y: auto;
 }
 
 .timelineRow {
+  position: absolute;
+  left: 0;
+  right: 0;
+  box-sizing: border-box;
   display: flex;
   align-items: center;
   gap: 9px;
-  padding: 7px 9px;
+  padding-right: 9px;
   border-radius: var(--radius-control);
   border: 1px solid transparent;
   background: rgba(var(--ink-rgb), 0.03);
+}
+
+.timelineJump {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  height: 100%;
+  min-width: 0;
+  flex: 1;
+  text-align: left;
+  background: none;
+  border: none;
+  font: inherit;
+  padding: 0 0 0 9px;
   cursor: pointer;
 }
 
@@ -9802,6 +10001,7 @@ select.input {
 }
 
 .timelineCommand {
+  display: block;
   font-family: ui-monospace, monospace;
   font-size: 11.5px;
   color: var(--text-bright);
@@ -9811,6 +10011,7 @@ select.input {
 }
 
 .timelineMeta {
+  display: block;
   font-size: 10.5px;
   color: var(--muted);
   margin-top: 1px;
@@ -9821,7 +10022,8 @@ select.input {
   opacity: 0;
 }
 
-.timelineRow:hover .timelineCopy { opacity: 1; }
+.timelineRow:hover .timelineCopy,
+.timelineRow[data-workspace-focus] .timelineCopy { opacity: 1; }
 
 /* Inline session-style affordance (color picker on row hover). */
 .wsSessionStyle {
@@ -10089,7 +10291,7 @@ select.input {
 }
 
 .attentionPopoverRow:hover,
-.attentionPopoverRow:focus-within {
+.attentionPopoverRow[data-workspace-focus] {
   background: var(--hover-bg);
 }
 
@@ -10241,6 +10443,27 @@ select.input {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* Keep the name readable when status, branch and Canvas actions compete
+   for space. The status remains in the accessible label and tooltip. */
+@container project-sessions (max-width: 290px) {
+  .wsSessionItem { gap: 4px; }
+  .wsSessionMeta {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    clip-path: inset(50%);
+    overflow: hidden;
+  }
+  .wsSessionReconnect { color: rgb(var(--warning-rgb)); }
+  .wsSessionWorktreePill { max-width: 24%; }
+}
+@container project-sessions (max-width: 212px) {
+  .wsSessionEnd { gap: 1px; }
+  .wsSessionWorktreePill { padding-inline: 3px; }
+  .wsSessionWorktreePill span { display: none; }
+  .wsSessionStyle { display: none; }
 }
 
 .wsSessionIconWorktree {
@@ -10481,3 +10704,952 @@ select.input {
 .wsTemporarySelect small, .temporaryDivider, .temporaryFolder { color: var(--muted); }
 .temporaryDivider { flex: none; }
 .temporaryFolder { flex-shrink: 3; }
+
+/* ─── VNC Remote Desktop ─── */
+:root {
+  --vnc-rgb: 162, 124, 240;
+  --vnc: rgb(var(--vnc-rgb));
+}
+
+.wsSessionIconVnc {
+  background: transparent;
+  color: rgb(var(--vnc-rgb));
+}
+.wsMenuIcon.wsSessionIconVnc {
+  color: rgb(var(--vnc-rgb));
+  background: rgba(var(--vnc-rgb), 0.14);
+}
+.welcomeCardIconVnc {
+  color: rgb(var(--vnc-rgb));
+  background: rgba(var(--vnc-rgb), 0.14);
+}
+.segmentedBtnVnc.segmentedBtnActive {
+  background: rgba(var(--vnc-rgb), 0.16);
+  color: var(--vnc);
+  box-shadow: inset 0 0 8px rgba(var(--vnc-rgb), 0.08);
+}
+.segmentedBtnVnc.segmentedBtnActive:hover {
+  background: rgba(var(--vnc-rgb), 0.22);
+}
+.chip-vnc {
+  border-color: rgba(var(--vnc-rgb), 0.45);
+  background: rgba(var(--vnc-rgb), 0.1);
+  color: rgba(var(--ink-rgb), 0.9);
+  border-radius: var(--radius-sm);
+}
+.statusChipVnc {
+  color: rgb(var(--vnc-rgb));
+  border-color: rgba(var(--vnc-rgb), 0.35);
+  background: rgba(var(--vnc-rgb), 0.08);
+}
+.vncHeaderIcon {
+  color: rgb(var(--vnc-rgb));
+  background: rgba(var(--vnc-rgb), 0.12);
+}
+
+.terminalContainer.terminalContainerVnc {
+  padding-top: var(--split-header-height, 0px);
+  border: 0;
+}
+.workspaceResizing .vncRoot,
+.terminalPane[data-split-resizing] .vncRoot {
+  pointer-events: none;
+}
+.vncRoot,
+.vncWorkspace {
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+}
+.vncWorkspace {
+  position: relative;
+  overflow: hidden;
+  isolation: isolate;
+  background: var(--terminal-bg);
+}
+.canvasWindow[hidden] { display: none; }
+.vncOffscreen {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  opacity: 0;
+  pointer-events: none;
+}
+.vncDisplayViewport {
+  position: absolute;
+  inset: 0;
+  container-type: size;
+  display: flex;
+  /* Fit has no scrollable extent. WebKit otherwise retains scrollbar
+     space from the previous frame and shrinks both display axes. */
+  overflow: clip;
+  overscroll-behavior: contain;
+}
+.vncDisplayViewport:has(> canvas[data-scale="actual"]) { overflow: auto; }
+.vncDisplayViewport canvas {
+  flex: none;
+  margin: auto;
+  outline: none;
+  touch-action: none;
+}
+.canvasWindow {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  container-type: inline-size;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  box-shadow: 0 6px 20px rgba(var(--shadow-rgb), 0.32);
+}
+.canvasMaximized {
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+}
+.vncCaptured .canvasWindow {
+  outline: 2px solid rgba(var(--vnc-rgb), 0.8);
+  outline-offset: -2px;
+}
+.canvasWindowBar {
+  display: flex;
+  /* Match the inline VNC frame calculation even with a non-overlay
+     horizontal scrollbar. Narrow toolbars still scroll to every action. */
+  height: 37px;
+  max-height: 100%;
+  scrollbar-width: none;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 7px;
+  border-bottom: 1px solid var(--border-subtle);
+  flex: none;
+  user-select: none;
+  white-space: nowrap;
+}
+.canvasWindowBar::-webkit-scrollbar { display: none; }
+.canvasTitleBar {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  overflow: hidden;
+  align-self: stretch;
+  margin: -5px 0 -5px -5px;
+  padding: 5px 4px;
+  cursor: grab;
+  color: var(--muted);
+  touch-action: none;
+}
+.canvasTitleBar > svg,
+.canvasWindowBar > .iconBtn,
+.vncScale {
+  flex: none;
+}
+.canvasMaximized .canvasTitleBar { cursor: default; }
+.canvasWindow[data-gesture="move"] .canvasTitleBar { cursor: grabbing; }
+.canvasWindow[data-gesture] { user-select: none; }
+.canvasWindow[data-gesture] .vncStage { pointer-events: none; }
+.vncStatusPill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-secondary);
+  font-size: 11px;
+}
+.vncStatusDot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--muted);
+}
+.vncStatus-connected .vncStatusDot { background: rgb(var(--success-rgb)); }
+.vncStatus-connecting .vncStatusDot,
+.vncStatus-reconnecting .vncStatusDot { background: rgb(var(--warning-rgb)); }
+.vncStatus-disconnected .vncStatusDot { background: rgb(var(--danger-rgb)); }
+@media (prefers-reduced-motion: no-preference) {
+  .vncStatus-connecting .vncStatusDot,
+  .vncStatus-reconnecting .vncStatusDot { animation: vncPulse 0.9s ease-in-out infinite alternate; }
+  @keyframes vncPulse { to { opacity: 0.38; } }
+}
+.vncTargetLabel {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-bright);
+}
+.vncDisplayName {
+  flex: none;
+  color: var(--text);
+  font-size: 11px;
+}
+@container (min-width: 361px) {
+  .vncDisplayName::before { content: "— "; }
+}
+.vncScreenCount {
+  font-size: 10px;
+  color: var(--text);
+}
+.vncResolution,
+.vncMetaChip,
+.vncCaptureLabel {
+  font-size: 10px;
+  color: var(--text-secondary);
+}
+.vncMetaChip {
+  padding: 1px 5px;
+  background: rgba(var(--ink-rgb), 0.04);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+}
+.canvasWindowBar .iconBtn {
+  gap: 5px;
+  height: 26px;
+  min-width: 26px;
+  padding: 4px;
+  color: var(--text-secondary);
+  background: transparent;
+  border-color: transparent;
+}
+.canvasWindowBar .iconBtn:hover:not(:disabled) {
+  color: var(--text);
+  background: var(--hover-bg);
+  box-shadow: none;
+}
+.canvasWindowBar .iconBtnActive,
+.vncScale .segmentedBtnActive {
+  color: var(--text-bright);
+  background: rgba(var(--vnc-rgb), 0.18);
+}
+.vncScale .segmentedBtn {
+  font: inherit;
+  font-size: 11px;
+  height: 24px;
+  padding: 0 9px;
+}
+.vncScale .segmentedBtn + .segmentedBtn { border-left: 1px solid var(--border-subtle); }
+.vncScale .segmentedBtn:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+@container (max-width: 640px) {
+  .vncResolution, .vncMetaChip, .vncCaptureLabel { display: none; }
+  .vncDisplayName ~ .vncResolution { display: inline; }
+  .canvasTitleBar:has(.vncDisplayName) .vncStatusText { display: none; }
+  .canvasWindowBar:has(.vncDisplayName) .vncViewOnly { display: none; }
+}
+@container (max-width: 555px) {
+  .vncScreenCount { display: none; }
+  .canvasWindowBar:has(.vncDisplayName) { gap: 2px; padding-inline: 5px; }
+  .canvasTitleBar:has(.vncDisplayName) { gap: 5px; }
+  .canvasTitleBar:has(.vncDisplayName) .vncTargetLabel { font-size: 11px; }
+  .canvasWindowBar:has(.vncDisplayName) .segmentedBtn { padding: 0 6px; }
+}
+@container (max-width: 475px) {
+  .vncDisplayName ~ .vncResolution { display: none; }
+}
+@container (max-width: 465px) {
+  .vncStatusText { display: none; }
+  .canvasTitleBar { gap: 5px; }
+}
+@container (max-width: 360px) {
+  .canvasWindowBar { gap: 2px; padding-inline: 5px; }
+  .vncScale .segmentedBtn { padding: 0 6px; }
+  .vncViewOnly { display: none; }
+  .canvasTitleBar:has(.vncDisplayName) .vncTargetLabel { display: none; }
+  .canvasWindowBar:has(.vncDisplayName) { overflow-x: auto; }
+  .canvasWindowBar:has(.vncDisplayName) .canvasTitleBar { min-width: 84px; }
+}
+@container (max-width: 235px) {
+  .vncTargetLabel, .canvasTitleBar > svg { display: none; }
+  .vncScale .segmentedBtn { padding: 0 3px; }
+  .canvasWindowBar { gap: 0; padding-inline: 2px; overflow-x: auto; }
+  .canvasTitleBar { min-width: 18px; margin-left: 0; }
+}
+@container (max-width: 100px) {
+  .canvasWindowBar:has(.vncDisplayName) .canvasTitleBar { padding-inline: 1px; min-width: 100%; }
+}
+@container (max-width: 78px) {
+  .vncDisplayName > span { display: none; }
+}
+
+.vncStage {
+  flex: 1;
+  min-height: 0;
+  position: relative;
+  overflow: hidden;
+  background: var(--terminal-bg);
+  border-radius: 0 0 calc(var(--radius-lg) - 1px) calc(var(--radius-lg) - 1px);
+}
+.canvasMaximized .vncStage { border-radius: 0; }
+.vncCanvasHost {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+}
+.vncCanvasHost > div { overscroll-behavior: contain; }
+.vncCanvasHost canvas { flex: none; }
+.vncNotice {
+  position: absolute;
+  bottom: 12px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 5px 9px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--panel);
+  color: var(--text);
+  font-size: 11px;
+  pointer-events: none;
+}
+
+/* Hit areas stay outside the framebuffer, including its outermost pixels. */
+.canvasEdge {
+  position: absolute;
+  touch-action: none;
+  user-select: none;
+}
+.canvasEdge-n, .canvasEdge-s { left: 6px; right: 6px; height: 6px; cursor: ns-resize; }
+.canvasEdge-w, .canvasEdge-e { top: 6px; bottom: 6px; width: 6px; cursor: ew-resize; }
+.canvasEdge-n, .canvasEdge-ne, .canvasEdge-nw { top: -6px; }
+.canvasEdge-s, .canvasEdge-se, .canvasEdge-sw { bottom: -6px; }
+.canvasEdge-e, .canvasEdge-ne, .canvasEdge-se { right: -6px; }
+.canvasEdge-w, .canvasEdge-nw, .canvasEdge-sw { left: -6px; }
+.canvasEdge-ne, .canvasEdge-sw, .canvasEdge-nw, .canvasEdge-se { width: 12px; height: 12px; }
+.canvasEdge-ne, .canvasEdge-sw { cursor: nesw-resize; }
+.canvasEdge-nw, .canvasEdge-se { cursor: nwse-resize; }
+.canvasEdge-se, .canvasEdge-sw {
+  clip-path: polygon(0 50%, 50% 50%, 50% 0, 100% 0, 100% 100%, 0 100%);
+}
+.canvasEdge-sw { transform: scaleX(-1); }
+.canvasEdge-se::after {
+  content: "";
+  position: absolute;
+  right: 2px;
+  bottom: 2px;
+  width: 8px;
+  height: 8px;
+  border-right: 2px solid rgba(var(--terminal-fg-rgb), 0.5);
+  border-bottom: 2px solid rgba(var(--terminal-fg-rgb), 0.5);
+  border-bottom-right-radius: var(--radius-sm);
+}
+.canvasEdge-se:hover::after { border-color: var(--vnc); }
+
+.vncOverlay {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  overflow: auto;
+  padding: 12px;
+  background: var(--bg);
+}
+.vncOverlayCard {
+  margin: auto;
+  flex: none;
+  width: min(390px, 100%);
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  box-shadow: 0 4px 14px rgba(var(--shadow-rgb), 0.12);
+}
+.vncOverlayIcon {
+  width: 34px;
+  height: 34px;
+  display: grid;
+  place-items: center;
+  border-radius: var(--radius-control);
+  background: rgba(var(--vnc-rgb), 0.14);
+  color: var(--vnc);
+}
+.vncOverlayTitle {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.vncOverlayHint {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+.vncFingerprintBox {
+  margin: 2px 0;
+  padding: 8px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: rgba(var(--ink-rgb), 0.04);
+  font-family: var(--mono, monospace);
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-all;
+  color: var(--text);
+}
+.vncOverlayActions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.vncOverlayActions .btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  font-family: inherit;
+  font-size: 12px;
+}
+
+.vncHostPortRow {
+  display: flex;
+  gap: 8px;
+}
+.vncHostInput {
+  flex: 1;
+  min-width: 0;
+}
+.vncPortInput {
+  width: 96px;
+}
+.vncCredRow {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 185px), 1fr));
+  gap: 8px;
+}
+.vncOptionsGrid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+}
+.vncOptionsRow {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 185px), 1fr));
+  gap: 8px;
+  margin-top: 8px;
+}
+.vncInlineField {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+/* Project canvas. A single stage owns the transform and the stacking context. */
+.canvasInline { display: contents; }
+.terminalPaneCanvas {
+  display: flex;
+  flex-direction: column;
+  container-type: inline-size;
+}
+.canvasTerminalSearch {
+  display: flex;
+  flex: 0 0 42px;
+  align-items: center;
+  gap: 8px;
+  padding: 0 6px;
+  background: var(--panel);
+  border-top: 1px solid var(--border-subtle);
+}
+.canvasTerminalSearch > span {
+  padding-left: 6px;
+  font-size: 12px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.canvasTerminalSearch .terminalSearchBar {
+  position: static;
+  flex: none;
+  width: min(100%, 360px);
+  max-width: 100%;
+  margin-left: auto;
+  padding: 3px;
+  box-shadow: none;
+}
+.canvasTerminalSearch .terminalSearchInput { flex: 1; }
+@container (max-width: 460px) {
+  .canvasTerminalSearch > span { display: none; }
+  .canvasTerminalSearch .terminalSearchBar { gap: 2px; }
+  .canvasTerminalSearch .terminalSearchCount { padding: 0; min-width: 0; }
+}
+.canvasViewport {
+  position: relative;
+  flex: 1;
+  overflow: clip;
+  isolation: isolate;
+  min-height: 0;
+  outline: none;
+  background-color: var(--terminal-bg);
+  background-image: radial-gradient(rgba(var(--terminal-fg-rgb), 0.14) 0.85px, transparent 1px);
+  background-size: 19px 19px;
+  cursor: grab;
+  touch-action: none;
+}
+.canvasWorld {
+  position: absolute;
+  inset: 0;
+  transform-origin: 0 0;
+}
+.canvasWorld .canvasWindow {
+  cursor: auto;
+  container: canvas-window / size;
+}
+.canvasWorld .canvasWindow[data-front] {
+  border-color: rgba(var(--accent-rgb), 0.8);
+  box-shadow: 0 8px 26px rgba(var(--shadow-rgb), 0.36), 0 0 0 1px rgba(var(--accent-rgb), 0.18);
+}
+/* Session roots stay mounted, but never isolate a Mac's displays into a group. */
+.canvasWorld .terminalContainerVnc:not(.terminalHidden),
+.canvasWorld .terminalContainerVnc:not(.terminalHidden) .vncRoot,
+.canvasWorld .terminalContainerVnc:not(.terminalHidden) .vncWorkspace { display: contents; }
+.canvasWorld .canvasWindow > .terminalContainer {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  border: none;
+  border-radius: 0 0 var(--radius-lg) var(--radius-lg);
+}
+.canvasWorld .canvasMaximized > .terminalContainer { border-radius: 0; }
+.canvasWorld .canvasWindow .terminalClip { inset: 6px 6px 6px 0; }
+.canvasWorld .canvasWindow .terminalSurface { left: 12px; }
+.canvasViewport:is([data-window-gesture], [data-panning]) { user-select: none; }
+.canvasViewport:is([data-window-gesture], [data-panning]) :is(.terminalContainer, .vncStage, .xterm, canvas),
+.canvasViewport[data-panning] .canvasWorld { pointer-events: none; }
+.canvasViewport[data-panning] { cursor: grabbing; }
+.canvasViewport[data-space] .canvasWindow { pointer-events: none; }
+.canvasTerminalName, .canvasTerminalPath, .canvasName span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+/* The camera projects the frame at screen resolution, so headers and
+   resize targets keep their native hit area even in an overview. */
+.canvasWorld .canvasWindowBar {
+  height: clamp(35px, calc(43px * var(--canvas-zoom, 1)), 46px);
+  border-radius: calc(var(--radius-lg) - 1px) calc(var(--radius-lg) - 1px) 0 0;
+  padding: 3px 7px;
+  gap: 5px;
+  overflow: hidden;
+  background: var(--panel-2);
+}
+.canvasWorld .canvasMaximized .canvasWindowBar { border-radius: 0; }
+.canvasWorld .canvasTitleBar {
+  margin-block: -3px;
+  gap: 7px;
+  font-size: 14px;
+}
+.canvasWorld .canvasTitleBar > svg,
+.canvasWorld .canvasWindowBar .iconBtn > svg { width: 18px; height: 18px; }
+.canvasWorld .canvasWindowBar .iconBtn {
+  min-width: 30px;
+  height: 30px;
+  padding: 5px;
+}
+.canvasWorld .vncStatusDot { width: 9px; height: 9px; }
+.canvasWorld .vncTargetLabel, .canvasTerminalName {
+  color: var(--text-bright);
+  font-weight: 600;
+  font-size: 14px;
+}
+.canvasWorld .vncDisplayName { font-size: 13px; font-weight: 500; }
+.canvasWorld .vncResolution, .canvasWorld .vncStatusPill,
+.canvasConnection, .canvasTerminalPath { font-size: 12px; color: var(--text-secondary); }
+.canvasTerminalPath { flex: 1; }
+.canvasWorld .canvasWindowBar .segmentedControl { flex: none; }
+.canvasWorld .canvasWindowBar .segmentedBtn {
+  font: inherit;
+  font-size: 12px;
+  height: 26px;
+  padding: 0 9px;
+}
+.terminalSizing .segmentedBtn + .segmentedBtn { border-left: 1px solid var(--border-subtle); }
+.terminalSizing .segmentedBtnActive {
+  background: rgba(var(--accent-rgb), 0.18);
+  color: var(--text-bright);
+  font-weight: 600;
+}
+.canvasWorld .canvasEdge-e, .canvasWorld .canvasEdge-w { width: 8px; }
+.canvasWorld .canvasEdge-n, .canvasWorld .canvasEdge-s { height: 8px; }
+.canvasWorld .canvasEdge-e { right: -8px; }
+.canvasWorld .canvasEdge-w { left: -8px; }
+.canvasWorld .canvasEdge-n { top: -8px; }
+.canvasWorld .canvasEdge-s { bottom: -8px; }
+.canvasWorld .canvasEdge-se:hover::after { border-color: var(--accent); }
+@container (max-width: 610px) {
+  .canvasWorld .vncResolution, .canvasWorld .vncStatusText { display: none; }
+  .canvasWorld .canvasWindowBar { gap: 3px; padding-inline: 5px; }
+  .canvasWorld .canvasTitleBar { gap: 5px; }
+  .canvasWorld .canvasWindowBar .segmentedBtn { padding-inline: 6px; }
+}
+@container (max-width: 470px) {
+  .canvasWorld .canvasTitleBar > svg:first-child, .canvasTerminalPath, .canvasWorld .vncViewOnly { display: none; }
+  .canvasWorld .vncTargetLabel:has(+ .vncDisplayName) { display: none; }
+  .canvasWorld .vncDisplayName::before { content: none; }
+  .canvasWorld .canvasTitleBar { margin-left: 0; }
+  .canvasWorld .canvasTerminalName, .canvasWorld .vncTargetLabel { font-size: 13px; }
+}
+@container (max-width: 360px) {
+  .canvasWorld .canvasWindowBar .vncScale, .canvasWorld .canvasConnection { display: none; }
+  .canvasWorld .canvasTitleBar > svg { display: none; }
+  .canvasWorld .canvasTitleBar:has(.vncDisplayName) { min-width: 0; }
+}
+@container (max-width: 300px) {
+  .canvasWorld .terminalSizing, .canvasWorld .canvasWindowBar .iconBtn[aria-haspopup] { display: none; }
+  .canvasWorld .canvasWindowBar { gap: 0; }
+  .canvasWorld .vncDisplayName { overflow: hidden; text-overflow: ellipsis; }
+}
+/* Reserve space for the actual display index when the window is very small. */
+@container canvas-window (max-width: 238px) {
+  .canvasWorld .vncDisplayName > span { display: none; }
+  .canvasWorld .vncDisplayName::before { content: "D"; }
+}
+@container (max-width: 165px) {
+  .canvasWorld .canvasWindowBar .iconBtn:has(+ .iconBtn) { display: none; }
+}
+/* At overview scale a full title bar and even one terminal row may no
+   longer fit. Keep the title draggable and double-clickable without
+   resizing the live shell to a degenerate grid. */
+@container canvas-window (max-height: 60px) {
+  .canvasWorld .canvasWindowBar { height: 100%; padding-block: 0; border-bottom: 0; border-radius: inherit; }
+  .canvasWorld .canvasTitleBar { margin-block: 0; padding-block: 0; }
+  .canvasWorld .terminalClip { display: none; }
+  .canvasWorld .canvasEdge-se::after { display: none; }
+}
+@container canvas-window (max-width: 100px) or (max-height: 34px) {
+  .canvasWorld .canvasWindowBar { padding-inline: 3px; }
+  .canvasWorld .canvasWindowBar > :not(.canvasTitleBar) { display: none; }
+  .canvasWorld .canvasTitleBar { min-width: 0; padding-inline: 0; }
+  .canvasWorld .canvasTerminalName, .canvasWorld .vncDisplayName { font-size: 11px; }
+}
+.projectCanvasToggle.iconBtn { width: auto; display: inline-flex; gap: 6px; font-size: 12px; padding-inline: 9px; }
+.canvasToolbar, .canvasZoom, .canvasToolbar button {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.canvasToolbar {
+  flex: none;
+  height: 44px;
+  overflow-x: auto;
+  padding: 5px 10px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--border-subtle);
+  scrollbar-width: none;
+}
+.canvasToolbar button {
+  height: 30px;
+  padding: 0 9px;
+  flex: none;
+  white-space: nowrap;
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+  border: 0;
+  border-radius: var(--radius-control);
+  color: var(--text-secondary);
+  background: transparent;
+  justify-content: center;
+}
+.canvasToolbar button:disabled { opacity: 0.5; cursor: default; }
+.canvasToolbar button:hover:not(:disabled) { background: rgba(var(--ink-rgb), 0.08); color: var(--text); }
+.canvasToolbar .canvasName { font-weight: 600; color: var(--text-bright); min-width: 90px; max-width: 32%; flex-shrink: 1; }
+.canvasName svg { flex: none; }
+.canvasSpacer { flex: 1; }
+.canvasZoom { gap: 0; border-radius: var(--radius-control); border: 1px solid var(--border-subtle); background: var(--panel-2); }
+.canvasZoom button { width: 29px; font-size: 17px; }
+.canvasZoom button:nth-child(2) { width: 54px; font-size: 13px; font-variant-numeric: tabular-nums; color: var(--text-bright); }
+.canvasOutside { color: var(--accent); font-weight: 600; }
+.canvasEmpty {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  color: rgb(var(--terminal-fg-rgb));
+  gap: 14px;
+  font-size: 13px;
+  text-align: center;
+}
+.canvasViewport:is([data-panning], [data-wheeling], [data-window-gesture]) .canvasOffscreen { display: none; }
+.canvasEmpty button { pointer-events: auto; margin: 0 4px; }
+.canvasEmpty > div { display: flex; flex-wrap: wrap; justify-content: center; row-gap: 6px; }
+.canvasDialog.modal { width: min(390px, 90vw); }
+.canvasDialog label { display: grid; gap: 8px; }
+@container (max-width: 690px) {
+  .canvasToolbar .canvasOptional { display: none; }
+  .canvasToolbar { gap: 2px; padding-inline: 5px; }
+  .canvasToolbar button { padding-inline: 4px; }
+}
+@container (max-width: 435px) {
+  .canvasToolbar .canvasName { min-width: 36px; }
+  .canvasToolbar .canvasName > svg:first-child { display: none; }
+}
+@container (max-width: 340px) {
+  .canvasToolbar .canvasName { min-width: 0; gap: 2px; }
+  .canvasToolbar .canvasName > span { display: none; }
+  .canvasToolbar .canvasName > svg:first-child { display: block; }
+  .canvasZoom button { width: 20px; }
+  .canvasZoom button:nth-child(2) { width: 44px; }
+  .canvasToolbar .canvasTile { display: none; }
+}
+@container (max-width: 290px) {
+  .canvasToolbar .canvasWindowCount { display: none; }
+  .canvasToolbar .canvasName { min-width: 36px; }
+}
+/* Base toolbar density on the space remaining beside the project sidebar. */
+.main[data-toolbar-compact] .topbar :is(.shortcutHint, .projectCanvasToggle span) { display: none; }
+.main[data-toolbar-icons] .topbar :is(.topbarExternalActions span, .systemHealthStats) { display: none; }
+.main[data-toolbar-icons] .topbarExternalActions svg { display: block; }
+.main[data-toolbar-icons] .topbar :is(.iconBtn.iconBtnText, .projectCanvasToggle) { padding-inline: 6px; }
+.main[data-toolbar-tight] :is(.topbarRight, .topbarExternalActions) { gap: 4px; }
+.main[data-toolbar-tight] .topbarExternalActions { padding-right: 5px; margin-right: 1px; }
+.main[data-toolbar-wrap] .topbar .activeTitle { display: none; }
+.main[data-toolbar-wrap] .topbarRight { max-width: 100%; margin-left: auto; flex-wrap: wrap; justify-content: flex-end; }
+.main[data-toolbar-wrap] .topbarRight .iconBtn { padding-inline: 4px; }
+.main[data-toolbar-wrap] :is(.topbarRight, .topbarExternalActions) { gap: 3px; }
+@media (max-width: 718px) {
+  .wsHeaderMain { gap: 5px; padding-inline: 3px; }
+  .wsSessionList { margin-left: 10px; padding-left: 4px; }
+  .wsSessionItem { gap: 4px; padding-inline: 4px; }
+  .wsSessionEnd { gap: 1px; }
+}
+/* Terminal padding leaves room for a full corner hit target. */
+.canvasWindow:has(> .terminalContainer) > .canvasEdge { clip-path: none; }
+
+/* Canvas companions and tools */
+.canvasTethers, .canvasWire {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+  pointer-events: none;
+}
+.canvasTethers path[data-tether], .canvasWire path {
+  stroke: var(--accent);
+  stroke-width: 2;
+  stroke-linecap: round;
+  fill: none;
+}
+.canvasTethers path[data-tether] { opacity: 0.48; }
+.canvasTethers path[data-selected] { opacity: 0.95; }
+.canvasWire { z-index: 1; }
+.canvasWire path { stroke-dasharray: 6 5; }
+.canvasWindow[data-dock] {
+  outline: 2px dashed var(--accent);
+  outline-offset: 3px;
+}
+.canvasWindow[data-link-target] {
+  outline: 3px solid var(--accent);
+  outline-offset: 3px;
+}
+.canvasWindowBar .canvasLink { cursor: crosshair; touch-action: none; }
+.canvasViewport:is([data-window-gesture], [data-panning]) :is(.canvasWidget, iframe) { pointer-events: none; }
+.canvasViewport[data-window-gesture="link"] .canvasWindow { pointer-events: auto; }
+.canvasWidget {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+  border-radius: 0 0 var(--radius-lg) var(--radius-lg);
+  color: var(--text);
+  font-size: 13px;
+}
+.canvasWidget .fileExplorerPanel {
+  width: 100%;
+  min-width: 0;
+  flex: 1;
+}
+.canvasWidget .fileExplorerTitle { flex: 1; }
+.canvasWidget .canvasFileFilter { width: 100%; }
+.canvasMenuCaption, .canvasWidgetHint {
+  padding: 7px 10px;
+  color: var(--muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.canvasToolRow {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+  padding: 7px 9px;
+  border-bottom: 1px solid var(--border-subtle);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.canvasToolRow .input { flex: 1; min-width: 70px; padding: 5px 8px; font-size: 13px; }
+.canvasToolRow .input[aria-invalid="true"] { border-color: var(--danger); }
+.canvasToolRow button, .canvasToolRow .segmentedControl { flex: none; }
+.canvasToolRow .segmentedBtn { padding: 0 10px; height: 26px; font-size: 12px; }
+.canvasToolRow .btnSmall[aria-pressed="true"] { color: var(--accent); background: rgba(var(--accent-rgb), 0.1); }
+.canvasToolRow .canvasSend {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  margin-left: auto;
+  flex-shrink: 1;
+}
+.canvasSend span, .canvasFrameFallback {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.canvasNote, .canvasMarkdown {
+  flex: 1;
+  width: 100%;
+  min-height: 0;
+  padding: 14px 16px;
+  overflow: auto;
+  user-select: text;
+  -webkit-user-select: text;
+  line-height: 1.6;
+  font-size: 14px;
+}
+.canvasNote {
+  resize: none;
+  background: transparent;
+  border: none;
+  outline: none;
+  color: inherit;
+  font-family: ui-monospace, monospace;
+}
+.canvasNote::placeholder { color: var(--muted); }
+.canvasMarkdown { overflow-wrap: anywhere; }
+.canvasMarkdown .task-list-item { list-style: none; }
+.canvasMarkdown input { cursor: pointer; accent-color: var(--accent); }
+.canvasMarkdown img { max-width: 100%; }
+.canvasBrowserPage {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  justify-content: flex-start;
+  overflow: auto;
+  background: var(--terminal-bg);
+}
+.canvasBrowserPage iframe { display: block; border: 0; width: 100%; height: 100%; background: white; }
+.canvasBrowserPage iframe[data-viewport="mobile"] { width: 390px; flex: none; margin-inline: auto; }
+.canvasBrowserPage iframe[data-viewport="desktop"] { width: 1280px; flex: none; margin-inline: auto; }
+.canvasBrowserStart {
+  margin-inline: auto;
+  display: grid;
+  align-content: center;
+  justify-items: center;
+  gap: 10px;
+  padding: 18px;
+  max-width: 360px;
+  line-height: 1.5;
+  color: var(--muted);
+  text-align: center;
+}
+.canvasBrowserStart strong { font-size: 15px; color: var(--text-bright); }
+.canvasBrowserFooter { border-top: 1px solid var(--border-subtle); border-bottom: none; }
+.canvasFrameFallback {
+  margin-left: auto;
+  background: transparent;
+  border: 0;
+  cursor: pointer;
+  font: inherit;
+  font-size: 12px;
+  color: var(--accent);
+}
+.canvasFrameFallback:hover { text-decoration: underline; }
+@container (max-width: 480px) {
+  .canvasFrameFallback span { display: none; }
+  .canvasBrowserFooter .canvasFrameFallback { padding-inline: 1px; font-size: 11px; }
+  .canvasToolRow { padding-inline: 5px; gap: 3px; }
+  .canvasToolRow .segmentedBtn { padding-inline: 6px; }
+  .canvasBrowserFooter .segmentedBtn { padding-inline: 5px; font-size: 11px; }
+}
+
+.canvasWidget .codeEditorPanel {
+  width: 100%;
+  flex: 1;
+  min-width: 0;
+}
+.canvasWidget-file .codeEditorPathBar { padding-block: 5px; }
+.canvasWidget-file .codeEditorPathBarText { flex: 1; font-size: 12px; }
+.canvasWidget-file .codeEditorPathBar > button { flex: none; }
+.wsCanvasControls {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  flex: none;
+}
+.wsCanvasAction {
+  width: 20px;
+  height: 18px;
+  padding: 0;
+  display: inline-grid;
+  place-items: center;
+  color: var(--muted);
+  border-radius: var(--radius-sm);
+  border: none;
+  background: transparent;
+  cursor: pointer;
+}
+.wsCanvasAction:hover { color: var(--text-bright); background: rgba(var(--ink-rgb), 0.1); }
+.wsCanvasAction[aria-expanded="false"] { color: var(--accent); }
+.wsCanvasLinked { flex: none; color: var(--muted); }
+.wsSessionItem:not(:hover, [data-workspace-focus], [data-canvas-hidden]) .wsCanvasVisibility { opacity: 0; }
+.wsSessionItem[data-canvas-hidden] .wsSessionName { color: var(--muted); }
+.wsSessionItem[data-canvas-hidden] .wsCanvasVisibility { position: relative; }
+.wsSessionItem[data-canvas-hidden] .wsCanvasVisibility::after {
+  content: "";
+  position: absolute;
+  width: 15px;
+  height: 1.5px;
+  transform: rotate(-42deg);
+  background: currentColor;
+  box-shadow: 0 1px var(--panel);
+}
+@container (max-width: 450px) {
+  .canvasWorld .canvasToggleLinked { display: none; }
+}
+
+.modal.workspacePerformance {
+  display: flex;
+  flex-direction: column;
+  width: min(680px, calc(100% - 24px));
+  max-height: calc(100% - 24px);
+}
+.workspacePerformance :is(.modalTitle, .modalActions) { flex-shrink: 0; }
+.workspacePerformanceBody {
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+}
+.workspacePerformanceBody .hint { line-height: 1.5; }
+.workspaceMetrics {
+  margin: 14px 0;
+  width: 100%;
+  border-collapse: collapse;
+  color: var(--text);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+.workspaceMetrics :is(th,td) {
+  padding: 8px 4px;
+  border-bottom: 1px solid var(--border);
+  text-align: right;
+}
+.workspaceMetrics :is(th,td):first-child { text-align: left; }
+.workspaceMetrics :is(th,td):not(:first-child) { white-space: nowrap; }

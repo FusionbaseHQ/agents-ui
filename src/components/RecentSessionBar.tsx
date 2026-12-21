@@ -32,6 +32,7 @@ type Props = {
 function terminalIcon(session: RecentTerminal) {
   if (session.temporary) return <Icon name="temporary" size={13} />;
   if (session.symbol) return <TabSymbolIcon symbol={session.symbol} />;
+  if (session.sessionKind === "vnc") return <Icon name="monitor" className="wsSessionIconVnc" size={13} />;
   const effect = getProcessEffectById(session.effectId) ?? detectProcessEffect({
     command: session.launchCommand ?? session.restoreCommand ?? null,
     name: session.name,

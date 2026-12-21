@@ -41,6 +41,11 @@ export type ParsedUpdate =
   | { kind: "finalize" }
   | { kind: "batch"; updates: ParsedUpdate[] };
 
+// Rust coalesces adjacent deltas within a single content block.
+// Stateful provider events still use this run's original parser.
+export type AgentRecord = string | Extract<ParsedUpdate, { kind: "text_delta" | "thinking_delta" }>
+  | { kind: "tool_input_delta"; text: string; index: number };
+
 /** Metadata can arrive alongside message content inside nested provider batches. */
 export function sessionIdFromUpdates(updates: ParsedUpdate[], current: string | null): string | null {
   for (const update of updates) {
@@ -87,7 +92,10 @@ export class AgentStreamParser {
     this.agyLastActiveStepIndex = null;
   }
 
-  parseLine(line: string): ParsedUpdate | null {
+  parseLine(line: AgentRecord): ParsedUpdate | null {
+    if (typeof line !== "string") {
+      return line.kind === "tool_input_delta" ? { kind: "tool_input_delta", id: "", json: line.text } : line;
+    }
     let event: Record<string, unknown>;
     try {
       event = JSON.parse(line);
@@ -532,7 +540,6 @@ function parseStreamEvent(ev: Record<string, unknown>): ParsedUpdate | null {
         const text = delta.thinking as string;
         if (text) return { kind: "thinking_delta", text };
       } else if (delta.type === "input_json_delta") {
-        // We'd need the current tool ID from context — handled via toolInputAccumulator in applyUpdate
         const json = delta.partial_json as string;
         if (json) return { kind: "tool_input_delta", id: "", json };
       }
@@ -605,16 +612,88 @@ function parseAssistantComplete(event: Record<string, unknown>): ParsedUpdate | 
 
 // ── State-based message builder ──
 
-/**
- * Manages the streaming state and applies updates to messages.
- * This must be used as a class since stream deltas need accumulated state
- * (current message ID, current tool ID, etc.).
- */
+type ToolUpdate = Extract<ParsedUpdate, { kind: "tool_start" | "tool_result" }>;
+
+// A frame can contain hundreds of starts and completions, especially after
+// a hidden webview resumes. The first edit owns a fresh array. Only this
+// invocation of apply() can see it, so subsequent edits of the same message
+// can use its index without copying the entire tool list again.
+class ToolEdits {
+  private message?: AgentMessage & { toolCalls: AgentToolCall[] };
+  private positions?: Map<string, number[]>;
+  private lookups = 0;
+
+  private remember(id: string, index: number) {
+    if (!this.positions) return;
+    const previous = this.positions.get(id);
+    if (previous) previous.push(index);
+    else this.positions.set(id, [index]);
+  }
+
+  private find(msg: AgentMessage, id: string): number[] {
+    const calls = msg.toolCalls;
+    if (!calls) return [];
+    // Don't build an index for an isolated event or a start/result pair.
+    if (msg === this.message && ++this.lookups >= 3) {
+      if (!this.positions) {
+        this.positions = new Map();
+        calls.forEach((tc, i) => this.remember(tc.id, i));
+      }
+      return this.positions.get(id) ?? [];
+    }
+    const matches = [];
+    for (let i = 0; i < calls.length; i++) if (calls[i].id === id) matches.push(i);
+    return matches;
+  }
+
+  update(messages: AgentMessage[], current: string | null, change: ToolUpdate): AgentMessage[] {
+    let index = current ? messages.findIndex(msg => msg.id === current) : -1;
+    let matches: number[] = [];
+    if (change.kind === "tool_result") {
+      // Prefer the active message. A late result can still belong to a
+      // previous message in the same turn.
+      if (index >= 0) matches = this.find(messages[index], change.callId);
+      if (!matches.length) {
+        const active = index;
+        for (index = messages.length - 1; index >= 0; index--) {
+          if (index === active) continue;
+          matches = this.find(messages[index], change.callId);
+          if (matches.length) break;
+        }
+      }
+    }
+    if (index < 0) return messages;
+
+    if (messages[index] !== this.message) {
+      const original = messages[index];
+      this.positions = undefined;
+      this.lookups = 0;
+      this.message = { ...original, toolCalls: original.toolCalls?.slice() ?? [] };
+      messages = messages.slice();
+      messages[index] = this.message;
+    }
+    const calls = this.message.toolCalls;
+    if (change.kind === "tool_start") {
+      this.remember(change.id, calls.length);
+      calls.push({ id: change.id, name: change.name, input: change.input ?? {}, status: "running" });
+    } else {
+      for (const i of matches) {
+        calls[i] = { ...calls[i], result: change.result, status: change.isError ? "error" : "done" };
+      }
+    }
+    return messages;
+  }
+}
+
+/** Keep the current message ID across updates, and edits local to each frame. */
 export class StreamingMessageBuilder {
   private currentMessageId: string | null = null;
-  private currentToolId: string | null = null;
 
   apply(messages: AgentMessage[], update: ParsedUpdate): AgentMessage[] {
+    return this.applyUpdate(messages, update, update.kind === "batch" ? new ToolEdits() : undefined);
+  }
+
+  private applyUpdate(messages: AgentMessage[], update: ParsedUpdate, tools?: ToolEdits): AgentMessage[] {
     switch (update.kind) {
       case "session":
         // No visual change
@@ -624,7 +703,6 @@ export class StreamingMessageBuilder {
         // Finalize previous tool calls, then create a new empty assistant message
         let result = finalizeAllToolCalls(messages);
         this.currentMessageId = update.messageId;
-        this.currentToolId = null;
         result = [...result, {
           id: update.messageId,
           role: "assistant" as const,
@@ -653,67 +731,22 @@ export class StreamingMessageBuilder {
         }));
       }
 
-      case "tool_start": {
-        const msgId = this.currentMessageId;
-        if (!msgId) return messages;
-        this.currentToolId = update.id;
-        return updateMessage(messages, msgId, (msg) => ({
-          ...msg,
-          toolCalls: [...(msg.toolCalls ?? []), {
-            id: update.id,
-            name: update.name,
-            input: update.input ?? {},
-            status: "running" as const,
-          }],
-        }));
-      }
-
-      case "tool_input_delta": {
-        // We accumulate input JSON but don't parse until tool_end.
-        // For now, we can skip this — the complete assistant message will have parsed input.
-        return messages;
-      }
-
+      case "tool_start":
       case "tool_result": {
-        // Attach result to the matching tool call by callId — check current message first,
-        // then fall back to scanning earlier messages if the tool call lives in a previous turn.
-        const nextStatus = update.isError ? ("error" as const) : ("done" as const);
-        const msgId = this.currentMessageId;
-        if (msgId) {
-          const current = messages.find((m) => m.id === msgId);
-          if (current?.toolCalls?.some((t) => t.id === update.callId)) {
-            return updateMessage(messages, msgId, (msg) => ({
-              ...msg,
-              toolCalls: msg.toolCalls?.map((t) =>
-                t.id === update.callId ? { ...t, result: update.result, status: nextStatus } : t,
-              ),
-            }));
-          }
-        }
-        for (let i = messages.length - 1; i >= 0; i--) {
-          const tc = messages[i].toolCalls?.find((t) => t.id === update.callId);
-          if (tc) {
-            return updateMessage(messages, messages[i].id, (msg) => ({
-              ...msg,
-              toolCalls: msg.toolCalls?.map((t) =>
-                t.id === update.callId ? { ...t, result: update.result, status: nextStatus } : t,
-              ),
-            }));
-          }
-        }
-        return messages;
+        return (tools ?? new ToolEdits()).update(messages, this.currentMessageId, update);
       }
 
-      case "tool_end": {
-        this.currentToolId = null;
+      case "tool_input_delta":
+        // The authoritative parsed input arrives with message_complete.
         return messages;
-      }
+
+      case "tool_end":
+        return messages;
 
       case "message_complete": {
         // Complete assistant message — reconcile with the streamed version.
         // Replace the message content with the authoritative complete version.
         this.currentMessageId = null;
-        this.currentToolId = null;
 
         let result = [...messages];
 
@@ -748,7 +781,6 @@ export class StreamingMessageBuilder {
 
       case "done": {
         this.currentMessageId = null;
-        this.currentToolId = null;
         let result = finalizeAllToolCalls(messages);
         if (update.error) {
           result = [...result, {
@@ -767,7 +799,7 @@ export class StreamingMessageBuilder {
       case "batch": {
         let result = messages;
         for (const sub of update.updates) {
-          result = this.apply(result, sub);
+          result = this.applyUpdate(result, sub, tools);
         }
         return result;
       }
@@ -815,13 +847,18 @@ function mergeToolCalls(
   if (!incoming?.length) return existing;
   if (!existing?.length) return incoming;
 
-  const merged = [...existing];
+  const merged = existing.slice();
+  const positions = new Map<string, number>();
+  for (let i = 0; i < existing.length; i++) {
+    if (!positions.has(existing[i].id)) positions.set(existing[i].id, i);
+  }
   for (const tc of incoming) {
-    const idx = merged.findIndex((m) => m.id === tc.id);
-    if (idx >= 0) {
-      merged[idx] = { ...merged[idx], ...tc };
-    } else {
+    const index = positions.get(tc.id);
+    if (index === undefined) {
+      positions.set(tc.id, merged.length);
       merged.push(tc);
+    } else {
+      merged[index] = { ...merged[index], ...tc };
     }
   }
   return merged;

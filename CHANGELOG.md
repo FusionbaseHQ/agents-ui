@@ -4,6 +4,23 @@ All notable changes to this project will be documented in this file.
 
 This project aims to follow Semantic Versioning.
 
+## 0.14.0
+
+- **Project Canvas** brings terminals, remote displays, files, pinned folders, browser previews and notes into named layouts. Pan, zoom, tile, link or hide windows. Switching views keeps running sessions attached.
+- **Remote desktops** can split a wide VNC framebuffer into independently movable displays over one connection. Use automatic detection or choose a display count, then fit, maximize or hide each screen.
+- **[Media Player](docs/media-viewer.md)** plays video and audio natively on macOS. Open local or SSH files in the editor or on the Canvas, scrub through cached frames, step in either direction and send a decoded frame to an agent.
+- **[3D Viewport](docs/model-viewer.md)** opens local and SSH models in editor tabs and Canvas windows. Inspect geometry, materials and rigs, play glTF clips and send four views with asset statistics to an agent using `render_model_sheet`.
+- **Terminal readability** improves across session, split and Canvas views. Canvas terminals can scale text as the window grows or reflow into additional columns. Use Shift-drag or Option-drag for a local selection inside remote mouse-driven applications, then press ⌘C.
+- **Rendering and responsiveness** improve with the embedded Metal renderer on supported Macs, Rust processing for terminal output and workspace updates, and less work when switching projects. Workspace performance diagnostics help identify slow frames and switches.
+- **File safety** improves when renaming a file or folder in the explorer. Canvas windows and unsaved drafts follow the new path across saved views. Deleting a file with unsaved edits requires resolving those edits first.
+- **Quitting** waits for pending workspace saves and warns about unsaved editors, including files in hidden layouts. Save edited files before quitting to keep their contents.
+- **Recovery** pauses automatic saves if the saved workspace cannot be read or unlocked. Retry Keychain access without overwriting the existing workspace. An explicit `--clear-data` reset runs only once per launch.
+- **Terminal restore** keeps unavailable tabs in their saved positions. Use **Retry** to reconnect after a launch failure. A running terminal can reattach without receiving its startup command twice.
+- **VNC logins** show the storage mode before you opt in to saving a password. New connections wait for successful authentication before saving it. Changing the destination or account clears the previous credential selection.
+- **Remote input** releases held keys when switching panes. Only the focused, writable desktop can update the local clipboard. API connection events now follow actual connection state.
+- **Small screens** get compact display identifiers, controls that adapt to narrow windows and dialogs centered across the app.
+- **Reliability** fixes include terminal content overlapping window headers, stale display surfaces, interrupted SSH file operations and incorrect update notices. The update dialog now uses the same GitHub release source as the background check.
+
 ## 0.13.0
 
 - **Bundled shell** — Both Mac architectures include [agsh 0.3.0](https://github.com/FusionbaseHQ/agsh/releases/tag/v0.3.0).

@@ -56,6 +56,13 @@ function openFromTerminal(event: MouseEvent, raw: string): void {
   if (!url) return;
   event.preventDefault();
   const target: UrlOpenTarget = event.shiftKey ? "external" : "internal";
+  if (target === "internal" && event.target instanceof Element) {
+    // Let the owning canvas handle loopback links from this exact terminal,
+    // even if the click also changed the front window.
+    const host = new URL(url).hostname;
+    if (/^(localhost|127\.\d+\.\d+\.\d+|0\.0\.0\.0|\[::1\])$/.test(host) &&
+        !event.target.dispatchEvent(new CustomEvent("terminalpreview", { bubbles: true, cancelable: true, detail: url }))) return;
+  }
   if (urlOpener) {
     urlOpener(url, target);
   } else {

@@ -1,4 +1,5 @@
-import React, { useState, useRef, useCallback, useEffect } from "react";
+import React, { useLayoutEffect, useRef } from "react";
+import { trackDivider } from "./utils/dividerDrag";
 
 type SlidePanelProps = {
   isOpen: boolean;
@@ -23,63 +24,37 @@ export function SlidePanel({
   children,
 }: SlidePanelProps) {
   const panelRef = useRef<HTMLDivElement>(null);
-  const [isResizing, setIsResizing] = useState(false);
+  const stopResize = useRef<(() => void) | null>(null);
+  useLayoutEffect(() => () => stopResize.current?.(), [isOpen]);
 
-  const handleMouseDown = useCallback((e: React.MouseEvent) => {
-    e.preventDefault();
-    setIsResizing(true);
-  }, []);
-
-  const widthRef = useRef(width);
-  widthRef.current = width;
-  const onWidthChangeRef = useRef(onWidthChange);
-  onWidthChangeRef.current = onWidthChange;
-
-  useEffect(() => {
-    if (!isResizing) return;
-
+  function beginResize(event: React.PointerEvent<HTMLDivElement>) {
     const panel = panelRef.current;
-    // Measure rightEdge once at drag start to avoid forcing layout reflow on
-    // every mousemove pixel, and mutate the element width directly so App does
-    // not re-render at 60-120Hz while dragging.
-    const rightEdge = panel?.getBoundingClientRect().right ?? window.innerWidth;
-    let latestWidth = widthRef.current;
-
-    const handleMouseMove = (e: MouseEvent) => {
-      const newWidth = rightEdge - e.clientX;
-      const clampedWidth = Math.min(MAX_WIDTH, Math.max(MIN_WIDTH, newWidth));
-      if (clampedWidth === latestWidth) return;
-      latestWidth = clampedWidth;
-      if (panelRef.current) {
-        panelRef.current.style.width = `${clampedWidth}px`;
-      }
-    };
-
-    const handleMouseUp = () => {
-      setIsResizing(false);
-      if (latestWidth !== widthRef.current) {
-        onWidthChangeRef.current(latestWidth);
-      }
-    };
-
-    document.addEventListener("mousemove", handleMouseMove);
-    document.addEventListener("mouseup", handleMouseUp);
-
-    return () => {
-      document.removeEventListener("mousemove", handleMouseMove);
-      document.removeEventListener("mouseup", handleMouseUp);
-    };
-  }, [isResizing]);
+    if (!panel || event.button !== 0 || !event.isPrimary) return;
+    stopResize.current?.();
+    let next = width;
+    panel.classList.add("slidePanelResizing");
+    stopResize.current = trackDivider(event, "x", delta => {
+      const clamped = Math.min(MAX_WIDTH, Math.max(MIN_WIDTH, Math.round(width - delta)));
+      if (next === clamped) return;
+      next = clamped;
+      panel.style.width = next + "px";
+    }, commit => {
+      stopResize.current = null;
+      panel.classList.remove("slidePanelResizing");
+      if (commit && next !== width) onWidthChange(next);
+      else panel.style.width = width + "px";
+    });
+  }
 
   if (!isOpen) return null;
 
   return (
     <div
       ref={panelRef}
-      className={`slidePanel ${isResizing ? "slidePanelResizing" : ""}`}
+      className="slidePanel"
       style={{ width }}
     >
-      <div className="slidePanelResize" onMouseDown={handleMouseDown} />
+      <div className="slidePanelResize" onPointerDown={beginResize} />
       <div className="slidePanelHeader">
         <div className="slidePanelTabs">
           <button

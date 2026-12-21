@@ -13,6 +13,7 @@ export type IconName =
   | "bolt"
   | "brain"
   | "wand"
+  | "link"
   | "layers"
   | "panel"
   | "play"
@@ -41,7 +42,13 @@ export type IconName =
   | "git-branch"
   | "more"
   | "sidebar"
-  | "pin";
+  | "pin"
+  | "monitor"
+  | "maximize"
+  | "minimize"
+  | "restore"
+  | "eye"
+  | "keyboard";
 
 type IconProps = {
   name: IconName;
@@ -65,6 +72,8 @@ export const Icon = React.memo(function Icon({ name, size = 16, className }: Ico
   };
 
   switch (name) {
+    case "link":
+      return <svg {...common}><path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7" /></svg>;
     case "chevron-up":
       return <svg {...common}><path d="m6 15 6-6 6 6" /></svg>;
     case "temporary":
@@ -374,6 +383,39 @@ export const Icon = React.memo(function Icon({ name, size = 16, className }: Ico
           <path d="M10 5v14" />
           <path d="M6 9h1.5" />
           <path d="M6 12h1.5" />
+        </svg>
+      );
+    case "minimize":
+      return <svg {...common}><path d="M5 17h14" /></svg>;
+    case "maximize":
+      return <svg {...common}><path d="M4 10V4h6m4 0h6v6m0 4v6h-6m-4 0H4v-6" /></svg>;
+    case "restore":
+      return (
+        <svg {...common}>
+          <path d="M8 8V4h12v12h-4" />
+          <rect x="4" y="8" width="12" height="12" rx="1" />
+        </svg>
+      );
+    case "monitor":
+      return (
+        <svg {...common}>
+          <rect x="3" y="4" width="18" height="12.5" rx="2" />
+          <path d="M8.5 20h7" />
+          <path d="M12 16.5V20" />
+        </svg>
+      );
+    case "eye":
+      return (
+        <svg {...common}>
+          <path d="M2.5 12s3.5-6 9.5-6 9.5 6 9.5 6-3.5 6-9.5 6-9.5-6-9.5-6Z" />
+          <circle cx="12" cy="12" r="2.6" />
+        </svg>
+      );
+    case "keyboard":
+      return (
+        <svg {...common}>
+          <rect x="2.5" y="6" width="19" height="12" rx="2" />
+          <path d="M6 10h.5M9.5 10h.5M13 10h.5M16.5 10h1.5M6 14h2M10 14h4M16 14h2" />
         </svg>
       );
     default:

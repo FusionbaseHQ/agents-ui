@@ -47,9 +47,9 @@ export function safeStorageSetItem(
  * keys and dynamic per-project keys such as width/view overrides, agent
  * settings/conversations/plans, shell defaults, and update notices).
  */
-export function clearAllAgentsUiLocalStorage(extraKeys: readonly string[] = []): void {
+export function clearAllAgentsUiLocalStorage(): boolean {
   try {
-    const keysToRemove = new Set<string>(extraKeys);
+    const keysToRemove = new Set<string>();
     for (let i = 0; i < localStorage.length; i += 1) {
       const k = localStorage.key(i);
       if (!k) continue;
@@ -60,7 +60,9 @@ export function clearAllAgentsUiLocalStorage(extraKeys: readonly string[] = []):
     for (const key of keysToRemove) {
       localStorage.removeItem(key);
     }
+    return true;
   } catch {
-    // Best-effort: localStorage may be unavailable in restricted contexts.
+    // Do not import a partially cleared cache as a legacy workspace.
+    return false;
   }
 }

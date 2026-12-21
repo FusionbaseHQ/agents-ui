@@ -13,6 +13,9 @@ mod app_info;
 mod app_menu;
 mod assets;
 mod browser;
+#[cfg(unix)]
+mod child_pipes;
+mod directory;
 mod display_recovery;
 mod file_manager;
 mod files;
@@ -24,6 +27,10 @@ mod git_worktree;
 mod key_transfer;
 mod mcp_server;
 mod mcp_tools;
+mod media;
+mod model;
+#[cfg(target_os = "macos")]
+mod native_canvas;
 mod notifications;
 mod persist;
 mod power_assertion;
@@ -37,6 +44,8 @@ mod ssh_fs;
 mod startup;
 mod system_stats;
 mod tray;
+mod vnc;
+mod workspace;
 
 use agent::{
     build_agent_task_command, get_agent_terminal_command, orchestrate_ensure_dir,
@@ -57,7 +66,6 @@ use fs_watcher::{
     FsWatcherState,
 };
 use git_worktree::{git_worktree_create, git_worktree_repo_info};
-use mcp_tools::OutputBuffers;
 use notifications::{send_desktop_notification, set_dock_badge};
 use persist::{
     list_directories, load_persisted_state, load_persisted_state_meta, save_persisted_state,
@@ -92,6 +100,10 @@ use tauri::Manager;
 use tray::{
     build_status_tray, set_tray_agent_count, set_tray_attention_count, set_tray_recent_sessions,
     set_tray_status,
+};
+use vnc::{
+    vnc_cancel_auth, vnc_close_bridge, vnc_list_bridges, vnc_open_bridge, vnc_submit_credentials,
+    VncState,
 };
 
 /// Raise the open-file-descriptor soft limit on Unix. The macOS default is only
@@ -151,7 +163,35 @@ fn acknowledge_display_recovery_event(generation: u64) {
     display_recovery::acknowledge_recovery_event(generation);
 }
 
+fn app_context() -> tauri::Context<tauri::Wry> {
+    tauri::generate_context!()
+}
+
 fn main() {
+    // Let packaging verify the exact version shown in the UI without
+    // starting the shell, opening the user's profile or creating a window.
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--version")) {
+        let context = app_context();
+        let package = context.package_info();
+        if package.version.to_string() != env!("CARGO_PKG_VERSION") {
+            eprintln!("Desktop and Rust package versions differ");
+            std::process::exit(1);
+        }
+        println!("{} {}", package.name, package.version);
+        return;
+    }
+
+    // Diagnostic mode never opens the app store, webviews, or real sessions.
+    #[cfg(all(target_os = "macos", debug_assertions))]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--check-native-media")) {
+        media::diagnostic();
+        return;
+    }
+    #[cfg(all(target_os = "macos", debug_assertions))]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--benchmark-native-canvas")) {
+        native_canvas::benchmark::run();
+        return;
+    }
     // Must run before anything opens file descriptors (PTYs, sockets, watchers).
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     raise_fd_limit();
@@ -180,7 +220,6 @@ fn main() {
         // Now fix_path_env can properly spawn the shell to extract full PATH.
         let _ = fix_path_env::fix();
     }
-    startup::init_startup_flags();
     let builder = tauri::Builder::default()
         .manage(AppState::default())
         .manage(FsWatcherState::default())
@@ -188,13 +227,22 @@ fn main() {
         .manage(ApiPendingRequests::default())
         .manage(ApiEventBus::default())
         .manage(AgentState::default())
-        .manage(OutputBuffers::default())
+        .manage(VncState::default())
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_drag::init())
-        .menu(|app| build_app_menu(app))
-        .on_menu_event(|app, event| handle_app_menu_event(app, event));
+        .menu(build_app_menu)
+        .on_menu_event(handle_app_menu_event);
 
+    #[cfg(target_os = "macos")]
+    let builder = builder.on_page_load(|webview, payload| {
+        if webview.label() == "main" && matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
+            files::picker::cancel_all();
+            media::reset();
+            model::reset();
+            native_canvas::shutdown(webview.app_handle());
+        }
+    });
     #[cfg(target_os = "macos")]
     let builder = builder.on_web_content_process_terminate(|webview| {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -202,7 +250,14 @@ fn main() {
                 // Stop serializing PTY output into a dead JavaScript event queue.
                 // Output remains available in bounded per-session replay buffers.
                 pty::mark_renderer_unavailable();
+                files::picker::cancel_all();
+                media::reset();
+                model::reset();
+                native_canvas::shutdown(webview.app_handle());
                 cancel_active_ssh_downloads_for_renderer_restart();
+                if let Some(vnc_state) = webview.app_handle().try_state::<VncState>() {
+                    vnc::handle_main_web_content_terminated(&vnc_state);
+                }
                 // Browser child views belong to the dead renderer's ephemeral
                 // React state. Mark them terminal synchronously, then let the
                 // browser worker hide/close them outside this WebKit callback.
@@ -223,10 +278,10 @@ fn main() {
 
     builder
         .setup(|app| {
-            if let Err(e) = startup::clear_app_data_if_requested(&app.handle()) {
-                eprintln!("Failed to clear app data: {e}");
-            }
-            let tray = build_status_tray(&app.handle()).unwrap_or_else(|e| {
+            #[cfg(target_os = "macos")]
+            system_stats::prime_cpu();
+            app.manage(startup::Startup::initialize(app.handle()));
+            let tray = build_status_tray(app.handle()).unwrap_or_else(|e| {
                 eprintln!("Failed to create tray icon: {e}");
                 tray::StatusTrayState::disabled()
             });
@@ -245,8 +300,11 @@ fn main() {
             // active so idle sleep doesn't drop the connections and kill
             // remote processes (macOS).
             let pty_state = app.state::<AppState>().inner().clone();
+            let vnc_state = app.state::<VncState>().inner().clone();
             pty::prewarm_startup_caches(pty_state.clone());
-            power_assertion::start(app.handle().clone(), pty_state);
+            #[cfg(target_os = "macos")]
+            native_canvas::prewarm();
+            power_assertion::start(app.handle().clone(), pty_state, vnc_state);
 
             // Server control: create shutdown channels and read persisted settings
             let settings = server_control::load_settings();
@@ -278,12 +336,31 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            #[cfg(target_os = "macos")]
+            native_canvas::native_canvas,
+            #[cfg(target_os = "macos")]
+            native_canvas::native_canvas_motion,
+            #[cfg(target_os = "macos")]
+            native_canvas::native_canvas_pixels,
+            #[cfg(target_os = "macos")]
+            native_canvas::native_canvas_stream,
+            workspace::workspace_metrics,
+            pty::schedule_workspace,
+            pty::check_workspace_sessions,
+            #[cfg(target_os = "macos")]
+            pty::monitor_session,
+            #[cfg(target_os = "macos")]
+            native_canvas::terminal::search_terminal_history,
             create_session,
             renderer_listener_ticket,
             renderer_listener_ready,
+            pty::adopt_pty_sessions,
+            pty::output::read_pty_output,
+            pty::output::release_unclaimed_pty_output,
             renderer_listener_unavailable,
             detect_shells,
             write_to_session,
+            pty::write_pty_bytes,
             resize_session,
             close_session,
             temporary_foreground_job,
@@ -300,14 +377,28 @@ fn main() {
             load_persisted_state,
             load_persisted_state_meta,
             save_persisted_state,
+            persist::save_workspace_selection,
+            quit::finish_quit_check,
             validate_directory,
             list_directories,
             list_fs_entries,
+            directory::refresh_fs_entries,
             files::open_local_folder,
             search_fs_entries,
+            files::picker::scan_workspace_files,
+            files::picker::cancel_workspace_scan,
             read_text_file,
             probe_file,
             read_file_range,
+            media::open_media,
+            media::release_media,
+            media::attach_media,
+            media::media_control,
+            media::media_layout,
+            media::media_frame,
+            model::open_model,
+            model::sample_model_pose,
+            model::release_model,
             write_text_file,
             rename_fs_entry,
             delete_fs_entry,
@@ -382,9 +473,14 @@ fn main() {
             browser::browser_action,
             browser::browser_capture_screenshot,
             browser::open_screen_recording_settings,
-            browser::browser_close
+            browser::browser_close,
+            vnc_open_bridge,
+            vnc_submit_credentials,
+            vnc_cancel_auth,
+            vnc_close_bridge,
+            vnc_list_bridges
         ])
-        .build(tauri::generate_context!())
+        .build(app_context())
         .expect("error while building tauri application")
         .run(|app, event| {
             match event {
@@ -393,6 +489,8 @@ fn main() {
                     // tear down warm SSH ControlMasters and temp downloads, and
                     // kill PTY/agent children before exit — destructors won't run
                     // for managed state.
+                    files::picker::cancel_all();
+                    media::reset();
                     shutdown_ssh_transfers();
                     {
                         use tauri::Manager;
@@ -403,6 +501,9 @@ fn main() {
                         shutdown_all_watchers(&app.state::<FsWatcherState>());
                         shutdown_all_ssh_watchers(&app.state::<SshFsWatcherState>());
                         browser::close_all_browsers(app);
+                        if let Some(vnc_state) = app.try_state::<VncState>() {
+                            vnc::shutdown_all(&vnc_state);
+                        }
                         agent::shutdown_all(&app.state::<agent::AgentState>());
                         pty::shutdown_flush_all(&app.state::<pty::AppState>());
                     }

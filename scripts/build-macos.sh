@@ -25,4 +25,7 @@ remap_build_path "$root" /src/agents-ui
 # The separate agsh checkout has its own path remapping and build cache.
 export AGENTS_UI_ORIGINAL_ENCODED_FLAGS="${CARGO_ENCODED_RUSTFLAGS:-}"
 export CARGO_ENCODED_RUSTFLAGS="$flags"
-exec npm run tauri build -- "$@"
+# Keep the normal shell sync and type check. Stage only desktop assets and
+# avoid passing dotenv files to the frontend compiler during packaging.
+frontend='{"build":{"beforeBuildCommand":"bash scripts/sync-agsh.sh build && node_modules/.bin/tsc --noEmit && node scripts/build-frontend.mjs"}}'
+exec npm run tauri build -- --config "$frontend" "$@"

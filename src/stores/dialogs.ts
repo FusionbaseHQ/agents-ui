@@ -5,14 +5,15 @@
 // always current — no ref mirroring needed).
 import { useSyncExternalStore } from "react";
 
-export type DialogId = "shortcuts" | "settings" | "newSessionFlow";
+export type DialogId = "performance" | "shortcuts" | "settings" | "newSessionFlow";
 
 /** Escape-cascade priority: first open dialog in this order closes first. */
-const CASCADE_ORDER: DialogId[] = ["shortcuts", "settings", "newSessionFlow"];
+const CASCADE_ORDER: DialogId[] = ["performance", "shortcuts", "settings", "newSessionFlow"];
 
 type DialogsState = Readonly<Record<DialogId, boolean>>;
 
 let state: DialogsState = {
+  performance: false,
   shortcuts: false,
   settings: false,
   newSessionFlow: false,

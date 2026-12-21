@@ -183,9 +183,7 @@ fn matches_glob(pattern: &str, text: &str) -> bool {
                 }
             }
             GlobToken::Any => {
-                for ti in 1..=n {
-                    curr[ti] = prev[ti - 1];
-                }
+                curr[1..].copy_from_slice(&prev[..n]);
             }
             GlobToken::Literal(c) => {
                 for ti in 1..=n {
@@ -334,7 +332,7 @@ fn collect_from_config(
                 continue;
             }
             let alias = pat.trim().to_string();
-            let entry = out.entry(alias).or_insert_with(HostOptions::default);
+            let entry = out.entry(alias).or_default();
             merge_first_wins(entry, options);
         }
     };

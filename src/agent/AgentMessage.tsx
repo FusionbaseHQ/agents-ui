@@ -1,11 +1,13 @@
 import React, { useState } from "react";
 import type { AgentMessage as AgentMessageType, AgentToolCall } from "./agentTypes";
 import { AgentMarkdown } from "./AgentMarkdown";
+import type { Highlighted } from "./codeTokens";
 import { McpToolCard, isAgentsUiTool } from "./McpToolCard";
 import { NativeToolCard, isNativeTool } from "./NativeToolCard";
 
 type Props = {
   message: AgentMessageType;
+  highlight?: Highlighted;
 };
 
 class MessageErrorBoundary extends React.Component<
@@ -37,7 +39,7 @@ class MessageErrorBoundary extends React.Component<
 
 const TOOL_RESULT_TRUNCATE = 500;
 
-function ThinkingBlock({ text }: { text: string }) {
+const ThinkingBlock = React.memo(function ThinkingBlock({ text }: { text: string }) {
   const [expanded, setExpanded] = useState(false);
 
   // Show first ~120 chars as preview
@@ -61,7 +63,7 @@ function ThinkingBlock({ text }: { text: string }) {
       )}
     </div>
   );
-}
+});
 
 function ToolResultText({ text }: { text: string }) {
   const [showFull, setShowFull] = useState(false);
@@ -86,7 +88,7 @@ function ToolResultText({ text }: { text: string }) {
   );
 }
 
-function ToolCallCard({ tc }: { tc: AgentToolCall }) {
+const ToolCallCard = React.memo(function ToolCallCard({ tc }: { tc: AgentToolCall }) {
   const [expanded, setExpanded] = useState(false);
 
   const statusLabel =
@@ -122,9 +124,24 @@ function ToolCallCard({ tc }: { tc: AgentToolCall }) {
       )}
     </div>
   );
-}
+});
 
-function AgentMessageInner({ message }: Props) {
+// Streaming text replaces the message but keeps its immutable tool list.
+// Reconcile the cards only when a tool changes.
+const ToolCalls = React.memo(function ToolCalls({ calls }: { calls: AgentToolCall[] }) {
+  return (
+    <>{calls.map((tc) => {
+      const name = tc.name || "";
+      return isAgentsUiTool(name)
+        ? <McpToolCard key={tc.id} tc={tc} />
+        : isNativeTool(name)
+          ? <NativeToolCard key={tc.id} tc={tc} />
+          : <ToolCallCard key={tc.id} tc={tc} />;
+    })}</>
+  );
+});
+
+function AgentMessageInner({ message, highlight }: Props) {
   if (message.role === "system") {
     return (
       <div className="agentMessage agentMessage-system">
@@ -145,26 +162,19 @@ function AgentMessageInner({ message }: Props) {
   return (
     <div className="agentMessage agentMessage-assistant">
       {message.thinking && <ThinkingBlock text={message.thinking} />}
-      {message.content && <AgentMarkdown content={message.content} />}
-      {message.toolCalls?.map((tc) => {
-        const name = tc.name || "";
-        return isAgentsUiTool(name)
-          ? <McpToolCard key={tc.id} tc={tc} />
-          : isNativeTool(name)
-            ? <NativeToolCard key={tc.id} tc={tc} />
-            : <ToolCallCard key={tc.id} tc={tc} />;
-      })}
+      {message.content && <AgentMarkdown content={message.content} highlight={highlight} />}
+      {message.toolCalls && <ToolCalls calls={message.toolCalls} />}
     </div>
   );
 }
 
-export const AgentMessageView = React.memo(function AgentMessageView({ message }: Props) {
+export const AgentMessageView = React.memo(function AgentMessageView({ message, highlight }: Props) {
   return (
     <MessageErrorBoundary
       fallback={message.content || "[Message render error]"}
       resetKey={message}
     >
-      <AgentMessageInner message={message} />
+      <AgentMessageInner message={message} highlight={highlight} />
     </MessageErrorBoundary>
   );
 });

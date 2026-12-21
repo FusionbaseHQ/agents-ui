@@ -1,6 +1,6 @@
 [package]
 name = "agents-ui"
-version = "0.13.0"
+version = "0.14.0"
 description = "Agents UI desktop app"
 authors = ["you"]
 edition = "2021"
@@ -23,15 +23,25 @@ tauri-plugin-drag = "2.1.0"
 notify = "7"
 tokio = { version = "1", features = ["full"] }
 axum = "0.7"
+rustls-pki-types = "1"
+webpki-roots = "1"
+num-bigint = "0.4"
+aes = "0.8"
+sha2 = "0.10"
 objc2 = "0.6.4"
 block2 = "0.6.2"
 objc2-foundation = { version = "0.3.2", features = ["NSArray", "NSData", "NSDictionary", "NSError", "NSString", "std"], default-features = false }
 objc2-app-kit = { version = "0.3.2", features = ["NSBitmapImageRep", "NSImage", "NSImageRep"], default-features = false }
 objc2-web-kit = { version = "0.3.2", features = ["WKWebView", "WKSnapshotConfiguration", "block2", "objc2-app-kit"], default-features = false }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 fix-path-env = { git = "https://github.com/tauri-apps/fix-path-env-rs" }
 libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+alacritty_terminal = { version = "=0.26.0", default-features = false }
 
 [features]
 custom-protocol = ["tauri/custom-protocol"]

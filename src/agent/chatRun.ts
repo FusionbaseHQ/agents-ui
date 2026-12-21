@@ -1,4 +1,4 @@
-import { AgentStreamParser, sessionIdFromUpdates, StreamingMessageBuilder, type ParsedUpdate } from "./agentStreamParser";
+import { AgentStreamParser, sessionIdFromUpdates, StreamingMessageBuilder, type AgentRecord, type ParsedUpdate } from "./agentStreamParser";
 import type { AgentConversation, AgentMessage } from "./agentTypes";
 
 export function updateConversation(list: AgentConversation[], conversation: AgentConversation) {
@@ -56,7 +56,7 @@ export class ChatRun {
     }
   }
 
-  addOutput(line: string) {
+  addOutput(line: AgentRecord) {
     if (this.finished) return;
     const update = this.parser.parseLine(line);
     if (!update) return;

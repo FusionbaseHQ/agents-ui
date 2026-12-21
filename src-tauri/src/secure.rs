@@ -50,6 +50,7 @@ impl Drop for ZeroizingKey {
 pub enum SecretContext {
     State,
     Recording,
+    VncCredential,
 }
 
 impl SecretContext {
@@ -57,6 +58,7 @@ impl SecretContext {
         match self {
             SecretContext::State => b"agents-ui/state/v1",
             SecretContext::Recording => b"agents-ui/recording/v1",
+            SecretContext::VncCredential => b"agents-ui/vnc-credential/v1",
         }
     }
 }

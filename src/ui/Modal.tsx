@@ -3,6 +3,7 @@ import React, { useEffect, useId, useRef } from "react";
 type ModalProps = {
   /** Uppercase header rendered as .modalTitle; omit for headerless dialogs. */
   title?: React.ReactNode;
+  ariaLabel?: string;
   onClose: () => void;
   /** Render above other modals (.modalBackdropTop, z-index 650). */
   top?: boolean;
@@ -21,8 +22,9 @@ type ModalProps = {
  * so keyboard users land inside the dialog.
  */
 export function Modal(props: ModalProps) {
-  const { title, onClose, top, className, actions, children } = props;
+  const { title, ariaLabel, onClose, top, className, actions, children } = props;
   const panelRef = useRef<HTMLDivElement>(null);
+  const pressedBackdrop = useRef(false);
   const titleId = useId();
 
   useEffect(() => {
@@ -43,6 +45,7 @@ export function Modal(props: ModalProps) {
   }, []);
 
   const onKeyDown = (e: React.KeyboardEvent) => {
+    if (e.nativeEvent.isComposing || e.defaultPrevented) return;
     if (e.key === "Escape") {
       e.preventDefault();
       e.stopPropagation();
@@ -55,10 +58,13 @@ export function Modal(props: ModalProps) {
       if (!panel) return;
       const focusables = Array.from(
         panel.querySelectorAll<HTMLElement>(
-          'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])',
+          'button, [href], input, select, textarea, summary, [tabindex]',
         ),
-      ).filter((el) => !el.hasAttribute("disabled") && el.offsetParent !== null);
-      if (focusables.length === 0) return;
+      ).filter((el) => !el.matches(":disabled") && el.tabIndex >= 0 && el.getClientRects().length > 0);
+      if (focusables.length === 0) {
+        e.preventDefault();
+        return;
+      }
       const first = focusables[0];
       const last = focusables[focusables.length - 1];
       const current = document.activeElement;
@@ -73,11 +79,18 @@ export function Modal(props: ModalProps) {
   };
 
   return (
-    <div className={`modalBackdrop${top ? " modalBackdropTop" : ""}`} onClick={onClose}>
+    <div className={`modalBackdrop${top ? " modalBackdropTop" : ""}`}
+      onPointerDown={(event) => { pressedBackdrop.current = event.target === event.currentTarget; }}
+      onClick={(event) => {
+        // Releasing a selection or drag outside the form must not close it.
+        if (event.target === event.currentTarget && (pressedBackdrop.current || !event.detail)) onClose();
+        pressedBackdrop.current = false;
+      }}>
       <div
         className={`modal${className ? ` ${className}` : ""}`}
         role="dialog"
         aria-modal="true"
+        aria-label={ariaLabel}
         aria-labelledby={title !== undefined ? titleId : undefined}
         tabIndex={-1}
         ref={panelRef}

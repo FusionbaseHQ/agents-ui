@@ -369,12 +369,50 @@ fn ensure_native_view_operations_allowed() -> Result<(), String> {
     }
 }
 
-fn child_bounds(app: &AppHandle, input: BrowserLayoutBounds) -> Result<Rect, String> {
+// Keep in sync with PageTransform in native_canvas/host.m. All the
+// coordinates here are logical points, relative to the main webview.
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct PageTransform {
+    left: f64,
+    top: f64,
+    sx: f64,
+    sy: f64,
+}
+
+impl PageTransform {
+    const IDENTITY: Self = Self {
+        left: 0.,
+        top: 0.,
+        sx: 1.,
+        sy: 1.,
+    };
+
+    fn project(self, input: BrowserLayoutBounds) -> Result<BrowserLayoutBounds, String> {
+        BrowserLayoutBounds::validated(
+            self.left + input.x * self.sx,
+            self.top + (input.y + input.y_offset) * self.sy,
+            input.width * self.sx,
+            input.height * self.sy,
+            0.,
+        )
+    }
+}
+
+fn child_bounds(
+    app: &AppHandle,
+    input: BrowserLayoutBounds,
+    viewport: Option<[f64; 2]>,
+) -> Result<Rect, String> {
     ensure_native_view_operations_allowed()?;
-    let (origin_x, origin_y, scale) = main_webview_geometry(app)?;
+    if viewport.is_some_and(|size| size.iter().any(|v| !(1.0..=32768.).contains(v))) {
+        return Err("invalid main webview viewport".to_string());
+    }
+    let (origin_x, origin_y, scale, transform) = main_webview_geometry(app, viewport)?;
+    let input = transform.project(input)?;
 
     let x = origin_x + input.x * scale;
-    let y = origin_y + (input.y + input.y_offset) * scale;
+    let y = origin_y + input.y * scale;
     let within_position_range =
         |value: f64| value.is_finite() && value >= i32::MIN as f64 && value <= i32::MAX as f64;
     if !within_position_range(x) || !within_position_range(y) {
@@ -390,7 +428,10 @@ fn child_bounds(app: &AppHandle, input: BrowserLayoutBounds) -> Result<Rect, Str
 const NATIVE_BOUNDS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 #[cfg(target_os = "macos")]
-fn main_webview_geometry(app: &AppHandle) -> Result<(f64, f64, f64), String> {
+fn main_webview_geometry(
+    app: &AppHandle,
+    viewport: Option<[f64; 2]>,
+) -> Result<(f64, f64, f64, PageTransform), String> {
     use objc2_web_kit::WKWebView;
     use std::{
         panic::AssertUnwindSafe,
@@ -465,7 +506,21 @@ fn main_webview_geometry(app: &AppHandle) -> Result<(f64, f64, f64), String> {
                 if !native_callback_allowed.load(Ordering::Acquire) {
                     return Err("main webview geometry callback was cancelled".to_string());
                 }
-                Ok((x.round(), y.round(), scale))
+                let transform = if let Some([width, height]) = viewport {
+                    extern "C" {
+                        fn ac_page_transform(
+                            view: *mut std::ffi::c_void,
+                            width: f64,
+                            height: f64,
+                        ) -> PageTransform;
+                    }
+                    // SAFETY: this is the same borrowed main-thread view as
+                    // above. The helper reads geometry without retaining it.
+                    unsafe { ac_page_transform(inner, width, height) }
+                } else {
+                    PageTransform::IDENTITY
+                };
+                Ok((x, y, scale, transform))
             }))
             .map_err(|_| {
                 retryable_native_error("Objective-C exception while reading main WKWebView frame")
@@ -500,7 +555,10 @@ fn main_webview_geometry(app: &AppHandle) -> Result<(f64, f64, f64), String> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn main_webview_geometry(app: &AppHandle) -> Result<(f64, f64, f64), String> {
+fn main_webview_geometry(
+    app: &AppHandle,
+    _viewport: Option<[f64; 2]>,
+) -> Result<(f64, f64, f64, PageTransform), String> {
     let window = app
         .get_window("main")
         .ok_or_else(|| retryable_native_error("main window is not registered"))?;
@@ -519,7 +577,12 @@ fn main_webview_geometry(app: &AppHandle) -> Result<(f64, f64, f64), String> {
         .map_err(|error| {
             retryable_native_error(format!("main webview position is unavailable: {error}"))
         })?;
-    Ok((origin.x as f64, origin.y as f64, scale))
+    Ok((
+        origin.x as f64,
+        origin.y as f64,
+        scale,
+        PageTransform::IDENTITY,
+    ))
 }
 
 fn set_child_bounds_acknowledged(
@@ -799,10 +862,22 @@ pub async fn browser_open(
     width: f64,
     height: f64,
     y_offset: Option<f64>,
+    viewport: Option<[f64; 2]>,
     operation_id: u64,
 ) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
-        browser_open_sync(app, label, url, x, y, width, height, y_offset, operation_id)
+        browser_open_sync(
+            app,
+            label,
+            url,
+            x,
+            y,
+            width,
+            height,
+            y_offset,
+            viewport,
+            operation_id,
+        )
     })
     .await
     .map_err(|e| format!("browser_open task failed: {e}"))?
@@ -818,6 +893,7 @@ fn browser_open_sync(
     width: f64,
     height: f64,
     y_offset: Option<f64>,
+    viewport: Option<[f64; 2]>,
     operation_id: u64,
 ) -> Result<(), String> {
     let operation_state = browser_operation_state(&label);
@@ -843,7 +919,7 @@ fn browser_open_sync(
         return Err("main renderer is restarting; browser creation was cancelled".to_string());
     }
     let layout = BrowserLayoutBounds::validated(x, y, width, height, y_offset.unwrap_or(0.0))?;
-    let bounds = child_bounds(&app, layout)?;
+    let bounds = child_bounds(&app, layout, viewport)?;
     // Serialize the final registry check and child insertion with hide/close and
     // bounds operations. A newer intent can supersede this Open while geometry
     // is being calculated, so revalidate only after owning the creation gate.
@@ -903,11 +979,7 @@ fn browser_open_sync(
     // by the new WKWebView during add/load must remain pending.
     clear_content_recovery(&label);
     let webview = window
-        .add_child(
-            builder,
-            bounds.position,
-            LogicalSize::new(layout.width, layout.height),
-        )
+        .add_child(builder, bounds.position, bounds.size)
         .map_err(|e| format!("failed to create browser webview: {e}"))?;
     #[cfg(target_os = "macos")]
     if let Err(hide_error) = set_child_visibility_acknowledged(
@@ -971,10 +1043,21 @@ pub async fn browser_set_bounds(
     width: f64,
     height: f64,
     y_offset: Option<f64>,
+    viewport: Option<[f64; 2]>,
     operation_id: u64,
 ) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
-        browser_set_bounds_sync(app, label, x, y, width, height, y_offset, operation_id)
+        browser_set_bounds_sync(
+            app,
+            label,
+            x,
+            y,
+            width,
+            height,
+            y_offset,
+            viewport,
+            operation_id,
+        )
     })
     .await
     .map_err(|e| format!("browser_set_bounds task failed: {e}"))?
@@ -989,6 +1072,7 @@ fn browser_set_bounds_sync(
     width: f64,
     height: f64,
     y_offset: Option<f64>,
+    viewport: Option<[f64; 2]>,
     operation_id: u64,
 ) -> Result<(), String> {
     let operation_state = browser_operation_state(&label);
@@ -1007,7 +1091,7 @@ fn browser_set_bounds_sync(
         )?;
     }
     let layout = BrowserLayoutBounds::validated(x, y, width, height, y_offset.unwrap_or(0.0))?;
-    let bounds = child_bounds(&app, layout)?;
+    let bounds = child_bounds(&app, layout, viewport)?;
     let creation_guard = creation_reservation
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -2313,5 +2397,29 @@ mod tests {
         assert_eq!(bounds.x, -500.5);
         assert_eq!(bounds.y, -20.25);
         assert_eq!(bounds.y_offset, 0.0);
+    }
+
+    #[test]
+    fn browser_uses_the_same_css_origin_and_page_zoom_as_terminal_layers() {
+        let viewport = BrowserLayoutBounds::validated(220., 76., 640., 420., 0.).unwrap();
+        assert_eq!(
+            super::PageTransform::IDENTITY.project(viewport),
+            Ok(viewport)
+        );
+        let page = super::PageTransform {
+            left: 3.,
+            top: 32.,
+            sx: 1.25,
+            sy: 1.25,
+        };
+        let projected = page.project(viewport).unwrap();
+        assert_eq!((projected.x, projected.y), (278., 127.));
+        assert_eq!((projected.width, projected.height), (800., 525.));
+        let legacy = BrowserLayoutBounds {
+            y: 38.,
+            y_offset: 38.,
+            ..viewport
+        };
+        assert_eq!(page.project(legacy), Ok(projected));
     }
 }

@@ -3,11 +3,119 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import ts from "typescript";
+import { copyDesktopAssets, desktopAssets } from "./build-frontend.mjs";
+import { reviewMetadata } from "./audit-release-history.mjs";
+import { containsBuildPath } from "./check-macos-paths.mjs";
+
+test("packaged app scan catches absolute frontend overrides and limits exceptions to upstream tools", () => {
+  const check = (path, tool = "agents-ui") => containsBuildPath(Buffer.from("asset\0" + path + "\0"), tool);
+  assert.equal(check("target/desktop-assets"), false);
+  assert.equal(check("/src/agents-ui/src/main.rs"), false);
+  assert.equal(check("/private/tmp/example build/frontend"), true);
+  assert.equal(check("/tmp/example build/frontend"), true);
+  assert.equal(check("/var/folders/fixture/build"), true);
+  assert.equal(check("/Volumes/Test/build"), true);
+  assert.equal(check("/Users/runner/work/checkout"), true);
+  assert.equal(check("/Users/runner/work/checkout", "nu"), false);
+  assert.equal(check("/Users/example/project", "zellij"), true);
+});
+
+test("release history distinguishes author and committer and reports categories without copying private data", () => {
+  const identity = { name: "Example Team", email: "example@users.noreply.github.com" };
+  const metadata = { author: identity, committer: identity, message: "Release", paths: ["src/example.rs"] };
+  const home = "/sandbox/example-account";
+  assert.deepEqual(reviewMetadata(metadata, home), []);
+  const personal = { name: "Example", email: "reviewer@example.org" };
+  for (const role of ["author", "committer"]) {
+    assert.deepEqual(reviewMetadata({ ...metadata, [role]: personal }, home), [role + " contact"]);
+  }
+  const flagged = reviewMetadata({
+    ...metadata, message: "Built at " + home + "/project by " + personal.email,
+    paths: ["src/example.rs", "scratch/test.p12", "demo/.env.local"],
+  }, home);
+  assert.deepEqual(flagged, ["local account", "local path", "contact in text", "sensitive filename"]);
+});
+
+test("release and upload find the same single disk image in a target-specific build directory", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "agents bundles "));
+  t.after(() => rmSync(root, { force: true, recursive: true }));
+  const helper = new URL("./macos-bundle.sh", import.meta.url);
+  const select = (cpu = "", targetDir = "") => spawnSync("/bin/bash", [
+    "-euc", 'source "$1"; macos_bundle_paths "$2"; select_macos_dmg 0.14.0; printf "%s" "$DMG"',
+    "release-check", decodeURIComponent(helper.pathname), root,
+  ], {
+    encoding: "utf8",
+    env: { AGENTS_UI_MACOS_TARGET: cpu, CARGO_TARGET_DIR: targetDir },
+  });
+  const stage = (folder, arch, version = "0.14.0") => {
+    const dir = join(root, folder, "release", "bundle", "dmg");
+    mkdirSync(dir, { recursive: true });
+    const image = join(dir, `Agents UI_${version}_${arch}.dmg`);
+    writeFileSync(image, "test");
+    return image;
+  };
+  stage("src-tauri/target", "x64", "0.13.0");
+  assert.notEqual(select().status, 0);
+  const arm = stage("src-tauri/target", "aarch64");
+  assert.equal(select().stdout, arm);
+  stage("src-tauri/target", "x64");
+  assert.notEqual(select().status, 0, "ambiguous output");
+  const target = "x86_64-apple-darwin";
+  const folder = join("ci output", target);
+  const intel = stage(folder, "x64");
+  assert.equal(select(target, "ci output").stdout, intel);
+  assert.equal(select(target, join(root, "ci output")).stdout, intel);
+  rmSync(intel);
+  symlinkSync(arm, intel);
+  assert.notEqual(select(target, "ci output").status, 0, "linked DMG");
+  rmSync(intel);
+  stage(folder, "aarch64");
+  assert.notEqual(select(target, "ci output").status, 0, "wrong CPU");
+  assert.notEqual(select("../other", "ci output").status, 0);
+});
+
+test("the desktop bundle omits Finder metadata, links and stale generated assets", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "agents-assets-"));
+  t.after(() => rmSync(root, { force: true, recursive: true }));
+  const target = join(root, "output");
+  const files = {
+    "public/agent-icons": "private-screenshot.png",
+    "public/tab-icons": "scratch.png",
+    "public/fonts": "personal.woff2",
+    "node_modules/pdfjs-dist/cmaps": "78-EUC-H.bcmap",
+    "node_modules/pdfjs-dist/iccs": "Color.icc",
+    "node_modules/pdfjs-dist/standard_fonts": "Regular.ttf",
+    "node_modules/pdfjs-dist/wasm": "openjpeg.wasm",
+  };
+  for (const [dir, name] of Object.entries(files)) {
+    mkdirSync(join(root, dir), { recursive: true });
+    writeFileSync(join(root, dir, name), "current");
+    writeFileSync(join(root, dir, ".DS_Store"), "metadata");
+    writeFileSync(join(root, dir, "unrelated.txt"), "scratch");
+  }
+  for (const [folder, names] of Object.entries(desktopAssets)) {
+    for (const name of names) writeFileSync(join(root, "public", folder, name), "bundled");
+  }
+  writeFileSync(join(root, "node_modules/pdfjs-dist/wasm/LICENSE_OPENJPEG"), "license");
+  symlinkSync("scratch.png", join(root, "public/tab-icons/linked.png"));
+  mkdirSync(join(root, "public/pdfjs/wasm"), { recursive: true });
+  writeFileSync(join(root, "public/pdfjs/wasm/openjpeg.wasm"), "stale");
+  copyDesktopAssets(target, root);
+  for (const [folder, names] of Object.entries(desktopAssets)) {
+    assert.deepEqual(readdirSync(join(target, folder)).sort(), [...names].sort());
+  }
+  assert.deepEqual(readdirSync(join(target, "pdfjs/wasm")).sort(), ["LICENSE_OPENJPEG", "openjpeg.wasm"]);
+  assert.equal(readFileSync(join(target, "pdfjs/wasm/openjpeg.wasm"), "utf8"), "current");
+  const replaced = join(root, "public/tab-icons/terminal.png");
+  rmSync(replaced);
+  symlinkSync("scratch.png", replaced);
+  assert.throws(() => copyDesktopAssets(target, root), /regular desktop asset/);
+});
 
 function load(name, imports = {}, globals = {}) {
   const file = new URL("../src/" + name + ".ts", import.meta.url);
@@ -24,6 +132,114 @@ function load(name, imports = {}, globals = {}) {
   );
   return result;
 }
+
+test("clearing a profile covers dynamic canvas and history caches and reports a partial failure", () => {
+  const keys = new Set(["agents-ui-vnc-history-v1", "agents-ui-project-canvas-v1-123", "agents_ui_legacy", "unrelated"]);
+  const cache = {
+    get length() { return keys.size; },
+    key(i) { return [...keys][i]; },
+    removeItem(key) { keys.delete(key); },
+  };
+  const { clearAllAgentsUiLocalStorage } = load("utils/appStorage", {}, { localStorage: cache });
+  assert.equal(clearAllAgentsUiLocalStorage(), true);
+  assert.deepEqual([...keys], ["unrelated"]);
+  keys.add("agents-ui-projects");
+  cache.removeItem = () => { throw Error("unavailable"); };
+  assert.equal(clearAllAgentsUiLocalStorage(), false);
+});
+
+test("connection history survives invalid cache data and excludes unknown fields", () => {
+  const target = { host: "test.local", port: 5900, connectedAt: 1, tls: true, sshTarget: "tunnel" };
+  const bad = [null, 1, {}, { ...target, port: -1 }, { ...target, sshTarget: 1 }, { ...target, tls: "false" }];
+  const records = {
+    invalid: "{",
+    wrong: "{}",
+    vnc: JSON.stringify([...bad, { ...target, password: "discard" }]),
+    ssh: JSON.stringify([...bad, ...Array.from({ length: 14 }, (_, i) =>
+      ({ host: "test", connectedAt: i, command: "ssh test", persistent: true }))]),
+  };
+  const { readSshHistory, readVncHistory } = load("utils/connectionHistory", {}, {
+    localStorage: { getItem(key) { if (key === "unavailable") throw Error(); return records[key]; } },
+  });
+  for (const key of ["invalid", "wrong", "unavailable", "missing"]) {
+    assert.deepEqual(readSshHistory(key), []);
+    assert.deepEqual(readVncHistory(key), []);
+  }
+  assert.deepEqual(JSON.parse(JSON.stringify(readVncHistory("vnc"))), [target]);
+  assert.equal(readSshHistory("ssh").length, 10);
+  assert.equal(readSshHistory("ssh")[0].persistent, true);
+});
+
+function updateStore(fetch, info = { version: "0.14.0" }, globals = {}) {
+  return load("stores/updates", {
+    react: { useSyncExternalStore: (_, snapshot) => snapshot() },
+    "@tauri-apps/api/core": { invoke: async () => info },
+  }, { fetch, ...globals });
+}
+
+test("the Updates dialog, manual download and network check share one validated source", async () => {
+  const requests = [];
+  const store = updateStore(async url => {
+    requests.push(url);
+    return { ok: true, json: async () => ({ tag_name: "v0.14.1", html_url: "https://example.com/ignored" }) };
+  }, { version: "0.14.0", homepage: "org/fork.git" });
+  const result = await store.checkForUpdatesSilently();
+  assert.equal(result.releaseUrl, "https://github.com/org/fork/releases/latest");
+  assert.deepEqual(requests, ["https://api.github.com/repos/org/fork/releases/latest"]);
+  assert.equal(store.updateSource("https://github.com/org/fork.git/").label, "org/fork");
+  for (const invalid of ["owner/..", "https://github.com.evil.example/o/r", "https://github.com/a/%2F", null]) {
+    assert.equal(store.updateSource(invalid).label, "FusionbaseHQ/agents-ui");
+  }
+});
+
+test("public releases compare complete versions without false internal or malformed upgrades", async () => {
+  for (const [version, tag, status, flags] of [
+    ["0.14.0", "v0.14.0", "upToDate"],
+    ["0.14.0", "v0.13.99", "upToDate"],
+    ["0.14.0", "0.14.0+build.9", "upToDate"],
+    ["0.9.9", "v0.14.0", "updateAvailable"],
+    ["0.14.0-rc.2", "v0.14.0", "updateAvailable"],
+    ["0.14.0", "v0.15.0-build.3", "error"],
+    ["0.14.0", "unrelated-1.0", "error"],
+    ["0.14.0", "v0.15.0", "error", { draft: true }],
+    ["0.14.0", "v0.15.0", "error", { prerelease: true }],
+    ["0.14.0", null, "error"],
+  ]) {
+    const store = updateStore(async () => ({ ok: true, json: async () => ({ tag_name: tag, ...flags }) }), { version });
+    assert.equal((await store.checkForUpdatesSilently()).status, status, String(tag));
+  }
+});
+
+test("startup and manual checks share one request and a silent failure preserves an available update", async () => {
+  let requests = 0;
+  const store = updateStore(async () => ++requests === 1
+    ? { ok: true, json: async () => ({ tag_name: "v0.14.2" }) } : { ok: false, status: 429 });
+  const silent = store.checkForUpdatesSilently();
+  const manual = store.checkForUpdates();
+  assert.equal(store.useUpdatesStore().updateCheckState.status, "checking");
+  await Promise.all([manual, silent]);
+  assert.equal(requests, 1);
+  assert.equal((await store.checkForUpdatesSilently()).status, "error");
+  assert.equal(store.useUpdatesStore().updateCheckState.status, "updateAvailable");
+  await store.checkForUpdates();
+  assert.match(store.useUpdatesStore().updateCheckState.message, /429/);
+});
+
+test("a stalled manual check times out, clears its timer and allows a retry", async () => {
+  let timeout, cleared = 0;
+  const store = updateStore(async (_, { signal }) => {
+    if (cleared) return { ok: true, json: async () => ({ tag_name: "v0.14.0" }) };
+    return new Promise((_, reject) => {
+      signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+      timeout();
+    });
+  }, undefined, { setTimeout(fn) { timeout = fn; }, clearTimeout() { cleared++; } });
+  await store.checkForUpdates();
+  assert.match(store.useUpdatesStore().updateCheckState.message, /timed out/);
+  assert.equal(cleared, 1);
+  await store.checkForUpdates();
+  assert.equal(store.useUpdatesStore().updateCheckState.status, "upToDate");
+});
 
 test("Codex keeps the selected GPT-6.3 Atra slug across chat settings and resume", () => {
   const { CODEX_MODELS, codexModel } = load("agent/codexModels");
@@ -92,7 +308,7 @@ test("stopping chat drains its own frame and isolates late output from the next 
   assert.equal(reported.messages.length, failed.messages.length + 1);
 });
 
-test("visible terminals go first and busy background tabs share a bounded frame", () => {
+test("visible terminals go first and busy background tabs share a bounded parser slice", () => {
   const { TerminalOutputQueue } = load("utils/terminalOutput");
   const q = new TerminalOutputQueue();
   const output = new Map();
@@ -108,22 +324,23 @@ test("visible terminals go first and busy background tabs share a bounded frame"
   q.push("6", "after switch");
   q.delete("7");
   q.flush("6", null, write);
-  assert.equal(output.get("6"), flood + "after switch");
+  assert.equal(output.get("6").length, 16 * 1024 + 128 * 1024, "bound the switch frame");
   for (let n = 0; n < 64 && q.size; n++) q.flush(null, null, write);
   assert.equal(q.size, 0);
   assert.equal(output.get("7").length, 16 * 1024);
+  assert.equal(output.get("6"), flood + "after switch");
   assert.equal(output.get("15"), flood);
 });
 
-test("large background writes keep Unicode intact and bound the oldest scrollback", () => {
+test("large background writes keep Unicode intact and preserve the beginning of a burst", () => {
   const { TerminalOutputQueue, writeTerminalText } = load("utils/terminalOutput");
   const q = new TerminalOutputQueue();
-  const stream = "a".repeat(32767) + "🚀" + "b".repeat(70000);
+  const stream = "a".repeat(65535) + "🚀" + "b".repeat(70000);
   q.push("a", stream);
   const writes = [];
   for (let n = 0; n < 8 && q.size; n++) q.flush(null, null, (_, text) => writes.push(text));
   assert.equal(writes.join(""), stream);
-  assert.ok(writes.every((s) => s.length <= 32768 && !/[\uD800-\uDBFF]$/.test(s)));
+  assert.ok(writes.every((s) => s.length <= 65536 && !/[\uD800-\uDBFF]$/.test(s)));
   const replay = "a".repeat(65535) + "🚀" + stream.repeat(5);
   const parsed = [];
   writeTerminalText({ write: (text) => parsed.push(text) }, replay);
@@ -131,10 +348,12 @@ test("large background writes keep Unicode intact and bound the oldest scrollbac
   assert.ok(parsed.every((s) => s.length <= 65536 && !/[\uD800-\uDBFF]$/.test(s)));
   q.push("b", "🚀" + "a".repeat(4 * 1024 * 1024 - 1));
   q.push("b", "last");
-  q.flush("b", null, (_, text) => assert.equal(text, "a".repeat(4 * 1024 * 1024 - 4) + "last"));
+  const parts = [];
+  for (let n = 0; n < 64 && q.size; n++) q.flush("b", null, (_, text) => parts.push(text));
+  assert.equal(parts.join(""), "🚀" + "a".repeat(4 * 1024 * 1024 - 1) + "last");
 });
 
-test("a terminal that falls behind keeps its newest output instead of overrunning xterm", () => {
+test("a terminal that falls behind drains all output without overrunning xterm", () => {
   const { TerminalOutputQueue, isTerminalBehind, writeTerminalText } = load("utils/terminalOutput");
   const q = new TerminalOutputQueue();
   const parsed = [];
@@ -151,16 +370,26 @@ test("a terminal that falls behind keeps its newest output instead of overrunnin
   q.push("slow", "newest");
   q.push("fast", "other tab");
   flush();
-  assert.ok(waiting <= 6 * mib.length, "waiting text stays bounded: " + waiting);
+  assert.ok(waiting <= 256 * 1024, "waiting text stays bounded: " + waiting);
   assert.deepEqual(fast, ["other tab"], "one slow terminal cannot hold up the rest");
-  for (const [, done] of parsed.splice(0)) done();
-  assert.equal(isTerminalBehind(slow), false);
-  flush();
-  assert.ok(parsed.at(-1)[0].endsWith("newest"));
-  q.push("slow", "a");
-  q.push("slow", "b");
-  assert.equal(q.take("slow"), "ab");
-  assert.equal(q.take("slow"), "");
+  let total = 0, tail = "";
+  let drained = false;
+  q.afterDrain("slow", () => { drained = true; });
+  for (let frame = 0; frame < 1000 && (parsed.length || q.size); frame++) {
+    for (const [part, done] of parsed.splice(0)) {
+      total += part.length;
+      tail = part;
+      waiting -= part.length;
+      done();
+    }
+    assert.equal(isTerminalBehind(slow), false);
+    flush();
+    assert.ok(waiting <= 256 * 1024);
+  }
+  assert.equal(total, 100 * mib.length + "newest".length);
+  assert.ok(tail.endsWith("newest"));
+  assert.equal(drained, true);
+  assert.equal(q.size, 0);
 });
 
 test("typed input reaches the terminal in order, with one write in flight", async () => {

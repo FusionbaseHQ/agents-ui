@@ -1,24 +1,28 @@
-import "../monaco/monacoEnv";
 import { queueEditorWrite } from "../utils/editorWrites";
+import { scopeEditorFocusStyles } from "../utils/workspaceFocus";
 import { tabFileRoot } from "../utils/folders";
 import { createLiveFileProbe } from "../utils/liveFileProbe";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import Editor, { loader } from "@monaco-editor/react";
-import * as bundledMonaco from "monaco-editor";
 import React from "react";
+import { createPortal } from "react-dom";
 import { localFileUrlForPath, shortenPathSmart } from "../pathDisplay";
 import { useClampedMenuPosition } from "../hooks/useClampedMenuPosition";
 import { Icon } from "./Icon";
 import { ConfirmActionModal } from "./modals/ConfirmActionModal";
-import { concatBytes } from "../fileViewer/bytes";
+import { concatBytes, formatBytes } from "../fileViewer/bytes";
+import { modelPath, type ModelSummary, type ViewerHandle as ModelViewerHandle } from "../fileViewer/model/types";
+import type { ModelSession } from "../fileViewer/model/viewport";
+import { mediaKind, type MediaSession, type MediaSummary, type MediaViewerHandle } from "../fileViewer/media/types";
 import { useChunkCache } from "../fileViewer/useChunkCache";
 import { registerCodeEditorThemes, type CodeEditorThemeId } from "../monaco/editorThemes";
 import { closeBrowserNativeView } from "../browser/nativeViewLifecycle";
 
 type MonacoType = typeof import("monaco-editor");
 
-const MONACO_EDITOR_OPTIONS: bundledMonaco.editor.IStandaloneEditorConstructionOptions = {
+scopeEditorFocusStyles();
+
+const MONACO_EDITOR_OPTIONS: import("monaco-editor").editor.IStandaloneEditorConstructionOptions = {
   automaticLayout: true,
   minimap: { enabled: false },
   scrollBeyondLastLine: false,
@@ -36,6 +40,8 @@ const MONACO_EDITOR_OPTIONS: bundledMonaco.editor.IStandaloneEditorConstructionO
   stickyScroll: { enabled: true },
   "semanticHighlighting.enabled": true,
 };
+
+const CANVAS_EDITOR_OPTIONS = { ...MONACO_EDITOR_OPTIONS, fontSize: 14 };
 
 const REACT_JSX_EXTRA_LIB = `
 declare namespace JSX {
@@ -137,7 +143,8 @@ declare module "react/jsx-dev-runtime" {
 
 export type CodeEditorOpenFileRequest = { path: string; nonce: number; mode?: CodeEditorOpenMode };
 
-loader.config({ monaco: bundledMonaco });
+const loadEditor = () => import("../monaco/BundledEditor");
+const LazyEditor = React.lazy(loadEditor);
 
 export type CodeEditorPanelHandle = {
   openFind: () => boolean;
@@ -154,10 +161,12 @@ export type CodeEditorPanelHandle = {
   browserSnapshot: (input?: { tabId?: string | null }) => CodeEditorBrowserSnapshot;
   fileViewerSnapshot: (input?: { tabId?: string | null; path?: string | null; maxContentLength?: number }) => CodeEditorFileViewerSnapshot;
   captureScreenshot: (input?: CodeEditorCaptureScreenshotInput) => Promise<CodeEditorCaptureScreenshotResult>;
+  modelViewer: () => ModelViewerHandle | null;
+  mediaViewer: () => MediaViewerHandle | null;
 };
 
-export type CodeEditorOpenMode = "auto" | "text" | "stream" | "image" | "bytes" | "markdown" | "json" | "csv" | "xlsx";
-type ViewerKind = "text" | "largeText" | "image" | "bytes" | "pdf" | "markdown" | "json" | "csv" | "xlsx" | "browser";
+export type CodeEditorOpenMode = "auto" | "text" | "stream" | "image" | "model" | "media" | "bytes" | "markdown" | "json" | "csv" | "xlsx";
+type ViewerKind = "text" | "largeText" | "image" | "model" | "media" | "bytes" | "pdf" | "markdown" | "json" | "csv" | "xlsx" | "browser";
 
 export type CodeEditorOpenWorkspaceTabInput = {
   kind?: "file" | "browser";
@@ -209,6 +218,8 @@ export type CodeEditorBrowserSnapshot = {
 
 export type CodeEditorFileViewerSnapshot = {
   tab: CodeEditorWorkspaceTab;
+  model?: ModelSummary | null;
+  media?: MediaSummary | null;
   contentAvailable: boolean;
   content: string | null;
   contentTruncated: boolean;
@@ -230,8 +241,8 @@ export type CodeEditorCaptureScreenshotResult = {
   sourceWidth: number;
   sourceHeight: number;
   target: "file_viewer" | "browser";
-  capturedElement: "image" | "pdf_page" | "browser_webview";
-  captureMethod?: "dom_canvas" | "wkwebview_snapshot" | "screencapture_region";
+  capturedElement: "image" | "model" | "video_frame" | "pdf_page" | "browser_webview";
+  captureMethod?: "dom_canvas" | "wkwebview_snapshot" | "screencapture_region" | "native_video";
   page: number | null;
   tab: CodeEditorWorkspaceTab;
 };
@@ -243,6 +254,8 @@ type NativeBrowserScreenshot = Pick<
 
 // Heavier / rarely-needed viewers load lazily — same approach as LazyCodeEditorPanel.
 const LazyPdfViewer = React.lazy(() => import("../pdf/PdfViewer"));
+const LazyModelViewer = React.lazy(() => import("../fileViewer/model/ModelViewer"));
+const LazyMediaViewer = React.lazy(() => import("../fileViewer/media/MediaViewer"));
 const LazyMarkdownViewer = React.lazy(() => import("../fileViewer/MarkdownViewer"));
 const LazyJsonTreeViewer = React.lazy(() => import("../fileViewer/JsonTreeViewer"));
 const LazyCsvTableViewer = React.lazy(() => import("../fileViewer/CsvTableViewer"));
@@ -287,6 +300,7 @@ function normalizeBrowserUrl(input: string): string {
 const isHtmlPath = (path: string) => /\.(x?html?|htm)$/i.test(path);
 type FileProbe = {
   fileRoot?: string;
+  content?: string;
   size: number;
   mtimeMs?: number | null;
   kind: "text" | "image" | "binary" | string;
@@ -322,6 +336,8 @@ const VIEW_MODE_OPTIONS: Array<{ value: CodeEditorOpenMode; label: string; detai
   { value: "csv", label: "CSV table", detail: "Rows and columns" },
   { value: "xlsx", label: "XLSX workbook", detail: "Sheets and cells" },
   { value: "image", label: "Image", detail: "Bitmap preview" },
+  { value: "model", label: "3D Viewport", detail: "Inspect models and animation" },
+  { value: "media", label: "Media Player", detail: "Play audio and inspect video frames" },
   { value: "bytes", label: "Bytes", detail: "Hex and ASCII" },
 ];
 
@@ -350,6 +366,8 @@ export type CodeEditorFsEvent =
   | { type: "delete"; path: string; nonce: number };
 
 type Tab = {
+  modelSession?: ModelSession;
+  mediaSession?: MediaSession;
   path: string;
   fileRoot?: string;
   title: string;
@@ -406,6 +424,8 @@ function emptyTab(path: string, requestedMode: CodeEditorOpenMode = "auto"): Tab
 const STRUCTURED_AUTO_MAX_BYTES = 8 * 1024 * 1024;
 
 function autoStructuredKind(path: string): ViewerKind | null {
+  if (mediaKind(path)) return "media";
+  if (modelPath(path)) return "model";
   const name = basename(path).toLowerCase();
   const dot = name.lastIndexOf(".");
   const ext = dot >= 0 ? name.slice(dot + 1) : "";
@@ -429,6 +449,7 @@ function isLogLikePath(path: string): boolean {
 }
 
 function chooseViewerKind(probe: FileProbe, mode: CodeEditorOpenMode, path: string): ViewerKind {
+  if (mode === "model" || (mode === "auto" && modelPath(path))) return "model";
   if (mode === "bytes") return "bytes";
   if (mode === "stream") return probe.kind === "text" && probe.validUtf8 && !probe.hasNul ? "largeText" : "bytes";
   if (mode === "markdown") return "markdown";
@@ -450,19 +471,6 @@ function chooseViewerKind(probe: FileProbe, mode: CodeEditorOpenMode, path: stri
     return probe.size <= EDITABLE_TEXT_MAX_BYTES ? "text" : "largeText";
   }
   return "bytes";
-}
-
-function formatBytes(value: number | null | undefined): string {
-  if (value == null || !Number.isFinite(value)) return "";
-  if (value < 1024) return `${value} B`;
-  const units = ["KiB", "MiB", "GiB", "TiB"];
-  let n = value / 1024;
-  let idx = 0;
-  while (n >= 1024 && idx < units.length - 1) {
-    n /= 1024;
-    idx += 1;
-  }
-  return `${n >= 10 ? n.toFixed(1) : n.toFixed(2)} ${units[idx]}`;
 }
 
 function nextFrame(): Promise<void> {
@@ -643,10 +651,10 @@ function byteToAscii(byte: number): string {
 // recognized, not just the curated list below.
 let monacoLangByExt: Map<string, string> | null = null;
 let monacoLangByFilename: Map<string, string> | null = null;
-function buildMonacoLangIndex(): void {
+function buildMonacoLangIndex(monaco: MonacoType): void {
   monacoLangByExt = new Map();
   monacoLangByFilename = new Map();
-  for (const lang of bundledMonaco.languages.getLanguages()) {
+  for (const lang of monaco.languages.getLanguages()) {
     for (const ext of lang.extensions ?? []) {
       const key = ext.replace(/^\./, "").toLowerCase();
       if (key && !monacoLangByExt.has(key)) monacoLangByExt.set(key, lang.id);
@@ -657,7 +665,7 @@ function buildMonacoLangIndex(): void {
   }
 }
 
-function inferLanguageId(path: string): string {
+function inferLanguageId(monaco: MonacoType, path: string): string {
   const name = basename(path);
   const lowerName = name.toLowerCase();
   const dot = name.lastIndexOf(".");
@@ -665,7 +673,7 @@ function inferLanguageId(path: string): string {
   // Curated preferred mappings first, then fall back to Monaco's registry.
   const preferred = preferredLanguageId(ext);
   if (preferred) return preferred;
-  if (!monacoLangByExt || !monacoLangByFilename) buildMonacoLangIndex();
+  if (!monacoLangByExt || !monacoLangByFilename) buildMonacoLangIndex(monaco);
   return (
     monacoLangByFilename!.get(lowerName) ??
     (ext ? monacoLangByExt!.get(ext) : undefined) ??
@@ -764,6 +772,7 @@ function preferredLanguageId(ext: string): string | null {
 }
 
 type CodeEditorPanelProps = {
+  canvasFile?: boolean;
   provider: "local" | "ssh";
   editorTheme: CodeEditorThemeId;
   sshTarget?: string | null;
@@ -850,6 +859,7 @@ const EditorTab = React.memo(function EditorTab({
 
 export const CodeEditorPanel = React.forwardRef<CodeEditorPanelHandle, CodeEditorPanelProps>(function CodeEditorPanel(
   {
+    canvasFile = false,
     provider,
     editorTheme,
     sshTarget,
@@ -901,12 +911,26 @@ export const CodeEditorPanel = React.forwardRef<CodeEditorPanelHandle, CodeEdito
   const [canScrollLeft, setCanScrollLeft] = React.useState(false);
   const [canScrollRight, setCanScrollRight] = React.useState(false);
   const bodyRef = React.useRef<HTMLDivElement | null>(null);
+  const modelViewerRef = React.useRef<ModelViewerHandle>(null);
+  const mediaViewerRef = React.useRef<MediaViewerHandle>(null);
+  const mediaViewer = React.useCallback(() => {
+    const viewer = mediaViewerRef.current;
+    return viewer?.path === activePathRef.current ? viewer : null;
+  }, []);
+  const modelViewer = React.useCallback(() => {
+    const viewer = modelViewerRef.current;
+    return viewer?.path === activePathRef.current ? viewer : null;
+  }, []);
   // Browser tabs: synthetic-path tab → its native child-webview label + last URL.
   // Kept in a ref (not state) because BrowserView owns the live URL; we only need
   // it here to address browser_close on tab close and to seed BrowserView.
   const browserMetaRef = React.useRef<Map<string, { label: string; url: string }>>(new Map());
   const browserSeqRef = React.useRef(0);
 
+  // Multiple canvas windows and the workspace editor may show the same
+  // path. Each owns and disposes its own model and unsaved draft.
+  const instance = React.useId();
+  const modelScope = canvasFile ? `canvas=${encodeURIComponent(instance)}` : "";
   const modelUriForPath = React.useCallback(
     (monaco: MonacoType, path: string) => {
       if (provider === "ssh") {
@@ -920,11 +944,11 @@ export const CodeEditorPanel = React.forwardRef<CodeEditorPanelHandle, CodeEdito
         // never throws. These synthetic keys never back a real Monaco model, so
         // the leading-slash form is only ever used for a (null) getModel lookup.
         const safePath = path.startsWith("/") ? path : `/${path}`;
-        return monaco.Uri.from({ scheme: "ssh", authority, path: safePath });
+        return monaco.Uri.from({ scheme: "ssh", authority, path: safePath, query: modelScope });
       }
-      return monaco.Uri.file(path);
+      return monaco.Uri.file(path).with({ query: modelScope });
     },
-    [provider, sshTargetValue],
+    [provider, sshTargetValue, modelScope],
   );
 
   const readTextFile = React.useCallback(
@@ -939,12 +963,12 @@ export const CodeEditorPanel = React.forwardRef<CodeEditorPanelHandle, CodeEdito
   );
 
   const probeFile = React.useCallback(
-    async (path: string): Promise<FileProbe> => {
+    async (path: string, includeText = false): Promise<FileProbe> => {
       if (provider === "ssh") {
         if (!sshTargetValue) throw new Error("Missing SSH target.");
-        return await invoke<FileProbe>("ssh_probe_file", { target: sshTargetValue, root: rootForFile(path), path });
+        return await invoke<FileProbe>("ssh_probe_file", { target: sshTargetValue, root: rootForFile(path), path, includeText });
       }
-      return await invoke<FileProbe>("probe_file", { root: rootForFile(path), path });
+      return await invoke<FileProbe>("probe_file", { root: rootForFile(path), path, includeText });
     },
     [provider, rootForFile, sshTargetValue],
   );
@@ -1005,6 +1029,7 @@ export const CodeEditorPanel = React.forwardRef<CodeEditorPanelHandle, CodeEdito
   const loadNonceByPathRef = React.useRef<Map<string, number>>(new Map());
   const nextLoadNonceRef = React.useRef(1);
   const monacoRef = React.useRef<MonacoType | null>(null);
+  const [needsEditor, setNeedsEditor] = React.useState(false);
   const editorRef = React.useRef<import("monaco-editor").editor.IStandaloneCodeEditor | null>(null);
 
   const openFind = React.useCallback((): boolean => {
@@ -1064,8 +1089,11 @@ export const CodeEditorPanel = React.forwardRef<CodeEditorPanelHandle, CodeEdito
   const activePathRef = React.useRef<string | null>(null);
   React.useLayoutEffect(() => {
     activePathRef.current = activePath;
+    // The first commit precedes tab restoration. Publishing a transient null
+    // deselects the file tree row and redraws the workspace twice per switch.
+    if (!restoredRef.current && !activePath && persistedState?.tabs.some((tab) => !isBrowserPath(tab.path) || tab.url)) return;
     onActiveFilePathChangeRef.current(activePath && !isBrowserPath(activePath) ? activePath : null);
-  }, [activePath]);
+  }, [activePath, persistedState]);
 
   const readModelValue = React.useCallback((path: string): string | null => {
     const monaco = monacoRef.current;
@@ -1097,7 +1125,10 @@ export const CodeEditorPanel = React.forwardRef<CodeEditorPanelHandle, CodeEdito
         loadedMtimeMs: dirty ? loadedMtimeRef.current.get(tab.path) : undefined,
         dirty: tab.viewerKind === "text" && dirty,
         content,
-        viewerKind: tab.viewerKind,
+        // An inactive restored tab hasn't been probed yet. Retain its
+        // explicit viewer choice across another reload or project switch.
+        viewerKind: tab.viewerKind ?? (tab.requestedMode === "auto" ? null
+          : tab.requestedMode === "stream" ? "largeText" : tab.requestedMode),
         locked: tab.locked,
       }];
     });
@@ -1108,6 +1139,15 @@ export const CodeEditorPanel = React.forwardRef<CodeEditorPanelHandle, CodeEdito
   React.useLayoutEffect(() => {
     serializeStateRef.current = serializeState;
   }, [serializeState]);
+
+  // A full reload does not run React's unmount cleanup. Publish settled tab
+  // changes to the existing debounced workspace store too. It retains only
+  // paths and viewer kinds on disk. Canvas files have their own layout store.
+  React.useEffect(() => {
+    if (canvasFile || !restoredRef.current || tabs !== tabsRef.current) return;
+    if (tabs.some(tab => tab.path === activePath && tab.loading)) return;
+    onPersistStateRef.current(serializeStateRef.current());
+  }, [canvasFile, tabs, activePath]);
 
   React.useEffect(() => {
     return () => {
@@ -1131,6 +1171,7 @@ export const CodeEditorPanel = React.forwardRef<CodeEditorPanelHandle, CodeEdito
       pendingContentRef.current.clear();
       dirtyPathsRef.current.clear();
       openPathsRef.current.clear();
+      loadNonceByPathRef.current.clear();
       editorRef.current = null;
       monacoRef.current = null;
     };
@@ -1163,13 +1204,14 @@ export const CodeEditorPanel = React.forwardRef<CodeEditorPanelHandle, CodeEdito
     (path: string, content: string) => {
       const monaco = monacoRef.current;
       if (!monaco) {
+        setNeedsEditor(true);
         pendingContentRef.current.set(path, content);
         return;
       }
 
       const uri = modelUriForPath(monaco, path);
       const existing = monaco.editor.getModel(uri);
-      const language = inferLanguageId(path);
+      const language = inferLanguageId(monaco, path);
       if (existing) {
         if (existing.getLanguageId() !== language) {
           monaco.editor.setModelLanguage(existing, language);
@@ -1216,6 +1258,9 @@ export const CodeEditorPanel = React.forwardRef<CodeEditorPanelHandle, CodeEdito
   const serializeWorkspaceTab = React.useCallback((tab: Tab): CodeEditorWorkspaceTab => {
     const browserMeta = browserMetaRef.current.get(tab.path) ?? null;
     const dirty = dirtyPathsRef.current.has(tab.path) || tab.dirty;
+    const previewActive = (tab.viewerKind === "model" || tab.viewerKind === "media") && tab.path === activePathRef.current;
+    const preview = previewActive ? (tab.viewerKind === "model" ? modelViewer() : mediaViewer()) : null;
+    const error = tab.error ?? preview?.error ?? null;
     return {
       id: tab.path,
       kind: browserMeta ? "browser" : "file",
@@ -1227,14 +1272,14 @@ export const CodeEditorPanel = React.forwardRef<CodeEditorPanelHandle, CodeEdito
       viewerKind: tab.viewerKind,
       requestedMode: tab.requestedMode,
       dirty,
-      loading: tab.loading,
-      error: tab.error,
+      loading: tab.loading || (previewActive && !error && !preview?.loaded),
+      error,
       locked: tab.locked,
       size: tab.size,
       mime: tab.mime,
       imageType: tab.imageType,
     };
-  }, []);
+  }, [modelViewer, mediaViewer]);
 
   const workspaceSnapshot = React.useCallback((): CodeEditorWorkspaceSnapshot => {
     const active = activePathRef.current;
@@ -1311,12 +1356,16 @@ export const CodeEditorPanel = React.forwardRef<CodeEditorPanelHandle, CodeEdito
             : fullContent;
       return {
         tab: serializeWorkspaceTab(tab),
+        ...(tab.viewerKind === "model" && activePathRef.current === resolved
+          ? { model: modelViewer()?.summary() ?? null } : {}),
+        ...(tab.viewerKind === "media" && activePathRef.current === resolved
+          ? { media: mediaViewer()?.summary() ?? null } : {}),
         contentAvailable: fullContent != null,
         content,
         contentTruncated: fullContent != null && fullContent.length > maxContentLength,
       };
     },
-    [readModelValue, resolveExistingTabPath, serializeWorkspaceTab],
+    [modelViewer, mediaViewer, readModelValue, resolveExistingTabPath, serializeWorkspaceTab],
   );
 
   const captureScreenshot = React.useCallback(
@@ -1426,7 +1475,28 @@ export const CodeEditorPanel = React.forwardRef<CodeEditorPanelHandle, CodeEdito
         const root = bodyRef.current;
         if (!root) throw screenshotError("file viewer body is not mounted. Reopen the file viewer and retry.");
 
-        if (currentTab.viewerKind === "image") {
+        if (currentTab.viewerKind === "model") {
+          const viewer = modelViewer();
+          if (viewer?.error) throw screenshotError(viewer.error);
+          if (viewer?.rendered()) {
+            return {
+              ...await viewer.screenshot(maxWidth, maxHeight),
+              target: "file_viewer", capturedElement: "model", captureMethod: "dom_canvas", page: null,
+              tab: serializeWorkspaceTab(liveTab(resolved, "file_viewer", "model screenshot encoding")),
+            };
+          }
+        } else if (currentTab.viewerKind === "media") {
+          const viewer = mediaViewer();
+          if (viewer?.error) throw screenshotError(viewer.error);
+          if (viewer?.summary()?.kind === "audio") throw screenshotError("Audio has no video frames. Use file_viewer_snapshot for playback metadata.");
+          if (viewer?.readyForCapture()) {
+            return {
+              mimeType: "image/png", ...await viewer.capture(maxWidth, maxHeight),
+              target: "file_viewer", capturedElement: "video_frame", captureMethod: "native_video", page: null,
+              tab: serializeWorkspaceTab(liveTab(resolved, "file_viewer", "video frame encoding")),
+            };
+          }
+        } else if (currentTab.viewerKind === "image") {
           const image = root.querySelector<HTMLImageElement>("img.imageViewerImg");
           if (image?.complete && image.naturalWidth > 0 && image.naturalHeight > 0) {
             const encoded = encodeImageScreenshot(image, maxWidth, maxHeight);
@@ -1458,7 +1528,7 @@ export const CodeEditorPanel = React.forwardRef<CodeEditorPanelHandle, CodeEdito
           }
         } else {
           throw screenshotError(
-            `tab ${resolved} is a ${currentTab.viewerKind ?? "unknown"} viewer. capture_screenshot supports image tabs, rendered PDF pages, and browser tabs. Use file_viewer_snapshot for text content and metadata.`,
+            `tab ${resolved} is a ${currentTab.viewerKind ?? "unknown"} viewer. capture_screenshot supports images, video frames, 3D models, rendered PDF pages, and browser tabs. Use file_viewer_snapshot for text content and metadata.`,
           );
         }
 
@@ -1467,11 +1537,11 @@ export const CodeEditorPanel = React.forwardRef<CodeEditorPanelHandle, CodeEdito
 
       throw screenshotError(`no rendered screenshot surface is available for ${resolved} yet. Wait for rendering to finish and retry.`);
     },
-    [resolveBrowserPath, resolveExistingTabPath, serializeWorkspaceTab, setEditorModel],
+    [modelViewer, mediaViewer, resolveBrowserPath, resolveExistingTabPath, serializeWorkspaceTab, setEditorModel],
   );
 
   const openFile = React.useCallback(
-    async (path: string, mode: CodeEditorOpenMode = "auto") => {
+    async (path: string, mode: CodeEditorOpenMode = "auto", explicitMode = false) => {
       const normalized = path;
       if (!normalized) return;
 
@@ -1497,12 +1567,16 @@ export const CodeEditorPanel = React.forwardRef<CodeEditorPanelHandle, CodeEdito
         const loadNonce = nextLoadNonceRef.current++;
         loadNonceByPathRef.current.set(normalized, loadNonce);
         try {
-          const probe = await probeFile(normalized);
+          const includeText = mode === "text" || (mode === "auto" && !autoStructuredKind(normalized) && !isLogLikePath(normalized));
+          if (includeText && !monacoRef.current) void loadEditor().catch(() => {});
+          // open_media already validates the file, stats it and seeds its range cache.
+          const media = mode === "media" || (mode === "auto" && mediaKind(normalized));
+          const probe = media ? null : await probeFile(normalized, includeText);
           if (!openPathsRef.current.has(normalized)) return;
           if (loadNonceByPathRef.current.get(normalized) !== loadNonce) return;
-          loadedMtimeRef.current.set(normalized, probe.mtimeMs ?? 0);
+          loadedMtimeRef.current.set(normalized, probe?.mtimeMs ?? 0);
 
-          const viewerKind = chooseViewerKind(probe, mode, normalized);
+          const viewerKind = probe ? chooseViewerKind(probe, mode, normalized) : "media";
           if (viewerKind !== "text") {
             const editor = editorRef.current;
             if (editor && editor.getModel() === modelsRef.current.get(normalized)) {
@@ -1517,7 +1591,7 @@ export const CodeEditorPanel = React.forwardRef<CodeEditorPanelHandle, CodeEdito
           }
 
           if (viewerKind === "text") {
-            const content = await readTextFile(normalized);
+            const content = probe?.content ?? await readTextFile(normalized);
             if (!openPathsRef.current.has(normalized)) return;
             if (loadNonceByPathRef.current.get(normalized) !== loadNonce) return;
             ensureModel(normalized, content);
@@ -1525,14 +1599,16 @@ export const CodeEditorPanel = React.forwardRef<CodeEditorPanelHandle, CodeEdito
 
           updateTab(normalized, (tab) => ({
             ...tab,
-            fileRoot: tabFileRoot(normalized, probe.fileRoot, tab.fileRoot ?? rootDir),
+            fileRoot: tabFileRoot(normalized, probe?.fileRoot, tab.fileRoot ?? rootDir),
+            modelSession: viewerKind === "model" ? tab.modelSession ?? {} : tab.modelSession,
+            mediaSession: viewerKind === "media" ? tab.mediaSession ?? {} : tab.mediaSession,
             viewerKind,
             requestedMode: mode,
             loading: false,
             error: mode === "image" && viewerKind !== "image" ? "Not a supported raster image." : null,
-            size: probe.size,
-            mime: probe.mime ?? null,
-            imageType: probe.imageType ?? null,
+            size: probe?.size ?? null,
+            mime: probe?.mime ?? null,
+            imageType: probe?.imageType ?? null,
           }));
 
           if (activePathRef.current === normalized) {
@@ -1556,7 +1632,10 @@ export const CodeEditorPanel = React.forwardRef<CodeEditorPanelHandle, CodeEdito
         activePathRef.current = normalized;
 
         const existing = tabsRef.current.find((tab) => tab.path === normalized) ?? null;
-        const requestedModeMatches = mode === "auto" || existing?.requestedMode === mode;
+        // Activating a tab preserves its current viewer. Choosing Auto in
+        // View as explicitly asks us to detect the format again.
+        if (existing && !existing.viewerKind && mode === "auto" && !explicitMode) mode = existing.requestedMode;
+        const requestedModeMatches = (mode === "auto" && !explicitMode) || existing?.requestedMode === mode;
         if (existing?.viewerKind && requestedModeMatches) {
           if (existing.viewerKind === "text") setEditorModel(normalized);
           else setEditorModel(null);
@@ -1643,7 +1722,7 @@ export const CodeEditorPanel = React.forwardRef<CodeEditorPanelHandle, CodeEdito
 
       const path = input.path ?? "";
       if (!path) throw new Error("path is required");
-      await openFile(path, input.mode ?? "auto");
+      await openFile(path, input.mode ?? "auto", input.mode !== undefined);
       const tab = tabsRef.current.find((it) => it.path === path);
       if (!tab) throw new Error("file tab did not open");
       return serializeWorkspaceTab(tab);
@@ -1703,7 +1782,11 @@ export const CodeEditorPanel = React.forwardRef<CodeEditorPanelHandle, CodeEdito
         title: basename(it.path),
         viewerKind: it.dirty && it.content != null ? "text" : null,
         requestedMode:
-          it.viewerKind === "bytes"
+          mediaKind(it.path) && (it.viewerKind === "media" || it.viewerKind === "text")
+            ? it.viewerKind
+          : modelPath(it.path) && (it.viewerKind === "model" || it.viewerKind === "text")
+            ? it.viewerKind
+          : it.viewerKind === "bytes"
             ? "bytes"
             : it.viewerKind === "image"
               ? "image"
@@ -2091,16 +2174,13 @@ export const CodeEditorPanel = React.forwardRef<CodeEditorPanelHandle, CodeEdito
     onCloseEditor();
   }, [onCloseEditor]);
 
-  const beforeMount = React.useCallback(() => {
-    // The loader above installs the bundled instance, including TypeScript services.
-    const monaco = bundledMonaco;
+  const beforeMount = React.useCallback((monaco: MonacoType) => {
     configureTypeScriptDefaults(monaco);
     registerCodeEditorThemes(monaco);
   }, []);
 
   const onMount = React.useCallback(
-    (editor: import("monaco-editor").editor.IStandaloneCodeEditor) => {
-      const monaco = bundledMonaco;
+    (editor: import("monaco-editor").editor.IStandaloneCodeEditor, monaco: MonacoType) => {
       editorRef.current = editor;
       monacoRef.current = monaco;
       configureTypeScriptDefaults(monaco);
@@ -2143,7 +2223,9 @@ export const CodeEditorPanel = React.forwardRef<CodeEditorPanelHandle, CodeEdito
     [ensureModel, requestCloseTab, saveActive, selectAllActiveModel, setEditorModel],
   );
 
-  const lastFsEventNonceRef = React.useRef<number | null>(null);
+  // Persisted paths are rebased by the workspace before remount. Replaying a
+  // prior delete here could close a new file created with the same name.
+  const lastFsEventNonceRef = React.useRef(fsEvent?.nonce ?? null);
   React.useEffect(() => {
     if (!fsEvent) return;
     if (lastFsEventNonceRef.current === fsEvent.nonce) return;
@@ -2164,17 +2246,18 @@ export const CodeEditorPanel = React.forwardRef<CodeEditorPanelHandle, CodeEdito
       const activeBefore = activePathRef.current;
       const activeAfter = activeBefore ? transformPath(activeBefore) : null;
 
-      setTabs((prev) =>
-        {
-          const next = prev.map((tab) => {
-          const nextPath = transformPath(tab.path);
-          if (nextPath === tab.path) return tab;
-          return { ...tab, path: nextPath, title: basename(nextPath), fileRoot: tab.fileRoot && transformPath(tab.fileRoot) };
-          });
-          tabsRef.current = next;
-          return next;
-        },
-      );
+      if (!tabsRef.current.some(tab => transformPath(tab.path) !== tab.path)) return;
+      const next = tabsRef.current.map(tab => {
+        const path = transformPath(tab.path);
+        if (path === tab.path) return tab;
+        // The outstanding read still addresses the old path. Moving its
+        // nonce would leave the new tab waiting on a reply that cannot match.
+        const retry = loadNonceByPathRef.current.delete(tab.path) && !dirtyPathsRef.current.has(tab.path);
+        return { ...tab, path, title: basename(path), fileRoot: tab.fileRoot && transformPath(tab.fileRoot),
+          viewerKind: retry ? null : tab.viewerKind };
+      });
+      tabsRef.current = next;
+      setTabs(next);
 
       const nextOpenPaths = new Set<string>();
       for (const p of openPathsRef.current) nextOpenPaths.add(transformPath(p));
@@ -2195,14 +2278,6 @@ export const CodeEditorPanel = React.forwardRef<CodeEditorPanelHandle, CodeEdito
         pendingContentRef.current = nextPending;
       }
 
-      if (loadNonceByPathRef.current.size > 0) {
-        const nextLoads = new Map<string, number>();
-        for (const [p, nonce] of loadNonceByPathRef.current.entries()) {
-          nextLoads.set(transformPath(p), nonce);
-        }
-        loadNonceByPathRef.current = nextLoads;
-      }
-
       const monaco = monacoRef.current;
       if (monaco) {
         const editor = editorRef.current;
@@ -2221,7 +2296,7 @@ export const CodeEditorPanel = React.forwardRef<CodeEditorPanelHandle, CodeEdito
           }
           const content = model.getValue();
           const uri = modelUriForPath(monaco, nextPath);
-          const language = inferLanguageId(nextPath);
+          const language = inferLanguageId(monaco, nextPath);
           const existing = monaco.editor.getModel(uri);
           if (existing && existing !== model) existing.dispose();
           const created = monaco.editor.createModel(content, language, uri);
@@ -2236,6 +2311,8 @@ export const CodeEditorPanel = React.forwardRef<CodeEditorPanelHandle, CodeEdito
         setActivePath(activeAfter);
         activePathRef.current = activeAfter;
         setEditorModel(activeAfter);
+        const tab = next.find(tab => tab.path === activeAfter);
+        if (tab && !tab.viewerKind) void openFile(activeAfter, tab.requestedMode);
       }
       return;
     }
@@ -2248,6 +2325,7 @@ export const CodeEditorPanel = React.forwardRef<CodeEditorPanelHandle, CodeEdito
 
       const prevTabs = tabsRef.current;
       const nextTabs = prevTabs.filter((t) => !shouldClose(t.path));
+      if (nextTabs.length === prevTabs.length) return;
       tabsRef.current = nextTabs;
       setTabs(nextTabs);
 
@@ -2288,7 +2366,7 @@ export const CodeEditorPanel = React.forwardRef<CodeEditorPanelHandle, CodeEdito
       activePathRef.current = nextActive;
       setEditorModel(nextActive);
     }
-  }, [fsEvent, markDirty, modelUriForPath, onCloseEditor, setEditorModel]);
+  }, [fsEvent, markDirty, modelUriForPath, onCloseEditor, openFile, setEditorModel]);
 
   const activeTab = React.useMemo(() => tabs.find((t) => t.path === activePath) ?? null, [activePath, tabs]);
   const activeViewModeLabel = React.useMemo(() => {
@@ -2328,11 +2406,12 @@ export const CodeEditorPanel = React.forwardRef<CodeEditorPanelHandle, CodeEdito
       if (!tab) throw new Error("tab not found");
       setActivePath(resolved);
       activePathRef.current = resolved;
+      if (!tab.viewerKind && !isBrowserPath(resolved)) void openFile(resolved, tab.requestedMode);
       if (tab.viewerKind === "text") setEditorModel(resolved);
       else setEditorModel(null);
       return serializeWorkspaceTab(tab);
     },
-    [resolveExistingTabPath, serializeWorkspaceTab, setEditorModel],
+    [openFile, resolveExistingTabPath, serializeWorkspaceTab, setEditorModel],
   );
 
   const closeWorkspaceTab = React.useCallback(
@@ -2422,6 +2501,8 @@ export const CodeEditorPanel = React.forwardRef<CodeEditorPanelHandle, CodeEdito
       browserAction,
       browserSnapshot,
       fileViewerSnapshot,
+      modelViewer,
+      mediaViewer,
       captureScreenshot,
     }),
     [
@@ -2432,6 +2513,8 @@ export const CodeEditorPanel = React.forwardRef<CodeEditorPanelHandle, CodeEdito
       closeActiveTab,
       closeWorkspaceTab,
       fileViewerSnapshot,
+      modelViewer,
+      mediaViewer,
       focusWorkspaceTab,
       openFind,
       openWorkspaceTab,
@@ -2489,9 +2572,10 @@ export const CodeEditorPanel = React.forwardRef<CodeEditorPanelHandle, CodeEdito
     el.scrollIntoView({ block: "nearest", inline: "nearest" });
   }, [activePath, tabs.length]);
 
+  const dialogs = (children: React.ReactNode) => canvasFile ? createPortal(children, document.body) : children;
   return (
     <section className="codeEditorPanel" aria-label="Editor">
-      <div className="codeEditorHeader">
+      {!canvasFile && <div className="codeEditorHeader">
         <div className="codeEditorTabsWrapper">
           {canScrollLeft ? (
             <button
@@ -2629,7 +2713,7 @@ export const CodeEditorPanel = React.forwardRef<CodeEditorPanelHandle, CodeEdito
             <Icon name="close" />
           </button>
         </div>
-      </div>
+      </div>}
 
       {crossFindOpen ? (
         <div className="codeEditorCrossFind">
@@ -2671,6 +2755,13 @@ export const CodeEditorPanel = React.forwardRef<CodeEditorPanelHandle, CodeEdito
           <span className="codeEditorPathBarText" title={activeTab.path}>
             {activeTab.path}
           </span>
+          {canvasFile && activeTab.viewerKind === "text" && (
+            <button type="button" className="btnSmall" onClick={() => void saveActive()}
+              disabled={!activeTab.dirty || activeTab.loading || Boolean(activeTab.error) || saveStatus === "saving"}
+              title="Save (Ctrl/Cmd+S)">
+              {saveStatus === "saving" ? "Saving…" : saveStatus === "saved" ? "Saved" : activeTab.dirty ? "Save •" : "Save"}
+            </button>
+          )}
           {!activeTab.loading && !activeTab.error ? (
             <div className="sidebarActionMenu codeEditorViewAsMenu">
               <button
@@ -2698,14 +2789,14 @@ export const CodeEditorPanel = React.forwardRef<CodeEditorPanelHandle, CodeEdito
                       aria-checked={activeTab.requestedMode === option.value}
                       onClick={() => {
                         setViewAsMenuOpen(false);
-                        void openFile(activeTab.path, option.value);
+                        void openFile(activeTab.path, option.value, true);
                       }}
                     >
                       <span className="codeEditorViewAsItemText">{option.label}</span>
                       <span className="codeEditorViewAsItemDetail">{option.detail}</span>
                     </button>
                   ))}
-                  {isHtmlPath(activeTab.path) ? (
+                  {!canvasFile && isHtmlPath(activeTab.path) ? (
                     <button
                       type="button"
                       className="sidebarActionMenuItem codeEditorViewAsItem"
@@ -2729,18 +2820,49 @@ export const CodeEditorPanel = React.forwardRef<CodeEditorPanelHandle, CodeEdito
       <div className="codeEditorBody" ref={bodyRef}>
         {!activeTab ? <div className="empty">No file selected.</div> : null}
 
-        {tabs.length ? (
+        {tabs.length && needsEditor ? (
           <div className={`codeEditorMonaco ${activeTab?.viewerKind === "text" || !activeTab?.viewerKind ? "" : "codeEditorMonacoHidden"}`}>
-            <Editor
-              theme={editorTheme}
-              beforeMount={beforeMount}
-              onMount={onMount}
-              keepCurrentModel
-              defaultLanguage="plaintext"
-              defaultPath="inmemory://model/initial"
-              options={MONACO_EDITOR_OPTIONS}
-            />
+            <React.Suspense fallback={<div className="fileViewerCenter">Opening editor…</div>}>
+              <LazyEditor
+                theme={editorTheme}
+                beforeMount={beforeMount}
+                onMount={onMount}
+                keepCurrentModel
+                defaultLanguage="plaintext"
+                defaultPath="inmemory://model/initial"
+                options={canvasFile ? CANVAS_EDITOR_OPTIONS : MONACO_EDITOR_OPTIONS}
+              />
+            </React.Suspense>
           </div>
+        ) : null}
+
+        {activeTab && !activeTab.loading && !activeTab.error && activeTab.viewerKind === "media" ? (
+          <React.Suspense fallback={<div className="fileViewerCenter">Opening media…</div>}>
+            <LazyMediaViewer
+              key={activeTab.path}
+              ref={mediaViewerRef}
+              session={activeTab.mediaSession}
+              path={activeTab.path}
+              root={rootForFile(activeTab.path)}
+              target={provider === "ssh" ? sshTargetValue ?? "" : null}
+              onOpen={({ size, mime }) => updateTab(activeTab.path, tab => ({ ...tab, size, mime }))}
+              onOpenBytes={() => void openFile(activeTab.path, "bytes")}
+            />
+          </React.Suspense>
+        ) : null}
+
+        {activeTab && !activeTab.loading && !activeTab.error && activeTab.viewerKind === "model" ? (
+          <React.Suspense fallback={<div className="fileViewerCenter">Opening 3D viewport…</div>}>
+            <LazyModelViewer
+              key={activeTab.path}
+              ref={modelViewerRef}
+              session={activeTab.modelSession}
+              path={activeTab.path}
+              root={rootForFile(activeTab.path)}
+              target={provider === "ssh" ? sshTargetValue ?? "" : null}
+              onOpenBytes={() => void openFile(activeTab.path, "bytes")}
+            />
+          </React.Suspense>
         ) : null}
 
         {activeTab && !activeTab.loading && !activeTab.error && activeTab.viewerKind === "image" ? (
@@ -2866,6 +2988,7 @@ export const CodeEditorPanel = React.forwardRef<CodeEditorPanelHandle, CodeEdito
         ) : null}
       </div>
 
+      {dialogs(<>
       <ConfirmActionModal
         isOpen={pendingClose != null}
         title={pendingClose?.kind === "tab" ? "Discard changes" : "Close editor"}
@@ -2930,6 +3053,7 @@ export const CodeEditorPanel = React.forwardRef<CodeEditorPanelHandle, CodeEdito
           if (model) void performWrite(path, model, true);
         }}
       />
+      </>)}
       {tabMenu ? (
         <div
           className="codeEditorTabMenuBackdrop"

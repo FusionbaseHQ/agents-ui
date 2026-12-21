@@ -38,16 +38,16 @@ function trimPlansForStorage(plans: Plan[]): Plan[] {
   }));
 }
 
-function safeWriteList<T>(key: string, items: T[]): void {
+function safeWriteList<T>(key: string, items: T[]): boolean {
   let slice = items;
   while (true) {
     try {
       localStorage.setItem(key, JSON.stringify(slice));
-      return;
+      return slice.length === items.length;
     } catch (err) {
       if (slice.length <= 1) {
         console.warn(`[agentStorage] Failed to persist ${key}:`, err);
-        return;
+        return false;
       }
       // Drop oldest entries progressively on QuotaExceededError.
       slice = slice.slice(0, Math.max(1, Math.floor(slice.length / 2)));
@@ -105,8 +105,37 @@ export function loadConversations(): AgentConversation[] {
   return [];
 }
 
-export function saveConversations(conversations: AgentConversation[]): void {
-  safeWriteList(CONVERSATIONS_KEY, trimConversationsForStorage(conversations));
+export function saveConversations(conversations: AgentConversation[]): boolean {
+  return safeWriteList(CONVERSATIONS_KEY, trimConversationsForStorage(conversations));
+}
+
+// Each edit replaces the conversation array. Keep just the latest snapshot
+// and its dirty bit, so opening and closing an unchanged panel doesn't
+// serialize the entire transcript or overwrite another window's changes.
+export class ConversationWriter {
+  private timer?: ReturnType<typeof setTimeout>;
+  private dirty = false;
+
+  constructor(public current: AgentConversation[]) {}
+
+  update(next: AgentConversation[], immediate = false) {
+    if (this.current !== next) {
+      this.current = next;
+      this.dirty = true;
+    }
+    if (immediate) this.flush();
+    else if (this.dirty) {
+      clearTimeout(this.timer);
+      this.timer = setTimeout(() => this.flush(), 500);
+    }
+  }
+
+  flush() {
+    clearTimeout(this.timer);
+    this.timer = undefined;
+    // Keep failed or partial saves eligible for a retry on panel close.
+    if (this.dirty) this.dirty = !saveConversations(this.current);
+  }
 }
 
 export function loadPlans(): Plan[] {

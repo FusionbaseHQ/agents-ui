@@ -43,6 +43,7 @@ export function UpdateModal({
   return (
     <Modal
       title="Updates"
+      className="updatesModal"
       onClose={onClose}
       actions={
         <>
@@ -52,9 +53,8 @@ export function UpdateModal({
           {releaseUrl ? (
             <button
               type="button"
-              className="btn"
+              className={state.status === "updateAvailable" ? "btn btnPrimary" : "btn"}
               onClick={() => onOpenRelease(releaseUrl)}
-              disabled={isChecking}
             >
               Open release
             </button>
@@ -65,35 +65,21 @@ export function UpdateModal({
         </>
       }
     >
-      <div className="hint" style={{ marginTop: 0 }}>
-        {appName} {currentVersion ? `v${currentVersion}` : ""}
+      <strong>{appName} {currentVersion && ("v" + currentVersion)}</strong>
+      <div role="status" className={state.status === "error" ? "hint hintError" : "hint"}>
+        {state.status === "idle" && "Check GitHub Releases for a newer version."}
+        {state.status === "checking" && "Checking GitHub Releases…"}
+        {state.status === "upToDate" && "You’re up to date."}
+        {state.status === "updateAvailable" && (state.latestVersion + " is available. Open the release in your browser to download the installer.")}
+        {state.status === "error" && state.message}
       </div>
-      {updateSourceLabel ? <div className="hint">Source: {updateSourceLabel}</div> : null}
-      <div className="hint">
-        Checking for updates contacts GitHub; opening a release launches your browser to download the installer.
-      </div>
-      {checkUrl ? (
-        <div className="hint" style={{ fontFamily: "ui-monospace, monospace" }}>
-          Checks: {checkUrl}
-        </div>
-      ) : null}
-      {releaseUrl ? (
-        <div className="hint" style={{ fontFamily: "ui-monospace, monospace" }}>
-          Opens: {releaseUrl}
-        </div>
-      ) : null}
-
-      {state.status === "idle" ? (
-        <div className="hint">Check GitHub Releases for a newer version.</div>
-      ) : null}
-      {state.status === "checking" ? <div className="hint">Checking…</div> : null}
-      {state.status === "upToDate" ? (
-        <div className="hint">Up to date (latest: {state.latestVersion}).</div>
-      ) : null}
-      {state.status === "updateAvailable" ? (
-        <div className="hint">Update available: {state.latestVersion}.</div>
-      ) : null}
-      {state.status === "error" ? <div className="hint">{state.message}</div> : null}
+      {updateSourceLabel && (
+        <details className="hint">
+          <summary>GitHub Releases · {updateSourceLabel}</summary>
+          {checkUrl && <div>Checks <code>{checkUrl}</code></div>}
+          {releaseUrl && <div>Opens <code>{releaseUrl}</code></div>}
+        </details>
+      )}
     </Modal>
   );
 }

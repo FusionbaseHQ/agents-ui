@@ -14,15 +14,14 @@ By participating, you agree to follow our `CODE_OF_CONDUCT.md`.
 
 ### Prerequisites
 
-- Node.js 18+ (recommended)
-- Rust toolchain (via rustup)
+- Node.js 22.16 or later recommended
+- Rust toolchain via rustup (tested with Rust 1.92)
 - Tauri prerequisites for your OS (macOS required today)
 
 ### Install & run
 
 ```bash
-cd desktop
-npm install
+npm ci
 npm run tauri dev
 ```
 
@@ -32,12 +31,18 @@ npm run tauri dev
 bash scripts/build-macos.sh
 ```
 
+The desktop build copies only the icons and fonts listed in `desktopAssets` in `scripts/build-frontend.mjs`. When adding one, update the list and commit the asset together. Keep local screenshots out of the bundle.
+
+### Local release checks
+
+From the repository root, run `bash scripts/check-release.sh` for TypeScript, frontend tests, Rust tests, the compiled version and the embedded macOS renderer. Run `node scripts/test-native-media.mjs` to check playback and `bash scripts/ssh-e2e/run.sh --media` to include remote streaming. The [release checklist](docs/RELEASE_0.14.0.md) covers prerequisites, privacy review and hardware tests.
+
 ### Rust checks (backend)
 
 ```bash
 cd src-tauri
-cargo test
-cargo clippy
+cargo test --locked --bin agents-ui
+cargo clippy --locked --bin agents-ui -- -D warnings
 ```
 
 ## Project guidelines

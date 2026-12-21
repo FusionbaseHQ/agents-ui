@@ -2,12 +2,15 @@ import { invoke } from "@tauri-apps/api/core";
 import React, { useEffect, useRef } from "react";
 import { Terminal } from "xterm";
 import { CanvasAddon } from "xterm-addon-canvas";
+import { terminalFontSize, type TerminalSizing } from "./canvas/terminalSizing";
 import { FitAddon } from "xterm-addon-fit";
 import { SearchAddon } from "@xterm/addon-search";
-import { SessionShellIntegration, type CommandBlock } from "./shellIntegration";
+import { SessionShellIntegration, ShellStatusQueue, type CommandBlock, type ShellStatus } from "./shellIntegration";
 import { notifyStateChange } from "./apiBridge";
-import { writeTerminalText } from "./utils/terminalOutput";
-import { isTerminalReport, OrderedInput, type InputSource } from "./utils/terminalInput";
+import { isTerminalReport, TerminalCommandDraft, TerminalResizer, type InputSource } from "./utils/terminalInput";
+import { writeSessionInput } from "./utils/sessionInput";
+import { startsAgent } from "./processEffects";
+import { copyToClipboard, installTerminalClipboard } from "./utils/terminalClipboard";
 import { createTerminalUrlLinkProvider, terminalOsc8LinkHandler } from "./terminalLinks";
 
 export type CanvasRecoveryGeneration = string | number;
@@ -22,8 +25,16 @@ export type CanvasRecoveryOptions = {
    */
   generation?: CanvasRecoveryGeneration;
 };
-export type TerminalRegistry = Map<string, { term: Terminal; fit: FitAddon; search: SearchAddon; shellInt?: SessionShellIntegration; recoverCanvas: (options?: CanvasRecoveryOptions) => void; needsCanvasRecovery?: boolean }>;
-export type PendingDataBuffer = Map<string, string[]>;
+export type TerminalRegistry = Map<string, {
+  term: Terminal;
+  fit: FitAddon;
+  search: SearchAddon;
+  shellInt?: SessionShellIntegration;
+  readonly shown: boolean;
+  fitInline(): void;
+  recoverCanvas(options?: CanvasRecoveryOptions): void;
+  needsCanvasRecovery?: boolean;
+}>;
 
 type RenderDimension = { width: number; height: number };
 type UiTheme =
@@ -141,6 +152,299 @@ function createEmptyRenderDimensions(): RenderDimensionsFallback {
   };
 }
 
+// xterm allocates four full-resolution layers per terminal. Keep recent
+// hidden surfaces warm within a pixel budget. Releasing pixels never
+// touches the terminal, parser, scroll position or selection model.
+const IDLE_PIXEL_BUDGET = 48 * 1024 * 1024;
+type IdleCanvas = { release(): void };
+const idleCanvases = new Map<IdleCanvas, number>();
+let idlePixels = 0;
+
+function forgetCanvas(surface: IdleCanvas) {
+  idlePixels -= idleCanvases.get(surface) ?? 0;
+  idleCanvases.delete(surface);
+}
+
+type CanvasLease = { visibility(visible: boolean): void; dispose(): void };
+type Projection = { active: boolean; skipped: boolean; visible: React.MutableRefObject<boolean> };
+type InlineRenderService = {
+  _isPaused: boolean;
+  _renderDebouncer?: {
+    _parentWindow: Window;
+    _animationFrame?: number;
+    _rowStart?: number;
+    _rowEnd?: number;
+    _innerRefresh(): void;
+  };
+};
+
+// A switch inside an animation callback misses xterm's usual frame. WebKit
+// can paint the newly sized but still empty canvas before the next one.
+// In xterm 5 the pending draw also owns selection and decoration updates.
+// Flush that exact request at first layout if it hasn't run by then.
+function paintInlineOnFirstLayout(term: Terminal) {
+  const root = term.element;
+  if (!root || document.hidden || typeof ResizeObserver === "undefined") return;
+  const service = (term as unknown as { _core?: { _renderService?: InlineRenderService } })._core?._renderService;
+  const pending = service?._renderDebouncer;
+  const frame = pending?._animationFrame;
+  if (!service || !pending || typeof frame !== "number" ||
+      typeof pending._innerRefresh !== "function" ||
+      typeof pending._parentWindow?.cancelAnimationFrame !== "function") return;
+
+  const observer = new ResizeObserver(() => {
+    observer.disconnect();
+    if (!root.isConnected || document.hidden || service._isPaused !== false ||
+        service._renderDebouncer !== pending || pending._animationFrame !== frame ||
+        pending._rowStart !== 0 || (pending._rowEnd ?? -1) < term.rows - 1) return;
+    // Keep xterm's ordinary callback scheduled until the draw succeeds.
+    try { pending._innerRefresh(); }
+    catch {
+      term.refresh(0, term.rows - 1);
+      return;
+    }
+    pending._parentWindow.cancelAnimationFrame(frame);
+  });
+  observer.observe(root);
+  return () => observer.disconnect();
+}
+
+// WebKit includes hidden xterm subtrees in the work of transferring
+// keyboard focus. Park only the imperatively owned root. The pixel cache,
+// terminal, addons, listeners and parser remain live. Limit this to
+// versions where we can resume painting and scrollback before first input.
+function idleTerminalRoot(term: Terminal, projection: Projection) {
+  const root = term.element;
+  const host = root?.parentElement;
+  const viewport = root?.querySelector(".xterm-viewport");
+  const core = (term as unknown as { _core?: {
+    _renderService?: { _isPaused: boolean; _handleIntersectionChange(entry: { isIntersecting: boolean }): void };
+    viewport?: { syncScrollArea(): void; _refresh(immediate: boolean): void };
+  } })._core;
+  const render = core?._renderService;
+  const scroll = core?.viewport;
+  if (!root || !host || !viewport || typeof render?._handleIntersectionChange !== "function" ||
+      typeof scroll?.syncScrollArea !== "function" || typeof scroll._refresh !== "function") return;
+  let parked = false;
+  let disposed = false;
+  const attach = () => {
+    if (!parked) return false;
+    parked = false;
+    host.prepend(root);
+    return true;
+  };
+  return {
+    park() {
+      if (disposed || root.parentElement !== host || root.contains(root.ownerDocument.activeElement)) return;
+      root.remove();
+      parked = true;
+    },
+    resume() {
+      if (!attach()) return;
+      // IntersectionObserver runs after the first animation frame.
+      if (render._isPaused) render._handleIntersectionChange({ isIntersecting: true });
+      queueMicrotask(() => {
+        if (disposed || parked || !projection.visible.current || !root.isConnected) return;
+        // WebKit can reset scrollTop on removal, even when xterm's cached
+        // scroll position is unchanged. Let the activation fit finish first.
+        void viewport.scrollTop;
+        scroll.syncScrollArea();
+        scroll._refresh(true);
+      });
+    },
+    dispose() {
+      disposed = true;
+      attach();
+    },
+  };
+}
+
+// CanvasAddon can activate inside xterm.open(), where xterm catches errors
+// before loadAddon's caller can see them. A failed layer allocation can
+// leave earlier opaque layers over the fallback. A failed atlas allocation
+// can also happen after setRenderer but before addon disposal is installed.
+class SessionCanvasAddon extends CanvasAddon {
+  failed = false;
+  private fallbackTimer?: number;
+
+  constructor(private readonly onFailure: (addon: SessionCanvasAddon) => void) {
+    super();
+  }
+
+  override dispose() {
+    this.failed = true;
+    if (this.fallbackTimer !== undefined) window.clearTimeout(this.fallbackTimer);
+    super.dispose();
+  }
+
+  override activate(term: Terminal) {
+    try {
+      super.activate(term);
+      // The first real atlas is allocated when xterm measures its font,
+      // later in open(). A display change can also need a new atlas.
+      const renderer = (this as unknown as { _renderer?: {
+        handleResize?(cols: number, rows: number): void;
+      } })._renderer;
+      const resize = renderer?.handleResize;
+      if (renderer && resize) renderer.handleResize = (cols, rows) => {
+        if (this.failed) return;
+        try { resize.call(renderer, cols, rows); }
+        catch (error) { this.fallback(term, error); }
+      };
+    } catch (error) {
+      this.fallback(term, error, true);
+    }
+  }
+
+  fallback(term: Terminal, error: unknown, duringActivation = false) {
+    if (this.failed) return;
+    this.failed = true;
+    console.warn("[terminal] Canvas renderer unavailable, using DOM", error);
+    // Activation must supply a renderer to open(). Later draws and resizes
+    // can run inside ResizeObserver. Replacing the whole grid there causes
+    // an observer loop. A new task leaves the current layout pass first.
+    if (duringActivation) this.useDom(term);
+    else this.fallbackTimer = window.setTimeout(() => this.useDom(term), 0);
+  }
+
+  private useDom(term: Terminal) {
+    const renderer = (this as unknown as { _renderer?: unknown })._renderer;
+    // The usual addon teardown installs the DOM renderer. If activation
+    // stopped halfway through, finish only that specific handoff.
+    try { this.dispose(); } catch { /* incomplete activation */ }
+    const core = (term as unknown as { _core?: {
+      _createRenderer?(): unknown;
+      _renderService?: {
+        _renderer?: { value?: unknown };
+        setRenderer?(renderer: unknown): void;
+        handleResize?(cols: number, rows: number): void;
+      };
+    } })._core;
+    const service = core?._renderService;
+    if (renderer && service?._renderer?.value === renderer && core?._createRenderer && service.setRenderer) {
+      service.setRenderer(core._createRenderer());
+      service.handleResize?.(term.cols, term.rows);
+    }
+    const layers = term.element?.querySelectorAll<HTMLCanvasElement>(
+      ".xterm-screen > canvas:is(.xterm-text-layer,.xterm-selection-layer,.xterm-link-layer,.xterm-cursor-layer)",
+    );
+    for (const canvas of layers ?? []) {
+      canvas.width = canvas.height = 1;
+      canvas.remove();
+    }
+    this.onFailure(this);
+  }
+}
+
+function guardCanvasPixelSize(addon: SessionCanvasAddon, term: Terminal, projection: Projection): CanvasLease | null {
+  if (addon.failed) return null;
+  type Renderer = {
+    dimensions?: { css?: { canvas?: RenderDimension } };
+    renderRows?: (start: number, end: number) => void;
+    handleResize?: (cols: number, rows: number) => void;
+    handleDevicePixelRatioChange?: () => void;
+    _renderLayers?: { canvas: HTMLCanvasElement }[];
+    _setCanvasDevicePixelDimensions?: (width: number, height: number) => void;
+  };
+  const renderer = (addon as unknown as { _renderer?: Renderer })._renderer;
+  const correct = renderer?._setCanvasDevicePixelDimensions;
+  if (!renderer || !correct) return null;
+  let released = false;
+  const draw = renderer.renderRows;
+  const resize = renderer.handleResize;
+  const changeScale = renderer.handleDevicePixelRatioChange;
+  let scalePending = false;
+  const layers = renderer._renderLayers;
+  const root = idleTerminalRoot(term, projection);
+  const surface = {
+    release() {
+      if (released || !layers || projection.visible.current) return;
+      released = true;
+      root?.park();
+      // Preserve the CSS geometry and CanvasAddon instance. The backing
+      // store is rebuilt from the live grid before its next actual draw.
+      for (const { canvas } of layers) {
+        canvas.width = 1;
+        canvas.height = 1;
+      }
+    },
+  };
+  const visibility = (visible: boolean) => {
+    forgetCanvas(surface);
+    if (visible) root?.resume();
+    else if (root && !released) {
+      // The next sibling can receive focus later in this commit. Detaching
+      // afterwards preserves xterm's blur event and skips a same-turn return.
+      queueMicrotask(() => { if (!projection.visible.current) root.park(); });
+    }
+    if (visible && scalePending) {
+      scalePending = false;
+      changeScale?.call(renderer);
+    }
+    if (visible || released || !layers) return;
+    const pixels = layers.reduce((n, { canvas }) => n + canvas.width * canvas.height, 0);
+    idleCanvases.set(surface, pixels);
+    idlePixels += pixels;
+    while (idlePixels > IDLE_PIXEL_BUDGET) {
+      const oldest = idleCanvases.keys().next();
+      if (oldest.done) break;
+      forgetCanvas(oldest.value);
+      oldest.value.release();
+    }
+  };
+
+  // Visible sessions yield only after Metal presents. On a handoff, the
+  // first draw always includes all pending rows, even for a cursor redraw.
+  if (draw) renderer.renderRows = (start, end) => {
+    if (!projection.visible.current || projection.active) { projection.skipped = true; return; }
+    if (released || projection.skipped) {
+      if (released) renderer.handleResize?.(term.cols, term.rows);
+      start = 0;
+      end = term.rows - 1;
+    }
+    projection.skipped = false;
+    if (addon.failed) return;
+    try { draw.call(renderer, start, end); }
+    catch (error) { addon.fallback(term, error); }
+  };
+  // xterm 5 uses devicePixelContentBoxSize to correct fractional rounding.
+  // Ignore stale CSS-sized notifications and never resurrect idle pixels.
+  renderer._setCanvasDevicePixelDimensions = (width, height) => {
+    if (released || scalePending) return;
+    const css = renderer.dimensions?.css?.canvas;
+    const dpr = window.devicePixelRatio;
+    if (css && (Math.abs(width - css.width * dpr) > 2 || Math.abs(height - css.height * dpr) > 2)) return;
+    try { correct.call(renderer, width, height); }
+    catch (error) { addon.fallback(term, error); }
+  };
+  if (!draw || !resize || !Array.isArray(layers) || !layers.length ||
+      !layers.every(layer => layer.canvas?.style && layer.canvas.style.width && layer.canvas.style.height)) return null;
+  // xterm broadcasts monitor changes even to paused renderers. Rebuilding
+  // four full-size layers per hidden terminal can stall a display move.
+  // The original method reads the current DPR and rebuilds the atlas once,
+  // before the activation fit and first draw.
+  if (typeof changeScale === "function") renderer.handleDevicePixelRatioChange = () => {
+    if (!projection.visible.current) {
+      scalePending = true;
+      return;
+    }
+    changeScale.call(renderer);
+  };
+  renderer.handleResize = (cols, rows) => {
+    const parked = released;
+    resize.call(renderer, cols, rows);
+    if (addon.failed) return;
+    released = false;
+    if (!projection.visible.current) {
+      if (parked) surface.release();
+      else visibility(false);
+    }
+  };
+  // A freshly restored background tab has no useful pixels to cache.
+  if (!projection.visible.current) surface.release();
+  return { visibility, dispose() { forgetCanvas(surface); root?.dispose(); } };
+}
+
 function patchXtermRenderServiceDimensions(term: Terminal): void {
   try {
     const core = (term as unknown as { _core?: any })._core;
@@ -204,33 +508,51 @@ function isXtermRendererReady(term: Terminal): boolean {
   return Boolean(renderer && renderer.dimensions);
 }
 
-async function copyToClipboard(text: string): Promise<boolean> {
-  const value = text ?? "";
-  if (!value) return false;
-
-  try {
-    await navigator.clipboard.writeText(value);
-    return true;
-  } catch {
-    // fall through
-  }
-
-  try {
-    const el = document.createElement("textarea");
-    el.value = value;
-    el.setAttribute("readonly", "true");
-    el.style.position = "fixed";
-    el.style.left = "-9999px";
-    el.style.top = "0";
-    document.body.appendChild(el);
-    el.focus();
-    el.select();
-    const ok = document.execCommand("copy");
-    document.body.removeChild(el);
-    return ok;
-  } catch {
-    return false;
-  }
+// xterm 5 synchronizes scrolling on a grid resize. A font or monitor
+// change can also change the cell height while retaining the same grid.
+// In WebKit a scroll event can then arrive before xterm's next frame and
+// reinterpret the previous pixel offset as a request to scroll up.
+function syncTerminalViewport(term: Terminal) {
+  const core = (term as unknown as { _core?: {
+    _charSizeService?: { onCharSizeChange?(fn: () => void): { dispose(): void } };
+    viewport?: { _currentRowHeight?: number; _ignoreNextScrollEvent?: boolean; syncScrollArea?(immediate: boolean): void };
+  } })._core;
+  const viewport = term.element?.querySelector(".xterm-viewport");
+  const scroll = core?.viewport;
+  if (!viewport || !core || !scroll?.syncScrollArea) return;
+  // Growing the grid can clamp scrollTop without xterm assigning it. If
+  // output arrives before WebKit delivers that scroll event, the DOM is
+  // still at its old bottom but the buffer has advanced. Sync before xterm
+  // interprets the difference as a user scroll and stops following output.
+  const onScroll = () => {
+    const height = scroll._currentRowHeight;
+    if (!height || scroll._ignoreNextScrollEvent) return;
+    const { viewportY, baseY } = term.buffer.active;
+    if (viewportY !== baseY || !baseY) return;
+    const top = viewport.scrollTop;
+    if (Math.round(top / height) < baseY && top >= viewport.scrollHeight - viewport.clientHeight - 1) {
+      scroll.syncScrollArea?.(true);
+    }
+  };
+  viewport.addEventListener("scroll", onScroll, true);
+  let pending = false;
+  const listener = core._charSizeService?.onCharSizeChange?.(() => {
+    if (pending) return;
+    pending = true;
+    queueMicrotask(() => {
+      if (!pending) return;
+      pending = false;
+      // Flush WebKit's new scroll bounds before xterm records the height.
+      // Preserve the actual buffer position, including deliberate scrollback.
+      void viewport.scrollTop;
+      scroll.syncScrollArea?.(true);
+    });
+  });
+  return () => {
+    pending = false;
+    listener?.dispose();
+    viewport.removeEventListener("scroll", onScroll, true);
+  };
 }
 
 function formatInvokeError(err: unknown): string {
@@ -350,15 +672,15 @@ function showOsc133ContextMenu(
   }, 0);
 }
 
-type SessionTerminalProps = {
+type SessionTerminalProps = TerminalSizing & {
   id: string;
   uiTheme: UiTheme;
   active: boolean;
   shouldFocus?: boolean;
   readOnly: boolean;
   persistent?: boolean;
-  onCwdChange?: (id: string, cwd: string) => void;
-  onCommandChange?: (id: string, commandLine: string, source?: "osc" | "osc133" | "input") => void;
+  onShellStatus?: (id: string, status: ShellStatus) => void;
+  onCommandChange?: (id: string, commandLine: string) => void;
   onResize?: (id: string, size: { cols: number; rows: number }) => void;
   onUserEnter?: (id: string) => void;
   onUserInput?: (id: string) => void;
@@ -367,15 +689,16 @@ type SessionTerminalProps = {
   onCommandFinished?: (id: string, exitCode: number, durationMs: number | null, command: string | null) => void;
   onTransportError?: (id: string, operation: "write" | "resize", errorMessage: string) => void;
   registry: React.MutableRefObject<TerminalRegistry>;
-  pendingData: React.MutableRefObject<PendingDataBuffer>;
   onRegistryChanged?: () => void;
 };
 
 function SessionTerminal(props: SessionTerminalProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const termRef = useRef<Terminal | null>(null);
-  const fitRef = useRef<FitAddon | null>(null);
-  const canvasAddonRef = useRef<CanvasAddon | null>(null);
+  const sizing = useRef<TerminalSizing>({});
+  const requestFit = useRef<() => void>(() => {});
+  const canvasAddonRef = useRef<SessionCanvasAddon | null>(null);
+  const canvasLease = useRef<CanvasLease | null>(null);
   const recoverCanvasRef = useRef<(options?: CanvasRecoveryOptions) => void>(() => {});
   const lastCanvasRecoveryRef = useRef(0);
   const attemptedCanvasRecoveryGenerationsRef = useRef<Set<CanvasRecoveryGeneration>>(new Set());
@@ -388,8 +711,6 @@ function SessionTerminal(props: SessionTerminalProps) {
   const resizeRafRef = useRef<number | null>(null);
   const resizeTimeoutRef = useRef<number | null>(null);
   const resizeRetryCountRef = useRef(0);
-  const resizeCooldownRef = useRef(false);
-  const resizeCooldownTimerRef = useRef<number | null>(null);
   const lastSizeRef = useRef<{ cols: number; rows: number } | null>(null);
   const activeRef = useRef(props.active);
   React.useLayoutEffect(() => {
@@ -397,18 +718,36 @@ function SessionTerminal(props: SessionTerminalProps) {
     // lets timers observe an uncommitted concurrent render and rebuild a canvas
     // while its container is still hidden.
     activeRef.current = props.active;
+    canvasLease.current?.visibility(props.active);
   }, [props.active]);
-  const needsResizeRef = useRef(false);
+  React.useLayoutEffect(() => {
+    const term = termRef.current;
+    if (!term) return;
+    term.options.disableStdin = props.readOnly;
+    // Exited and disconnected panes still reflow their local history.
+    // Re-adopting the same live shell must send its current size again.
+    if (props.readOnly) lastSizeRef.current = null;
+    else requestFit.current();
+  }, [props.readOnly]);
+  React.useLayoutEffect(() => {
+    sizing.current = { terminalMode: props.terminalMode, fontOffset: props.fontOffset };
+    if (!props.active) return;
+    requestFit.current();
+    const canvas = !!props.terminalMode;
+    const frame = containerRef.current?.closest(canvas ? ".canvasWindow" : ".workspaceRow");
+    const event = canvas ? "canvasresizeend" : "paneresizeend";
+    const finish = () => requestFit.current();
+    frame?.addEventListener(event, finish);
+    return () => frame?.removeEventListener(event, finish);
+  }, [props.active, props.terminalMode, props.fontOffset]);
   const zellijAutoScrollRef = useRef<{
     active: boolean;
     wheelRemainder: number;
   }>({ active: false, wheelRemainder: 0 });
-  const commandBufferRef = useRef<string>("");
-  const flushPendingRef = useRef<() => void>(() => {});
   const shellIntRef = useRef<SessionShellIntegration | null>(null);
 
-  const onCwdChangeRef = useRef(props.onCwdChange);
-  onCwdChangeRef.current = props.onCwdChange;
+  const onShellStatusRef = useRef(props.onShellStatus);
+  onShellStatusRef.current = props.onShellStatus;
   const onCommandChangeRef = useRef(props.onCommandChange);
   onCommandChangeRef.current = props.onCommandChange;
   const onResizeRef = useRef(props.onResize);
@@ -440,7 +779,7 @@ function SessionTerminal(props: SessionTerminalProps) {
       cursorBlink: true,
       disableStdin: props.readOnly,
       fontFamily: TERMINAL_FONT_FAMILY,
-      fontSize: 13,
+      fontSize: sizing.current.terminalMode ? 15 : 13,
       theme: terminalThemeForUiTheme(props.uiTheme),
       scrollback: 5000,
       // OSC 8 hyperlinks; xterm's default handler (confirm + window.open)
@@ -450,16 +789,39 @@ function SessionTerminal(props: SessionTerminalProps) {
     const fit = new FitAddon();
     const searchAddon = new SearchAddon();
     term.loadAddon(fit);
-    term.open(container);
-    try {
-      const canvasAddon = new CanvasAddon();
-      canvasAddonRef.current = canvasAddon;
-      term.loadAddon(canvasAddon);
-    } catch (err) {
-      // Fall back to xterm's DOM renderer if CanvasAddon fails to initialize so
-      // registry registration, resize observer, and cleanup still complete.
+    const onCanvasFailure = (addon: SessionCanvasAddon) => {
+      if (canvasAddonRef.current !== addon) return;
+      canvasLease.current?.dispose();
+      canvasLease.current = null;
       canvasAddonRef.current = null;
-      console.warn("[terminal] CanvasAddon failed to mount; falling back to DOM renderer:", err);
+      requestFit.current();
+    };
+    // Let xterm install CanvasAddon during open. Loading it afterwards
+    // builds and measures the entire DOM renderer (including 256 colour
+    // rules per tab) only to dispose it immediately. xterm falls back to
+    // its DOM renderer if the addon's open hook cannot supply a renderer.
+    try {
+      const addon = new SessionCanvasAddon(onCanvasFailure);
+      term.loadAddon(addon);
+      if (!addon.failed) canvasAddonRef.current = addon;
+    } catch (err) {
+      console.warn("[terminal] CanvasAddon failed to load; using the DOM renderer:", err);
+    }
+    term.open(container);
+    const disposeViewportSync = syncTerminalViewport(term);
+    const disposeClipboard = installTerminalClipboard(term, container);
+    const projection = { active: false, skipped: false, visible: activeRef };
+    const screen = term.element?.querySelector(".xterm-screen");
+    const presented = (event: Event) => {
+      projection.active = (event as CustomEvent<boolean>).detail;
+      if (activeRef.current && !projection.active && projection.skipped) {
+        projection.skipped = false;
+        term.refresh(0, term.rows - 1);
+      }
+    };
+    screen?.addEventListener("canvas-present", presented);
+    if (canvasAddonRef.current) {
+      canvasLease.current = guardCanvasPixelSize(canvasAddonRef.current, term, projection);
     }
     term.loadAddon(searchAddon);
     // Plain-text URLs: ⌘-click opens the app browser, ⌘⇧-click the default one.
@@ -470,15 +832,21 @@ function SessionTerminal(props: SessionTerminalProps) {
     const reportTransportError = (operation: "write" | "resize", err: unknown) => {
       onTransportErrorRef.current?.(props.id, operation, formatInvokeError(err));
     };
-    const input = new OrderedInput((data, source) =>
-      invoke("write_to_session", { id: props.id, data, source }).catch((err) => {
+    const writeToSession = (data: string, source: InputSource) =>
+      writeSessionInput(props.id, data, source).catch((err) => {
         reportTransportError("write", err);
-      }));
-    const writeToSession = (data: string, source: InputSource) => input.write(data, source);
-    const resizeSession = (cols: number, rows: number) =>
-      invoke("resize_session", { id: props.id, cols, rows }).catch((err) => {
-        reportTransportError("resize", err);
       });
+    const resizer = new TerminalResizer(async (cols, rows) => {
+      if (termRef.current !== term || term.options.disableStdin) return;
+      try {
+        await invoke("resize_session", { id: props.id, cols, rows });
+      } catch (err) {
+        if (termRef.current !== term || term.options.disableStdin) return;
+        const last = lastSizeRef.current;
+        if (last?.cols === cols && last.rows === rows) lastSizeRef.current = null;
+        reportTransportError("resize", err);
+      }
+    });
 
     const refreshTerminal = () => {
       const t = termRef.current;
@@ -491,28 +859,54 @@ function SessionTerminal(props: SessionTerminalProps) {
       }
     };
 
-    const repaintTerminal = () => {
-      const t = termRef.current;
-      const fitAddon = fitRef.current;
-      if (!t || !t.element) return;
+    // At overview scale only the title can fit. Hiding the grid blurs
+    // xterm. Restore input on the next usable fit only if it owned focus
+    // and no other control (including Find) has taken it since.
+    let resumeFocus = false;
+    const cancelResume = () => {
+      resumeFocus = false;
+      document.removeEventListener("focusin", cancelResume);
+    };
+    const onBlur = (event: FocusEvent) => {
+      if (event.relatedTarget || !activeRef.current || !sizing.current.terminalMode || container.clientHeight) return;
+      resumeFocus = true;
+      document.addEventListener("focusin", cancelResume);
+    };
+    term.textarea?.addEventListener("blur", onBlur);
 
+    // The projected container is already in CSS screen pixels. xterm's
+    // renderer multiplies by the actual monitor DPR when building its atlas.
+    const fitAndNotify = () => {
       const width = container.clientWidth;
       const height = container.clientHeight;
-      if (fitAddon && width > 0 && height > 0) {
-        try {
-          fitAddon.fit();
-          const { cols, rows } = t;
-          const last = lastSizeRef.current;
-          if (!last || last.cols !== cols || last.rows !== rows) {
-            lastSizeRef.current = { cols, rows };
-            onResizeRef.current?.(props.id, { cols, rows });
-            void resizeSession(cols, rows);
-          }
-        } catch {
-          // best-effort repaint
-        }
+      if (!activeRef.current || !width || !height || !term.element) return;
+      const { terminalMode, fontOffset = 0 } = sizing.current;
+      const zoom = terminalMode ? Number(container.closest<HTMLElement>(".canvasWorld")?.dataset.zoom) || 1 : 1;
+      const fontSize = terminalMode ? terminalFontSize(width, height, zoom, terminalMode, fontOffset) : 13;
+      if (term.options.fontSize !== fontSize) term.options.fontSize = fontSize;
+      const previousCols = term.cols;
+      const selected = term.hasSelection();
+      fit.fit();
+      // xterm 5 retains an empty click anchor. When its column disappears,
+      // the end wraps onto the next line, creating a selection from a click
+      // and disabling the native layer. Preserve real selections across fits.
+      if (term.cols < previousCols && !selected && term.hasSelection()) term.clearSelection();
+      if (resumeFocus) {
+        cancelResume();
+        if (terminalMode && container.closest(".canvasWindow[data-front]") &&
+            !document.hidden && document.activeElement === document.body) term.focus();
       }
+      if (term.options.disableStdin) return;
+      const { cols, rows } = term;
+      const last = lastSizeRef.current;
+      if (last && last.cols === cols && last.rows === rows) return;
+      lastSizeRef.current = { cols, rows };
+      onResizeRef.current?.(props.id, { cols, rows });
+      resizer.resize(cols, rows);
+    };
 
+    const repaintTerminal = () => {
+      try { fitAndNotify(); } catch { /* best-effort wake repair */ }
       refreshTerminal();
     };
 
@@ -622,18 +1016,21 @@ function SessionTerminal(props: SessionTerminalProps) {
       // that was queued while the terminal was hidden.
       deferredCanvasRecoveryRef.current = null;
 
+      canvasLease.current?.dispose();
+      canvasLease.current = null;
       const previous = canvasAddonRef.current;
       canvasAddonRef.current = null;
       try { previous?.dispose(); } catch { /* best-effort */ }
 
-      let fresh: CanvasAddon | null = null;
+      let fresh: SessionCanvasAddon | null = null;
       try {
-        fresh = new CanvasAddon();
+        fresh = new SessionCanvasAddon(onCanvasFailure);
         // Publish identity before activation so a context-loss event raised
         // during addon setup is attributed to this fresh renderer, not to the
         // intentionally empty handoff state.
         canvasAddonRef.current = fresh;
         t.loadAddon(fresh);
+        canvasLease.current = guardCanvasPixelSize(fresh, t, projection);
         patchXtermRenderServiceDimensions(t);
         patchXtermPausedResizeTask(t);
         repaintTerminal();
@@ -641,6 +1038,8 @@ function SessionTerminal(props: SessionTerminalProps) {
         scheduleTerminalRefresh(1_000);
       } catch {
         // CanvasAddon failed — terminal falls back to DOM renderer which still works
+        canvasLease.current?.dispose();
+        canvasLease.current = null;
         try { fresh?.dispose(); } catch { /* best-effort */ }
         canvasAddonRef.current = null;
         repaintTerminal();
@@ -702,96 +1101,14 @@ function SessionTerminal(props: SessionTerminalProps) {
         contextLoss: true,
       });
     };
-    container.addEventListener("contextlost", handleCanvasContextLost, true);
-    container.addEventListener("contextrestored", handleCanvasContextRestored, true);
-    container.addEventListener("webglcontextlost", handleCanvasContextLost, true);
-    container.addEventListener("webglcontextrestored", handleCanvasContextRestored, true);
+    // Keep observing the layers when their xterm root is off the page.
+    const contextRoot = term.element ?? container;
+    contextRoot.addEventListener("contextlost", handleCanvasContextLost, true);
+    contextRoot.addEventListener("contextrestored", handleCanvasContextRestored, true);
+    contextRoot.addEventListener("webglcontextlost", handleCanvasContextLost, true);
+    contextRoot.addEventListener("webglcontextrestored", handleCanvasContextRestored, true);
 
-    const skipEscapeSequence = (data: string, start: number): number => {
-      const next = data[start];
-      if (!next) return start;
-      if (next === "[") {
-        let i = start + 1;
-        while (i < data.length) {
-          const ch = data[i];
-          if (ch >= "@" && ch <= "~") return i + 1;
-          i += 1;
-        }
-        return i;
-      }
-      if (next === "]") {
-        let i = start + 1;
-        while (i < data.length) {
-          const ch = data[i];
-          if (ch === "\u0007") return i + 1;
-          if (ch === "\u001b" && data[i + 1] === "\\") return i + 2;
-          i += 1;
-        }
-        return i;
-      }
-      if (next === "P" || next === "^" || next === "_") {
-        let i = start + 1;
-        while (i < data.length) {
-          if (data[i] === "\u001b" && data[i + 1] === "\\") return i + 2;
-          i += 1;
-        }
-        return i;
-      }
-      return start + 1;
-    };
-
-    const ingestUserInputForCommandDetection = (data: string) => {
-      let buffer = commandBufferRef.current;
-      const submitted: string[] = [];
-
-      let i = 0;
-      while (i < data.length) {
-        const ch = data[i];
-        if (ch === "\r") {
-          if (data[i + 1] === "\n") i += 1;
-          submitted.push(buffer);
-          buffer = "";
-          i += 1;
-          continue;
-        }
-        if (ch === "\n") {
-          submitted.push(buffer);
-          buffer = "";
-          i += 1;
-          continue;
-        }
-        if (ch === "\u007f" || ch === "\b") {
-          buffer = buffer.slice(0, -1);
-          i += 1;
-          continue;
-        }
-        if (ch === "\u0015") {
-          buffer = "";
-          i += 1;
-          continue;
-        }
-        if (ch === "\u001b") {
-          i = skipEscapeSequence(data, i + 1);
-          continue;
-        }
-        if (ch < " " || ch === "\u007f") {
-          i += 1;
-          continue;
-        }
-        if (buffer.length < 8192) {
-          buffer += ch;
-        }
-        i += 1;
-      }
-
-      commandBufferRef.current = buffer;
-
-      for (const line of submitted) {
-        const trimmed = line.trim();
-        if (!trimmed) continue;
-        onCommandChangeRef.current?.(props.id, trimmed, "input");
-      }
-    };
+    const draft = new TerminalCommandDraft(startsAgent);
 
     if (props.persistent) {
       const sendZellij = (data: string) => writeToSession(data, "ui");
@@ -817,14 +1134,6 @@ function SessionTerminal(props: SessionTerminalProps) {
         const key = event.key;
         // Let Cmd+F / Ctrl+Shift+F bubble to global handler
         if ((event.metaKey && key.toLowerCase() === "f") || (event.ctrlKey && event.shiftKey && key.toLowerCase() === "f")) return false;
-        const isCopy =
-          (event.metaKey || (event.ctrlKey && event.shiftKey)) &&
-          !event.altKey &&
-          key.toLowerCase() === "c";
-        if (isCopy && term.hasSelection()) {
-          void copyToClipboard(term.getSelection());
-          return false;
-        }
         const isPageUp = key === "PageUp";
         const isPageDown = key === "PageDown";
         const isHome = key === "Home";
@@ -865,38 +1174,12 @@ function SessionTerminal(props: SessionTerminalProps) {
 
         return true;
       });
-      term.onData((data) => {
-        if (!isTerminalReport(data)) onUserInputRef.current?.(props.id);
-        const state = zellijAutoScrollRef.current;
-        if (state.active) {
-          state.active = false;
-          if (data === "\x1b") {
-            void writeToSession("\x1b", "ui");
-          } else {
-            void writeToSession("\x1b", "ui").then(() => writeToSession(data, "user"));
-          }
-        } else {
-          void writeToSession(data, "user");
-        }
-        if (data.includes("\r") || data.includes("\n")) {
-          onUserEnterRef.current?.(props.id);
-        }
-        ingestUserInputForCommandDetection(data);
-      });
     } else {
       term.attachCustomKeyEventHandler((event) => {
         if (event.type !== "keydown") return true;
         const key = event.key;
         // Let Cmd+F / Ctrl+Shift+F bubble to global handler
         if ((event.metaKey && key.toLowerCase() === "f") || (event.ctrlKey && event.shiftKey && key.toLowerCase() === "f")) return false;
-        const isCopy =
-          (event.metaKey || (event.ctrlKey && event.shiftKey)) &&
-          !event.altKey &&
-          key.toLowerCase() === "c";
-        if (isCopy && term.hasSelection()) {
-          void copyToClipboard(term.getSelection());
-          return false;
-        }
         if (event.metaKey && event.shiftKey) {
           const isUp = key === "ArrowUp";
           const isDown = key === "ArrowDown";
@@ -912,28 +1195,34 @@ function SessionTerminal(props: SessionTerminalProps) {
         }
         return true;
       });
-      term.onData((data) => {
-        void writeToSession(data, "user");
-        if (!isTerminalReport(data)) onUserInputRef.current?.(props.id);
-        if (data.includes("\r") || data.includes("\n")) {
-          onUserEnterRef.current?.(props.id);
-        }
-        ingestUserInputForCommandDetection(data);
-      });
     }
 
-	    termRef.current = term;
-	    fitRef.current = fit;
+    term.onData((data) => {
+      if (isTerminalReport(data)) {
+        // Focus changes and protocol replies aren't user input. In particular
+        // a project switch must not exit persistent-terminal scroll mode.
+        void writeToSession(data, "system");
+        return;
+      }
+      const scroll = zellijAutoScrollRef.current;
+      onUserInputRef.current?.(props.id);
+      if (props.persistent && scroll.active) {
+        scroll.active = false;
+        // Reserve both writes now. Waiting for ESC before queuing the first
+        // key would allow a later keystroke or paste to jump ahead of it.
+        void writeToSession("\x1b", "ui");
+        if (data === "\x1b") return;
+      }
+      void writeToSession(data, "user");
+      if (data.includes("\r") || data.includes("\n")) onUserEnterRef.current?.(props.id);
+      const submitted = draft.ingest(data);
+      if (submitted) onCommandChangeRef.current?.(props.id, submitted);
+    });
+
+    termRef.current = term;
 
     const oscDisposables: Array<{ dispose: () => void }> = [];
-    const reportCwd = (cwd: string) => {
-      if (!cwd) return;
-      onCwdChangeRef.current?.(props.id, cwd);
-    };
-    const reportCommand = (commandLine: string, source: "osc" | "osc133" = "osc") => {
-      onCommandChangeRef.current?.(props.id, commandLine, source);
-    };
-
+    const status = new ShellStatusQueue(next => onShellStatusRef.current?.(props.id, next));
     const parseFileUrlPath = (data: string): string | null => {
       if (!data.startsWith("file://")) return null;
       const rest = data.slice("file://".length);
@@ -950,13 +1239,13 @@ function SessionTerminal(props: SessionTerminalProps) {
     // --- OSC 133 (FinalTerm) shell integration ---
     const shellInt = new SessionShellIntegration();
     shellIntRef.current = shellInt;
-    const osc133Decorations: Array<{ dispose: () => void }> = [];
+    const pendingExitDecorations = new Map<number, CommandBlock>();
+    let exitDecorationFrame: number | undefined;
     const blockDecoMap = new Map<number, { dispose: () => void }>();
     let osc133Disposed = false;
 
     const createExitDecoration = (block: CommandBlock) => {
-      if (osc133Disposed) return;
-      if (blockDecoMap.has(block.id)) return;
+      if (osc133Disposed || block.promptMarker.isDisposed || blockDecoMap.has(block.id)) return;
       try {
         const deco = term.registerDecoration({
           marker: block.promptMarker,
@@ -967,7 +1256,6 @@ function SessionTerminal(props: SessionTerminalProps) {
         });
         if (!deco) return;
         blockDecoMap.set(block.id, deco);
-        osc133Decorations.push(deco);
         const isSuccess = block.exitCode === 0;
         deco.onRender((el) => {
           if (el.dataset.osc133Init) return;
@@ -988,29 +1276,28 @@ function SessionTerminal(props: SessionTerminalProps) {
     };
 
     let pendingWorkingDeco: { dispose: () => void } | null = null;
-    let workingDecoBlockId: number | null = null;
+    let workingDecorationFrame: number | undefined;
 
     shellInt.setOnBlockEvicted((blockId) => {
+      pendingExitDecorations.delete(blockId);
       const deco = blockDecoMap.get(blockId);
       if (deco) {
         blockDecoMap.delete(blockId);
-        const idx = osc133Decorations.indexOf(deco);
-        if (idx >= 0) osc133Decorations.splice(idx, 1);
         // Defer disposal to avoid re-entrant issues during xterm marker teardown
         queueMicrotask(() => { try { deco.dispose(); } catch {} });
       }
     });
 
     const disposeWorkingDeco = () => {
+      if (workingDecorationFrame !== undefined) cancelAnimationFrame(workingDecorationFrame);
+      workingDecorationFrame = undefined;
       if (!pendingWorkingDeco) return;
       pendingWorkingDeco.dispose();
-      const idx = osc133Decorations.indexOf(pendingWorkingDeco);
-      if (idx >= 0) osc133Decorations.splice(idx, 1);
       pendingWorkingDeco = null;
     };
 
     const createWorkingDecoration = (block: CommandBlock) => {
-      if (osc133Disposed) return;
+      if (osc133Disposed || block.promptMarker.isDisposed) return;
       disposeWorkingDeco();
       try {
         const deco = term.registerDecoration({
@@ -1022,7 +1309,6 @@ function SessionTerminal(props: SessionTerminalProps) {
         });
         if (!deco) return;
         pendingWorkingDeco = deco;
-        osc133Decorations.push(deco);
         deco.onRender((el) => {
           if (el.dataset.osc133Init) return;
           el.dataset.osc133Init = "1";
@@ -1036,7 +1322,7 @@ function SessionTerminal(props: SessionTerminalProps) {
 	      oscDisposables.push(
 	        term.parser.registerOscHandler(7, (data) => {
 	          const path = parseFileUrlPath(data);
-	          if (path) reportCwd(path);
+	          if (path) status.directory(path);
 	          return true;
 	        }),
 	      );
@@ -1045,7 +1331,7 @@ function SessionTerminal(props: SessionTerminalProps) {
           const cwdPrefix = "CurrentDir=";
           if (data.startsWith(cwdPrefix)) {
             const cwd = data.slice(cwdPrefix.length);
-            reportCwd(cwd);
+            status.directory(cwd);
             return true;
           }
 
@@ -1053,7 +1339,7 @@ function SessionTerminal(props: SessionTerminalProps) {
           if (data.startsWith(cmdPrefix)) {
             const cmd = data.slice(cmdPrefix.length);
             osc1337CommandSeen = Boolean(cmd.trim());
-            reportCommand(cmd, "osc");
+            status.command(cmd, "osc");
             return true;
           }
 
@@ -1069,8 +1355,7 @@ function SessionTerminal(props: SessionTerminalProps) {
               osc1337CommandSeen = false;
               shellInt.handlePromptStart(term);
               disposeWorkingDeco();
-              // Defer React callback out of the write pipeline
-              queueMicrotask(() => reportCommand("", "osc133"));
+              status.command("", "osc133");
               // Notify MCP/API listeners that the shell is idle at prompt
               notifyStateChange("shell.prompt_ready", {
                 sessionId: props.id,
@@ -1091,61 +1376,46 @@ function SessionTerminal(props: SessionTerminalProps) {
               // OSC 1337;Command= (e.g. bash emits 133;C without 1337;Command=,
               // while zsh/nushell emit exact 1337;Command= right before 133;C).
               if (!osc1337CommandSeen) {
-                queueMicrotask(() => {
-                  if (osc1337CommandSeen) return;
-                  const nextCommand =
-                    (pending ? shellInt.getCommandText(term, pending) : null) ||
-                    commandBufferRef.current;
-                  if (nextCommand?.trim()) reportCommand(nextCommand, "osc133");
-                });
+                const text = pending?.commandText || draft.text;
+                if (text?.trim()) status.command(text, "osc133");
               }
-              if (pending?.commandMarker) {
-                workingDecoBlockId = pending.id;
-                const expectedId = pending.id;
-                requestAnimationFrame(() => {
-                  if (workingDecoBlockId === expectedId) {
-                    createWorkingDecoration(pending);
-                  }
+              if (pending?.commandMarker && workingDecorationFrame === undefined) {
+                workingDecorationFrame = requestAnimationFrame(() => {
+                  workingDecorationFrame = undefined;
+                  if (shellInt.pendingBlock === pending && !pending.endMarker) createWorkingDecoration(pending);
                 });
               }
               break;
             }
             case "D": {
               osc1337CommandSeen = false;
-              workingDecoBlockId = null;
               disposeWorkingDeco();
               const exitStr = data.length > 2 ? data.slice(2) : "0";
               const exitCode = parseInt(exitStr, 10) || 0;
-              shellInt.handleCommandFinished(term, exitCode);
-              // Defer decoration creation and IPC serialization fully outside
-              // the synchronous xterm write/parser pipeline.
-              const completed = shellInt.completedBlocks;
-              if (completed.length > 0) {
-                const lastBlock = completed[completed.length - 1];
-                const durationMs =
-                  lastBlock.startedAt != null && lastBlock.finishedAt != null
-                    ? Math.max(0, lastBlock.finishedAt - lastBlock.startedAt)
-                    : null;
-                requestAnimationFrame(() => {
-                  if (osc133Disposed) return;
-                  createExitDecoration(lastBlock);
-                  const serialized = shellInt.serializeBlock(term, lastBlock, {
-                    maxOutputLines: 512,
-                    maxOutputChars: 64 * 1024,
-                  });
-                  notifyStateChange("shell.command_complete", {
-                    sessionId: props.id,
-                    ...serialized,
-                  });
-                  onCommandFinishedRef.current?.(
-                    props.id,
-                    exitCode,
-                    durationMs,
-                    serialized.command || null,
+              const block = shellInt.handleCommandFinished(term, exitCode);
+              if (block) {
+                // Capture before the next prompt can overwrite this row or
+                // evict the markers. Only visual decoration needs a frame.
+                const serialized = shellInt.serializeBlock(term, block, {
+                  maxOutputLines: 512,
+                  maxOutputChars: 64 * 1024,
+                });
+                notifyStateChange("shell.command_complete", { sessionId: props.id, ...serialized });
+                queueMicrotask(() => {
+                  if (!osc133Disposed) onCommandFinishedRef.current?.(
+                    props.id, exitCode, serialized.durationMs, serialized.command || null,
                   );
                 });
+                if (!block.promptMarker.isDisposed) {
+                  pendingExitDecorations.set(block.id, block);
+                  exitDecorationFrame ??= requestAnimationFrame(() => {
+                    exitDecorationFrame = undefined;
+                    for (const entry of pendingExitDecorations.values()) createExitDecoration(entry);
+                    pendingExitDecorations.clear();
+                  });
+                }
               }
-              queueMicrotask(() => reportCommand("", "osc133"));
+              status.command("", "osc133");
               break;
             }
           }
@@ -1200,95 +1470,68 @@ function SessionTerminal(props: SessionTerminalProps) {
 	      // keep zellij's alternate screen behavior intact
 	    }
 
-	    function scheduleResize() {
-	      if (!activeRef.current) {
-	        needsResizeRef.current = true;
-	        return;
-	      }
-	      if (resizeRafRef.current !== null) return;
-	      if (resizeTimeoutRef.current !== null) return;
-	      if (resizeCooldownRef.current) return;
+    // ResizeObserver only marks the grid dirty. A single queued frame fits
+    // the latest dimensions. Pointer release bypasses the drag rate limit.
+    let lastFit = -Infinity;
+    function tryFit() {
+      if (!isXtermRendererReady(term)) return false;
+      try {
+        fitAndNotify();
+        resizeRetryCountRef.current = 0;
+        return true;
+      } catch {
+        // Renderer changes can race a fit. Leave the scheduled retry intact.
+        return false;
+      }
+    }
+    function scheduleResize() {
+      if (!activeRef.current || resizeRafRef.current !== null || resizeTimeoutRef.current !== null) return;
+      resizeRafRef.current = window.requestAnimationFrame((time) => {
+        resizeRafRef.current = null;
+        if (!activeRef.current) return;
+        if (time - lastFit < 30) {
+          scheduleResize();
+          return;
+        }
+        if (tryFit()) {
+          lastFit = time;
+          return;
+        }
+        const attempt = ++resizeRetryCountRef.current;
+        if (attempt < 5) return scheduleResize();
+        resizeTimeoutRef.current = window.setTimeout(() => {
+          resizeTimeoutRef.current = null;
+          scheduleResize();
+        }, Math.min(500, 16 * 2 ** Math.min(attempt - 5, 6)));
+      });
+    }
+    requestFit.current = () => {
+      lastFit = -Infinity;
+      scheduleResize();
+    };
 
-	      const attempts = resizeRetryCountRef.current;
-	      if (attempts < 5) {
-	        resizeRafRef.current = window.requestAnimationFrame(() => {
-	          resizeRafRef.current = null;
-	          sendResize();
-	        });
-	        return;
-	      }
-
-	      const exp = Math.min(attempts - 5, 6);
-	      const delay = Math.min(500, 16 * 2 ** exp);
-	      resizeTimeoutRef.current = window.setTimeout(() => {
-	        resizeTimeoutRef.current = null;
-	        sendResize();
-	      }, delay);
-	    }
-
-	    function sendResize() {
-	      const term = termRef.current;
-	      const fit = fitRef.current;
-	      if (!term || !fit) return;
-	      if (!term.element) return;
-	      if (container.clientWidth === 0 || container.clientHeight === 0) return;
-
-	      if (!isXtermRendererReady(term)) {
-	        resizeRetryCountRef.current += 1;
-	        scheduleResize();
-	        return;
-	      }
-
-	      try {
-	        fit.fit();
-	      } catch {
-	        resizeRetryCountRef.current += 1;
-	        scheduleResize();
-	        return;
-	      }
-
-	      resizeRetryCountRef.current = 0;
-	      const { cols, rows } = term;
-	      const last = lastSizeRef.current;
-	      if (last && last.cols === cols && last.rows === rows) return;
-	      lastSizeRef.current = { cols, rows };
-	      onResizeRef.current?.(props.id, { cols, rows });
-	      void resizeSession(cols, rows);
-
-	      // Cooldown: prevent rapid-fire resize during continuous window drag
-	      resizeCooldownRef.current = true;
-	      resizeCooldownTimerRef.current = window.setTimeout(() => {
-	        resizeCooldownTimerRef.current = null;
-	        resizeCooldownRef.current = false;
-	        scheduleResize();
-	      }, 80);
-	    }
-
-	    // Register BEFORE flushing to avoid race with incoming events
-	    props.registry.current.set(props.id, { term, fit, search: searchAddon, shellInt, recoverCanvas });
+    const fitInline = () => {
+      // Take over the pending activation fit only. Continuous pane and
+      // canvas resizes still run on the frame scheduler.
+      if (!activeRef.current || sizing.current.terminalMode || resizeRafRef.current === null) return;
+      if (tryFit()) {
+        window.cancelAnimationFrame(resizeRafRef.current);
+        resizeRafRef.current = null;
+      }
+    };
+    props.registry.current.set(props.id, {
+      term, fit, search: searchAddon, shellInt, fitInline, recoverCanvas,
+      get shown() { return activeRef.current; },
+    });
     onRegistryChangedRef.current?.();
 
-	    // Deliver pre-mount output even if the display is asleep (see 8242f35).
-	    const flushPending = () => {
-	      const term = termRef.current;
-	      if (!term) return;
-	      const buffered = props.pendingData.current.get(props.id);
-	      if (!buffered || buffered.length === 0) {
-	        props.pendingData.current.delete(props.id);
-	        return;
-	      }
-	      // xterm 5 safely queues writes before renderer init — no gate needed
-	      writeTerminalText(term, buffered.length === 1 ? buffered[0] : buffered.join(""));
-	      props.pendingData.current.delete(props.id);
-	    };
-	    flushPendingRef.current = flushPending;
-	    flushPending();
-
-		    // Create ResizeObserver inside useEffect for proper cleanup
-		    const resizeObserver = new ResizeObserver(() => scheduleResize());
-
-		    resizeObserver.observe(container);
-		    scheduleResize();
+    if (props.active && props.shouldFocus !== false && !document.hidden) term.focus();
+    const resizeObserver = new ResizeObserver(scheduleResize);
+    resizeObserver.observe(container);
+    // A monitor change can update the device cell metrics without changing
+    // the window's CSS width or height.
+    window.addEventListener("resize", scheduleResize);
+    scheduleResize();
 
     let wheelCleanup: (() => void) | null = null;
     if (props.persistent) {
@@ -1337,52 +1580,57 @@ function SessionTerminal(props: SessionTerminalProps) {
 	      };
 	    }
 
-		    return () => {
-		      container.removeEventListener("contextlost", handleCanvasContextLost, true);
-		      container.removeEventListener("contextrestored", handleCanvasContextRestored, true);
-		      container.removeEventListener("webglcontextlost", handleCanvasContextLost, true);
-		      container.removeEventListener("webglcontextrestored", handleCanvasContextRestored, true);
-		      clearCanvasRecoveryTimers();
-		      resizeObserver.disconnect();
-		      if (resizeRafRef.current !== null) {
-		        window.cancelAnimationFrame(resizeRafRef.current);
-		      }
-	      if (resizeTimeoutRef.current !== null) {
-	        window.clearTimeout(resizeTimeoutRef.current);
-	      }
-	      osc133Disposed = true;
-	      dismissOsc133ContextMenu();
-	      blockDecoMap.clear();
-	      for (const d of osc133Decorations) d.dispose();
-	      shellInt.setOnBlockEvicted(null);
-	      shellInt.dispose();
-	      shellIntRef.current = null;
-	      for (const d of oscDisposables) d.dispose();
-	      props.registry.current.delete(props.id);
+    return () => {
+      contextRoot.removeEventListener("contextlost", handleCanvasContextLost, true);
+      contextRoot.removeEventListener("contextrestored", handleCanvasContextRestored, true);
+      contextRoot.removeEventListener("webglcontextlost", handleCanvasContextLost, true);
+      contextRoot.removeEventListener("webglcontextrestored", handleCanvasContextRestored, true);
+      clearCanvasRecoveryTimers();
+      resizeObserver.disconnect();
+      window.removeEventListener("resize", scheduleResize);
+      requestFit.current = () => {};
+      if (resizeRafRef.current !== null) {
+        window.cancelAnimationFrame(resizeRafRef.current);
+      }
+      if (resizeTimeoutRef.current !== null) {
+        window.clearTimeout(resizeTimeoutRef.current);
+      }
+      osc133Disposed = true;
+      status.dispose();
+      dismissOsc133ContextMenu();
+      if (exitDecorationFrame !== undefined) cancelAnimationFrame(exitDecorationFrame);
+      pendingExitDecorations.clear();
+      disposeWorkingDeco();
+      for (const d of blockDecoMap.values()) d.dispose();
+      blockDecoMap.clear();
+      shellInt.setOnBlockEvicted(null);
+      shellInt.dispose();
+      shellIntRef.current = null;
+      for (const d of oscDisposables) d.dispose();
+      props.registry.current.delete(props.id);
       onRegistryChangedRef.current?.();
-	      props.pendingData.current.delete(props.id);
-	      wheelCleanup?.();
-	      searchAddon.dispose();
-	      try { canvasAddonRef.current?.dispose(); } catch { /* best-effort */ }
-	      canvasAddonRef.current = null;
-        recoverCanvasRef.current = () => {};
-	      deferredCanvasRecoveryRef.current = null;
-	      queuedCanvasRecoveryRef.current = null;
-	      canvasRecoveryInProgressRef.current = false;
-	      term.dispose();
-	      termRef.current = null;
-	      fitRef.current = null;
-	      flushPendingRef.current = () => {};
-	      resizeRafRef.current = null;
-	      resizeTimeoutRef.current = null;
-	      resizeRetryCountRef.current = 0;
-	      if (resizeCooldownTimerRef.current !== null) {
-	        window.clearTimeout(resizeCooldownTimerRef.current);
-	        resizeCooldownTimerRef.current = null;
-	      }
-	      resizeCooldownRef.current = false;
-	    };
-	  }, [props.id, props.persistent, props.registry, props.pendingData]);
+      wheelCleanup?.();
+      searchAddon.dispose();
+      canvasLease.current?.dispose();
+      canvasLease.current = null;
+      try { canvasAddonRef.current?.dispose(); } catch { /* best-effort */ }
+      canvasAddonRef.current = null;
+      recoverCanvasRef.current = () => {};
+      deferredCanvasRecoveryRef.current = null;
+      queuedCanvasRecoveryRef.current = null;
+      canvasRecoveryInProgressRef.current = false;
+      disposeClipboard();
+      disposeViewportSync?.();
+      term.textarea?.removeEventListener("blur", onBlur);
+      cancelResume();
+      screen?.removeEventListener("canvas-present", presented);
+      term.dispose();
+      termRef.current = null;
+      resizeRafRef.current = null;
+      resizeTimeoutRef.current = null;
+      resizeRetryCountRef.current = 0;
+    };
+  }, [props.id, props.persistent, props.registry]);
 
   React.useLayoutEffect(() => {
     if (!props.active) return;
@@ -1403,70 +1651,36 @@ function SessionTerminal(props: SessionTerminalProps) {
     }
   }, [props.active, props.id, props.registry]);
 
-  useEffect(() => {
-    if (!props.active) return;
-    needsResizeRef.current = false;
-    flushPendingRef.current();
+  React.useLayoutEffect(() => {
     const term = termRef.current;
-    const fit = fitRef.current;
-    const container = containerRef.current;
-    if (!term || !fit || !container) return;
+    if (!props.active || !term) return;
+    term.refresh(0, term.rows - 1);
+    if (!sizing.current.terminalMode && canvasLease.current) return paintInlineOnFirstLayout(term);
+  }, [props.active, props.id]);
 
-    let cancelled = false;
-	    const attemptFit = (attemptsLeft: number) => {
-	      if (cancelled) return;
-	      if (container.clientWidth === 0 || container.clientHeight === 0) {
-	        if (attemptsLeft > 0) {
-	          window.requestAnimationFrame(() => attemptFit(attemptsLeft - 1));
-	        }
-	        return;
-	      }
-	      if (!isXtermRendererReady(term)) {
-	        if (attemptsLeft > 0) {
-	          window.requestAnimationFrame(() => attemptFit(attemptsLeft - 1));
-	        }
-	        return;
-	      }
-
-	      if (props.shouldFocus !== false) {
-	        try {
-	          term.focus();
-	        } catch {
-	          if (attemptsLeft > 0) {
-	            window.requestAnimationFrame(() => attemptFit(attemptsLeft - 1));
-	          }
-	          return;
-	        }
-	      }
-	      try {
-	        fit.fit();
-	      } catch {
-	        if (attemptsLeft > 0) {
-	          window.requestAnimationFrame(() => attemptFit(attemptsLeft - 1));
-	        }
-	        return;
-	      }
-      try {
-        term.refresh(0, Math.max(0, term.rows - 1));
-      } catch {
-        // best-effort redraw
-      }
-	      const { cols, rows } = term;
-	      const last = lastSizeRef.current;
-	      if (!last || last.cols !== cols || last.rows !== rows) {
-	        lastSizeRef.current = { cols, rows };
-	        onResizeRef.current?.(props.id, { cols, rows });
-	        void invoke("resize_session", { id: props.id, cols, rows }).catch((err) => {
-            onTransportErrorRef.current?.(props.id, "resize", formatInvokeError(err));
-          });
+  // Mounting creates the terminal in a passive effect. On a warm switch
+  // transfer input in the commit itself, before measuring the new surface.
+  React.useLayoutEffect(() => {
+    if (!props.active || props.shouldFocus === false) return;
+    if (!document.hidden) {
+      termRef.current?.focus();
+      return;
+    }
+    // Focusing a textarea forces WebKit to lay out an occluded document.
+    // Only the last requested pane needs focus on return. Leave a newer
+    // focus choice (for example a modal or editor) alone.
+    const previous = document.activeElement;
+    const focusOnReturn = () => {
+      if (document.hidden) return;
+      document.removeEventListener("visibilitychange", focusOnReturn);
+      if (!activeRef.current) return;
+      if (document.activeElement === previous || document.activeElement === document.body) {
+        termRef.current?.focus();
       }
     };
-
-    attemptFit(8);
-    return () => {
-      cancelled = true;
-    };
-  }, [props.active, props.shouldFocus, props.id]);
+    document.addEventListener("visibilitychange", focusOnReturn);
+    return () => document.removeEventListener("visibilitychange", focusOnReturn);
+  }, [props.active, props.shouldFocus, props.id, props.persistent, props.registry]);
 
   useEffect(() => {
     const term = termRef.current;
@@ -1487,13 +1701,7 @@ function SessionTerminal(props: SessionTerminalProps) {
     }
   }, [props.uiTheme]);
 
-  useEffect(() => {
-    const term = termRef.current;
-    if (!term) return;
-    term.options.disableStdin = props.readOnly;
-  }, [props.readOnly]);
-
-  return <div ref={containerRef} style={{ height: "100%", width: "100%" }} />;
+  return <div ref={containerRef} className="terminalSurface" />;
 }
 
 export default React.memo(SessionTerminal);

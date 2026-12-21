@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { Modal } from "../../ui";
-import { bindingsBySection, formatCombo, IS_MAC } from "../../keymap";
+import { ShortcutGuide } from "./ShortcutsModal";
 import type { ShellChoice, ShellInfo } from "../../shells";
 
 type ThemeOption = { id: string; label: string };
@@ -171,19 +171,7 @@ export function SettingsModal(props: SettingsModalProps) {
           {section === "keyboard" && (
             <div className="settingsSection">
               <div className="settingsSectionTitle">Keyboard shortcuts</div>
-              <div className="shortcutsGrid">
-                {bindingsBySection().map((group) => (
-                  <div key={group.section} className="shortcutsSection">
-                    <div className="shortcutsSectionTitle">{group.section}</div>
-                    {group.bindings.map((b) => (
-                      <div key={b.id} className="shortcutsRow">
-                        <span className="shortcutsLabel">{b.title}</span>
-                        <kbd className="shortcutsKeys">{formatCombo(b, IS_MAC)}</kbd>
-                      </div>
-                    ))}
-                  </div>
-                ))}
-              </div>
+              <ShortcutGuide />
             </div>
           )}
 
@@ -194,7 +182,7 @@ export function SettingsModal(props: SettingsModalProps) {
                 <button type="button" className="btn" onClick={onOpenSecureStorage}>
                   Secure storage settings…
                 </button>
-                <div className="hint">How session recordings and saved state are encrypted.</div>
+                <div className="hint">Manage encryption for environments, asset templates, VNC passwords and recording inputs.</div>
               </div>
               <div className="settingsButtonRow">
                 <button type="button" className="btn" onClick={onOpenUpdates}>

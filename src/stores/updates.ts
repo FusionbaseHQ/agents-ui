@@ -8,7 +8,7 @@ import type { UpdateCheckState } from "../components/modals/UpdateModal";
 export type AppInfo = { name: string; version: string; homepage?: string | null };
 
 /** The app's GitHub repo. bundle.homepage overrides it when set (e.g. forks). */
-const DEFAULT_REPO_URL = "https://github.com/FusionbaseHQ/agents-ui";
+const DEFAULT_REPO = { owner: "FusionbaseHQ", repo: "agents-ui" };
 
 type UpdatesState = {
   appInfo: AppInfo | null;
@@ -42,111 +42,99 @@ export function useUpdatesStore(): UpdatesState {
 }
 
 export function parseGithubRepo(value: string | null | undefined): { owner: string; repo: string } | null {
-  const raw = value?.trim() ?? "";
+  const raw = value?.trim();
   if (!raw) return null;
-
-  const direct = raw.match(/^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)(?:\.git)?\/?$/);
-  if (direct) {
-    return { owner: direct[1], repo: direct[2] };
+  let parts = raw.replace(/\/$/, "").split("/");
+  if (raw.includes("://")) {
+    try {
+      const url = new URL(raw);
+      if (url.origin !== "https://github.com" || url.username || url.password) return null;
+      parts = url.pathname.slice(1).split("/", 2);
+    } catch {
+      return null;
+    }
   }
-
-  try {
-    const url = new URL(raw);
-    if (url.hostname !== "github.com") return null;
-    const parts = url.pathname.split("/").filter(Boolean);
-    if (parts.length < 2) return null;
-    let repo = parts[1];
-    if (repo.endsWith(".git")) repo = repo.slice(0, -4);
-    return { owner: parts[0], repo };
-  } catch {
-    return null;
-  }
+  if (parts.length !== 2) return null;
+  const [owner, name] = parts;
+  const repo = name.replace(/\.git$/i, "");
+  if (!/^[a-z0-9][a-z0-9-]*$/i.test(owner) || !/^[a-z0-9_.-]+$/i.test(repo) || /^\.+$/.test(repo)) return null;
+  return { owner, repo };
 }
 
-function parseSemver(input: string): number[] | null {
-  const match = input.trim().match(/\d+(?:\.\d+)+/);
+export function updateSource(homepage: AppInfo["homepage"]) {
+  const { owner, repo } = parseGithubRepo(homepage) ?? DEFAULT_REPO;
+  const label = owner + "/" + repo;
+  return {
+    label,
+    apiUrl: "https://api.github.com/repos/" + label + "/releases/latest",
+    releaseUrl: "https://github.com/" + label + "/releases/latest",
+  };
+}
+
+// The public channel only offers stable tags. Internal -build.N and release
+// candidates must never trigger an upgrade to an unverified version string.
+function parseVersion(input: string) {
+  const match = input.trim().match(/^v?(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-[0-9a-z-]+(?:\.[0-9a-z-]+)*)?(?:\+[0-9a-z-]+(?:\.[0-9a-z-]+)*)?$/i);
   if (!match) return null;
-  const parts = match[0].split(".").filter(Boolean);
-  const nums = parts.map((p) => Number.parseInt(p, 10));
-  if (nums.some((n) => Number.isNaN(n))) return null;
-  return nums;
+  const parts = match.slice(1, 4).map(Number);
+  return parts.every(Number.isSafeInteger) ? { parts, prerelease: Boolean(match[4]) } : null;
 }
 
-function compareSemver(a: string, b: string): number | null {
-  const pa = parseSemver(a);
-  const pb = parseSemver(b);
-  if (!pa || !pb) return null;
-  const len = Math.max(pa.length, pb.length);
-  for (let i = 0; i < len; i++) {
-    const av = pa[i] ?? 0;
-    const bv = pb[i] ?? 0;
-    if (av !== bv) return av > bv ? 1 : -1;
-  }
-  return 0;
-}
+let infoRequest: Promise<AppInfo | null> | null = null;
+let releaseRequest: Promise<UpdateCheckState> | null = null;
 
-function formatUpdateError(err: unknown): string {
-  if (err instanceof Error) return err.message;
-  return typeof err === "string" ? err : JSON.stringify(err);
-}
-
-/** Fetch app name/version/homepage from the backend (idempotent). */
 export async function fetchAppInfo(): Promise<AppInfo | null> {
-  try {
-    const info = await invoke<AppInfo>("get_app_info");
-    setState({ appInfo: info });
-    return info;
-  } catch {
-    return null;
+  if (state.appInfo) return state.appInfo;
+  if (!infoRequest) {
+    infoRequest = invoke<AppInfo>("get_app_info")
+      .then(info => {
+        setState({ appInfo: info });
+        return info;
+      })
+      .catch(() => null)
+      .finally(() => { infoRequest = null; });
   }
+  return infoRequest;
 }
 
-/** Query the GitHub latest release and compare against the running version. */
-async function queryLatestRelease(): Promise<UpdateCheckState> {
+async function fetchRelease(): Promise<UpdateCheckState> {
   const info = await fetchAppInfo();
-  if (!info) {
-    return { status: "error", message: "Unable to read app info." };
-  }
-
-  const repo = parseGithubRepo(info.homepage) ?? parseGithubRepo(DEFAULT_REPO_URL);
-  if (!repo) {
-    return {
-      status: "error",
-      message: "Update source not configured. Set bundle.homepage to your GitHub repo URL.",
-    };
-  }
-
-  const fallbackReleaseUrl = `https://github.com/${repo.owner}/${repo.repo}/releases/latest`;
-  const apiUrl = `https://api.github.com/repos/${repo.owner}/${repo.repo}/releases/latest`;
-
+  if (!info) return { status: "error", message: "Unable to read the installed version." };
+  const { apiUrl, releaseUrl } = updateSource(info.homepage);
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 12_000);
   try {
     const response = await fetch(apiUrl, {
+      signal: controller.signal,
       headers: { Accept: "application/vnd.github+json" },
     });
     if (!response.ok) {
-      throw new Error(`GitHub API returned ${response.status}`);
+      return { status: "error", message: "GitHub returned HTTP " + response.status + ". Try again later." };
     }
-    const data = (await response.json()) as { tag_name?: string };
-    const tag = data.tag_name?.trim();
-    if (!tag) {
-      return { status: "error", message: "Latest release has no tag name." };
+    const data = await response.json();
+    const tag = typeof data?.tag_name === "string" ? data.tag_name.trim() : "";
+    const latest = parseVersion(tag);
+    const current = parseVersion(info.version);
+    if (!latest || latest.prerelease || data.draft || data.prerelease || !current) {
+      return { status: "error", message: "Could not compare versions. Open the release page to check manually." };
     }
-
-    const current = info.version;
-    const cmp = compareSemver(tag, current);
-
-    const releaseUrl = fallbackReleaseUrl;
-    const isNewer =
-      cmp === null
-        ? tag.trim().replace(/^v/i, "") !== current.trim().replace(/^v/i, "")
-        : cmp > 0;
-
-    return isNewer
-      ? { status: "updateAvailable", latestVersion: tag, releaseUrl }
-      : { status: "upToDate", latestVersion: tag, releaseUrl };
-  } catch (err) {
-    return { status: "error", message: `Update check failed: ${formatUpdateError(err)}` };
+    const i = latest.parts.findIndex((value, index) => value !== current.parts[index]);
+    const newer = i < 0 ? current.prerelease : latest.parts[i] > current.parts[i];
+    return { status: newer ? "updateAvailable" : "upToDate", latestVersion: tag, releaseUrl };
+  } catch {
+    return { status: "error", message: controller.signal.aborted
+      ? "The update check timed out. Try again later."
+      : "Could not check GitHub Releases. Check your connection and try again." };
+  } finally {
+    clearTimeout(timeout);
   }
+}
+
+// A manual check can join the delayed startup check without starting a second
+// request or letting a slow response overwrite a more recent result.
+function queryLatestRelease() {
+  if (!releaseRequest) releaseRequest = fetchRelease().finally(() => { releaseRequest = null; });
+  return releaseRequest;
 }
 
 /** Explicit check (Updates dialog / ⌘K): shows progress and surfaces errors. */

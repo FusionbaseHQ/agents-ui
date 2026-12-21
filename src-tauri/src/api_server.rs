@@ -1,4 +1,4 @@
-use crate::api_bridge::ApiEventBus;
+use crate::api_bridge::SocketEvents;
 use crate::api_discovery;
 use crate::api_handlers::HandlerContext;
 use crate::api_types::*;
@@ -97,15 +97,17 @@ struct ConnectionState {
     authenticated: bool,
     session_id: String,
     auth_failures: u32,
-    subscriptions: HashMap<String, Subscription>,
+    subscriptions: HashMap<String, Arc<Subscription>>,
+    events: SocketEvents,
     rate_read: RateLimiter,
     rate_write: RateLimiter,
     rate_terminal: RateLimiter,
 }
 
 impl ConnectionState {
-    fn new() -> Self {
+    fn new(events: SocketEvents) -> Self {
         Self {
+            events,
             authenticated: false,
             session_id: String::new(),
             auth_failures: 0,
@@ -114,6 +116,10 @@ impl ConnectionState {
             rate_write: RateLimiter::new(WRITE_RATE, WRITE_BURST),
             rate_terminal: RateLimiter::new(TERMINAL_RATE, TERMINAL_BURST),
         }
+    }
+
+    fn update_events(&self) {
+        self.events.update(self.subscriptions.values().cloned().collect());
     }
 
     fn check_rate(&mut self, category: RateCategory) -> bool {
@@ -210,10 +216,6 @@ async fn run_server(
     let token = Arc::new(token);
     let ctx = Arc::new(HandlerContext::new(app_handle.clone()));
 
-    // The PTY publishes to this bus independently of either API server.
-    let event_bus = app_handle.state::<ApiEventBus>().inner().clone();
-    let event_sender = event_bus.sender().clone();
-
     loop {
         tokio::select! {
             result = listener.accept() => {
@@ -228,10 +230,9 @@ async fn run_server(
 
                 let token = token.clone();
                 let ctx = ctx.clone();
-                let event_rx = event_sender.subscribe();
 
                 tokio::spawn(async move {
-                    handle_connection(stream, token, ctx, event_rx).await;
+                    handle_connection(stream, token, ctx).await;
                     ACTIVE_CONNECTIONS.fetch_sub(1, Ordering::Relaxed);
                 });
             }
@@ -253,14 +254,14 @@ async fn handle_connection(
     stream: tokio::net::UnixStream,
     token: Arc<String>,
     ctx: Arc<HandlerContext>,
-    mut event_rx: broadcast::Receiver<StateChangeNotification>,
 ) {
     let _conn_id = CONN_COUNTER.fetch_add(1, Ordering::Relaxed);
     let (reader, writer) = stream.into_split();
     let mut reader = BufReader::new(reader);
     let writer = Arc::new(Mutex::new(writer));
 
-    let state = Arc::new(Mutex::new(ConnectionState::new()));
+    let (events, mut event_rx) = ctx.event_bus.subscribe();
+    let state = Arc::new(Mutex::new(ConnectionState::new(events)));
 
     // Channel for sending responses/notifications to the writer task
     let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(256);
@@ -293,12 +294,10 @@ async fn handle_connection(
                     }
 
                     // Extract session_id from event data for filtering
-                    let session_id = notification.data.get("sessionId")
-                        .and_then(|v| v.as_str())
-                        .map(String::from);
+                    let session_id = notification.data.session_id();
 
                     for sub in state.subscriptions.values() {
-                        if sub.matches(&notification.event, session_id.as_deref()) {
+                        if sub.matches(&notification.event, session_id) {
                             // A slow client gets an explicit gap notice as soon
                             // as its channel has room again, so dropped events
                             // are never silent — external tools know to re-sync.
@@ -315,14 +314,11 @@ async fn handle_connection(
                                 }
                             }
                             let payload = EventPayload {
-                                subscription_id: sub.id.clone(),
-                                event: notification.event.clone(),
-                                data: notification.data.clone(),
+                                subscription_id: &sub.id,
+                                event: &notification.event,
+                                data: &notification.data,
                             };
-                            let notif = JsonRpcNotification::new(
-                                "event",
-                                serde_json::to_value(&payload).unwrap_or_default(),
-                            );
+                            let notif = JsonRpcNotification::new("event", payload);
                             if let Ok(mut bytes) = serde_json::to_vec(&notif) {
                                 bytes.push(b'\n');
                                 if out_tx_events.try_send(bytes).is_err() {
@@ -539,7 +535,8 @@ fn handle_subscribe(
         filter: params.filter,
     };
 
-    state.subscriptions.insert(sub_id.clone(), subscription);
+    state.subscriptions.insert(sub_id.clone(), Arc::new(subscription));
+    state.update_events();
 
     JsonRpcResponse::success(
         request.id.clone(),
@@ -566,6 +563,7 @@ fn handle_unsubscribe(
     };
 
     state.subscriptions.remove(&params.subscription_id);
+    state.update_events();
     JsonRpcResponse::success(request.id.clone(), serde_json::Value::Null)
 }
 
@@ -586,6 +584,76 @@ fn rand_id() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unrelated_terminal_floods_cannot_fill_a_filtered_socket_channel() {
+        let api = crate::api_bridge::ApiEventBus::default();
+        let (quiet, mut selected) = api.subscribe();
+        let (all, mut stalled) = api.subscribe();
+        let mut state = ConnectionState::new(quiet);
+        let mut listener = ConnectionState::new(all);
+        let request = |params| JsonRpcRequest {
+            jsonrpc: "2.0".into(),
+            id: None,
+            method: "app.subscribe".into(),
+            params,
+        };
+        let filtered = handle_subscribe(
+            &request(serde_json::json!({
+                "events":["*"], "filter":{"sessionId":"q"}
+            })),
+            &mut state,
+        )
+        .result
+        .unwrap();
+        handle_subscribe(
+            &request(serde_json::json!({"events":["sessions.output"]})),
+            &mut listener,
+        );
+
+        let mut quiet = api.terminal(Arc::from("q"));
+        let mut loud = api.terminal(Arc::from("l"));
+        let text = Arc::new("one".to_owned());
+        quiet.output(&text);
+        for _ in 0..10_000 {
+            loud.output(&text);
+        }
+        assert!(matches!(
+            stalled.try_recv(),
+            Err(broadcast::error::TryRecvError::Lagged(_))
+        ));
+        let item = selected.try_recv().unwrap();
+        assert_eq!(item.data.session_id(), Some("q"));
+        assert!(selected.is_empty());
+        api.publish(
+            serde_json::from_value(serde_json::json!({
+                "event": "sessions.output", "data": {"sessionId":"q","output":"ok","custom":5}
+            }))
+            .unwrap(),
+        );
+        assert_eq!(
+            serde_json::to_value(&selected.try_recv().unwrap().data).unwrap()["custom"],
+            5
+        );
+        for _ in 0..500 {
+            api.exit_event("l", Some(5));
+            api.publish(serde_json::from_value(serde_json::json!({
+                "event":"shell.command_complete", "data":{"sessionId":"l"}
+            })).unwrap());
+        }
+        api.exit_event("q", Some(5));
+        assert_eq!(selected.try_recv().unwrap().event, "sessions.exit");
+        handle_unsubscribe(&request(filtered), &mut state);
+        quiet.output(&text);
+        api.exit_event("q", Some(5));
+        assert!(selected.is_empty());
+        drop(listener);
+        drop(state);
+        assert!(matches!(
+            selected.try_recv(),
+            Err(broadcast::error::TryRecvError::Closed)
+        ));
+    }
 
     #[tokio::test]
     async fn read_bounded_line_reads_normal_and_rejects_oversized() {

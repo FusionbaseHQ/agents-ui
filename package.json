@@ -1,7 +1,7 @@
 {
   "name": "agents-ui-desktop",
   "private": true,
-  "version": "0.13.0",
+  "version": "0.14.0",
   "type": "module",
   "scripts": {
     "dev": "vite --port 1420 --strictPort",
@@ -14,6 +14,7 @@
   "dependencies": {
     "@crabnebula/tauri-plugin-drag": "^2.1.0",
     "@monaco-editor/react": "^4.7.0",
+    "@novnc/novnc": "1.4.0",
     "@tauri-apps/api": "2.11.1",
     "@tauri-apps/plugin-dialog": "^2.7.0",
     "@xterm/addon-search": "^0.16.0",

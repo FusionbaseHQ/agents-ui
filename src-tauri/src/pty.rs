@@ -1,5 +1,10 @@
+mod batch;
+pub(crate) mod input;
+pub(crate) mod output;
+mod replay;
+use replay::{PtyReplayBuffer, PtyReplayChunk};
+
 use crate::api_bridge::ApiEventBus;
-use crate::api_types::StateChangeNotification;
 use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
@@ -80,6 +85,7 @@ impl EvictedPersistFilter {
 #[derive(Default)]
 struct RendererDeliveryState {
     listener_id: Option<String>,
+    streams: Option<HashMap<String, Arc<output::Stream>>>,
     // Live exit events stay here until the frontend explicitly discards the
     // exited tab. A native renderer-termination notification atomically
     // promotes every retained entry into recovery tombstones.
@@ -99,6 +105,7 @@ struct RendererDeliveryState {
 // (and may harmlessly be in both; sequence numbers let the frontend dedupe).
 static RENDERER_DELIVERY: Mutex<RendererDeliveryState> = Mutex::new(RendererDeliveryState {
     listener_id: None,
+    streams: None,
     pending_live_exits: VecDeque::new(),
     exit_tombstones: VecDeque::new(),
     exit_tombstones_truncated: false,
@@ -117,6 +124,7 @@ struct LoginPathCache {
 #[derive(Default)]
 struct AppStateInner {
     next_id: AtomicU64,
+    schedule_revision: AtomicU64,
     sessions: Mutex<HashMap<String, PtySession>>,
     creating_persist_ids: Mutex<HashSet<String>>,
     session_created: Condvar,
@@ -132,6 +140,26 @@ pub struct AppState {
 }
 
 impl AppState {
+    #[cfg(target_os = "macos")]
+    pub(crate) fn terminal_engine(&self, id: &str) -> Option<Arc<crate::native_canvas::terminal::Engine>> {
+        Some(self.inner.sessions.lock().ok()?.get(id)?.io.engine.clone())
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn try_terminal_engine(&self, id: &str) -> Option<Arc<crate::native_canvas::terminal::Engine>> {
+        Some(self.inner.sessions.try_lock().ok()?.get(id)?.io.engine.clone())
+    }
+
+    pub(crate) fn workspace_counts(&self) -> [usize; 4] {
+        let mut counts = [0; 4];
+        if let Ok(sessions) = self.inner.sessions.lock() {
+            for session in sessions.values() {
+                counts[session.io.schedule.tier() as usize] += 1;
+            }
+        }
+        counts
+    }
+
     /// (launch command, child pid) for every live session. The auto-caffeinate
     /// watcher derives SSH activity from this PTY-table ground truth rather
     /// than trusting frontend session state.
@@ -144,6 +172,62 @@ impl AppState {
             Err(_) => Vec::new(),
         }
     }
+}
+
+/// No layout, output or command data crosses this control channel.
+#[tauri::command]
+pub fn schedule_workspace(
+    webview: tauri::Webview,
+    state: State<'_, AppState>,
+    focused: Option<String>,
+    visible: HashSet<String>,
+    project: HashSet<String>,
+    revision: u64,
+    selection: Option<(bool, u64)>,
+) -> Result<(), String> {
+    if webview.label() != "main" {
+        return Err("Workspace unavailable".into());
+    }
+    let sessions = state.inner.sessions.lock().map_err(|_| "session state unavailable")?;
+    if revision <= state.inner.schedule_revision.fetch_max(revision, Ordering::Relaxed) {
+        return Ok(());
+    }
+    if let Some((cross_project, micros)) = selection {
+        let timing = if cross_project {
+            &crate::workspace::PROJECT_FOCUS
+        } else {
+            &crate::workspace::TAB_FOCUS
+        };
+        timing.record(Duration::from_micros(micros));
+    }
+    for (id, session) in sessions.iter() {
+        let tier = if Some(id) == focused.as_ref() {
+            0
+        } else if visible.contains(id) {
+            1
+        } else if project.contains(id) {
+            2
+        } else {
+            3
+        };
+        session.io.schedule.set(tier);
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[tauri::command]
+pub fn monitor_session(
+    webview: tauri::Webview,
+    state: State<'_, AppState>,
+    id: String,
+    revision: u64,
+    idle_ms: Option<u64>,
+) -> Result<(), String> {
+    if webview.label() != "main" { return Err("Workspace unavailable".into()); }
+    let io = session_io(state.inner.as_ref(), &id)?;
+    io.schedule.monitor.lock().map_err(|_| "Monitor unavailable")?.watch(revision, idle_ms);
+    Ok(())
 }
 
 // Only held by a live PTY. A new WebView can reattach without writing
@@ -171,6 +255,9 @@ struct PtySession {
 
 #[derive(Clone)]
 struct PtySessionIo {
+    schedule: Arc<crate::workspace::Schedule>,
+    #[cfg(target_os = "macos")]
+    engine: Arc<crate::native_canvas::terminal::Engine>,
     master: Arc<Mutex<Box<dyn MasterPty + Send>>>,
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
     write_order: Arc<tokio::sync::Mutex<()>>,
@@ -218,59 +305,13 @@ pub struct SessionInfo {
 #[derive(Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 struct PtyOutput {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ops: Option<Vec<i32>>,
+    meaningful: bool,
     id: Arc<str>,
     persist_id: Option<Arc<str>>,
     sequence: u64,
-    data: String,
-}
-
-#[derive(Debug, Serialize, Clone, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct PtyReplayChunk {
-    pub sequence: u64,
-    pub data: String,
-}
-
-#[derive(Default)]
-struct PtyReplayBuffer {
-    chunks: VecDeque<PtyReplayChunk>,
-    total_bytes: usize,
-    last_sequence: u64,
-    truncated: bool,
-}
-
-impl PtyReplayBuffer {
-    fn append(&mut self, data: &str) -> u64 {
-        self.append_with_limit(data, PTY_REPLAY_MAX_BYTES)
-    }
-
-    fn append_with_limit(&mut self, data: &str, max_bytes: usize) -> u64 {
-        self.last_sequence = self.last_sequence.wrapping_add(1).max(1);
-        let sequence = self.last_sequence;
-        self.total_bytes = self.total_bytes.saturating_add(data.len());
-        self.chunks.push_back(PtyReplayChunk {
-            sequence,
-            data: data.to_string(),
-        });
-
-        while self.total_bytes > max_bytes {
-            let Some(removed) = self.chunks.pop_front() else {
-                self.total_bytes = 0;
-                break;
-            };
-            self.total_bytes = self.total_bytes.saturating_sub(removed.data.len());
-            self.truncated = true;
-        }
-        sequence
-    }
-
-    fn snapshot(&self) -> (Vec<PtyReplayChunk>, u64, bool) {
-        (
-            self.chunks.iter().cloned().collect(),
-            self.last_sequence,
-            self.truncated,
-        )
-    }
+    data: Arc<String>,
 }
 
 #[derive(Serialize, Clone)]
@@ -278,9 +319,12 @@ impl PtyReplayBuffer {
 pub struct SessionReplaySnapshot {
     pub id: String,
     pub persist_id: Option<String>,
+    #[serde(serialize_with = "replay::serialize")]
     pub replay: Vec<PtyReplayChunk>,
     pub replay_through_sequence: u64,
     pub replay_truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replay_after_sequence: Option<u64>,
 }
 
 #[derive(Serialize, Clone)]
@@ -291,6 +335,7 @@ pub struct SessionAttachResult {
     pub adopted: bool,
     pub exited: bool,
     pub exit_code: Option<u32>,
+    #[serde(serialize_with = "replay::serialize")]
     pub replay: Vec<PtyReplayChunk>,
     pub replay_through_sequence: u64,
     pub replay_truncated: bool,
@@ -302,15 +347,25 @@ pub struct SessionExitTombstone {
     #[serde(flatten)]
     pub session: SessionInfo,
     pub exit_code: Option<u32>,
+    #[serde(serialize_with = "replay::serialize")]
     pub replay: Vec<PtyReplayChunk>,
     pub replay_through_sequence: u64,
     pub replay_truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub replay_after_sequence: Option<u64>,
+    #[cfg(target_os = "macos")]
+    #[serde(skip)]
+    history: Option<Arc<crate::native_canvas::terminal::History>>,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RendererListenerReady {
     pub renderer_id: String,
+    pub output_version: Option<u8>,
+    pub batch_adoption: bool,
+    pub binary_input: bool,
+    pub ordered_submit: bool,
     pub sessions: Vec<SessionReplaySnapshot>,
     pub temporary_sessions: Vec<(SessionInfo, TemporaryTerminal)>,
     pub exits: Vec<SessionExitTombstone>,
@@ -329,6 +384,8 @@ struct PtyExit {
     id: String,
     exit_code: Option<u32>,
     renderer_recovery: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    through_sequence: Option<u64>,
 }
 
 fn session_info(id: &str, session: &PtySession) -> SessionInfo {
@@ -368,19 +425,24 @@ fn replay_snapshot(id: &str, session: &PtySession) -> SessionReplaySnapshot {
         replay: chunks,
         replay_through_sequence: through_sequence,
         replay_truncated: truncated,
+        replay_after_sequence: None,
     }
 }
 
-fn session_attach_result(id: &str, session: &PtySession, adopted: bool) -> SessionAttachResult {
-    let snapshot = replay_snapshot(id, session);
+fn session_attach_result(id: &str, session: &PtySession, known: bool) -> SessionAttachResult {
+    let (replay, replay_through_sequence, replay_truncated) = if known {
+        (Vec::new(), 0, false)
+    } else {
+        session.replay.lock().unwrap_or_else(|e| e.into_inner()).snapshot()
+    };
     SessionAttachResult {
         session: session_info(id, session),
-        adopted,
+        adopted: true,
         exited: false,
         exit_code: None,
-        replay: snapshot.replay,
-        replay_through_sequence: snapshot.replay_through_sequence,
-        replay_truncated: snapshot.replay_truncated,
+        replay,
+        replay_through_sequence,
+        replay_truncated,
     }
 }
 
@@ -396,6 +458,9 @@ fn session_exit_tombstone(
         replay: snapshot.replay,
         replay_through_sequence: snapshot.replay_through_sequence,
         replay_truncated: snapshot.replay_truncated,
+        replay_after_sequence: None,
+        #[cfg(target_os = "macos")]
+        history: None,
     }
 }
 
@@ -446,6 +511,20 @@ enum RetainedExitLocation {
     RecoveryTombstone,
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn exited_terminal_history(
+    id: &str,
+) -> Option<Arc<crate::native_canvas::terminal::History>> {
+    RENDERER_DELIVERY
+        .lock()
+        .ok()?
+        .pending_live_exits
+        .iter()
+        .find(|t| t.session.id == id)?
+        .history
+        .clone()
+}
+
 impl RendererDeliveryState {
     fn push_retained_exit(
         &mut self,
@@ -462,7 +541,12 @@ impl RendererDeliveryState {
             .retain(|existing| existing.session.id != tombstone.session.id);
         match location {
             RetainedExitLocation::PendingLive => self.pending_live_exits.push_back(tombstone),
-            RetainedExitLocation::RecoveryTombstone => self.exit_tombstones.push_back(tombstone),
+            RetainedExitLocation::RecoveryTombstone => {
+                // A new renderer searches exactly what its replay restored.
+                #[cfg(target_os = "macos")]
+                let tombstone = SessionExitTombstone { history: None, ..tombstone };
+                self.exit_tombstones.push_back(tombstone);
+            }
         }
 
         while self.pending_live_exits.len() + self.exit_tombstones.len()
@@ -520,13 +604,149 @@ impl RendererDeliveryState {
         renderer_live
     }
 
+    // An acceleration cache for searches of open exited tabs. Never replace
+    // the replay stream or retain a grid after exit. A miss uses xterm.
+    #[cfg(target_os = "macos")]
+    fn index_exit(&mut self, id: &str, history: Arc<crate::native_canvas::terminal::History>) {
+        const BUDGET: usize = crate::native_canvas::terminal::History::EXIT_BUDGET;
+        if history.bytes() > BUDGET {
+            return;
+        }
+        let Some(record) = self
+            .pending_live_exits
+            .iter_mut()
+            .find(|t| t.session.id == id)
+        else {
+            return;
+        };
+        record.history = Some(history);
+        let mut available = BUDGET;
+        for exit in self.pending_live_exits.iter_mut().rev() {
+            if let Some(text) = &exit.history {
+                if text.bytes() <= available {
+                    available -= text.bytes();
+                } else {
+                    exit.history = None;
+                }
+            }
+        }
+    }
+
     fn promote_pending_exits(&mut self) {
         while let Some(pending) = self.pending_live_exits.pop_front() {
             self.push_retained_exit(RetainedExitLocation::RecoveryTombstone, pending);
         }
     }
 
+    fn cancel_streams(&mut self) {
+        if let Some(streams) = self.streams.take() {
+            for stream in streams.into_values() {
+                stream.finish();
+            }
+        }
+    }
+
+    fn page_replays(
+        &mut self,
+        sessions: &mut [SessionReplaySnapshot],
+        exits: &mut [SessionExitTombstone],
+    ) {
+        // Even closed tabs can have a full replay each. Page their histories
+        // without changing the original tombstones used for later adoption.
+        let mut streams = HashMap::with_capacity(sessions.len() + exits.len());
+        let mut defer = |id: &str, replay: &mut Vec<PtyReplayChunk>, exited: bool| {
+            let after = replay.first().map(|chunk| chunk.sequence - 1);
+            let stream = output::Stream::with_replay(std::mem::take(replay));
+            if exited {
+                stream.seal();
+            }
+            streams.insert(id.to_owned(), Arc::new(stream));
+            after
+        };
+        for session in sessions {
+            session.replay_after_sequence = defer(&session.id, &mut session.replay, false);
+        }
+        for exit in exits {
+            if !exit.replay.is_empty() {
+                exit.replay_after_sequence = defer(&exit.session.id, &mut exit.replay, true);
+            }
+        }
+        self.streams = Some(streams);
+    }
+
+    fn seal_stream(&mut self, id: &str) -> Option<u64> {
+        let streams = self.streams.as_mut()?;
+        let last = streams.get(id)?.seal();
+        if last.is_none() {
+            streams.remove(id);
+        }
+        last
+    }
+
+    // EOF removes the session and seals the output under the same locks.
+    // Report the last outstanding sequence until the renderer has parsed
+    // it, even when WebKit missed the final wake or exit event.
+    fn unavailable_sessions(
+        &self,
+        ids: Vec<String>,
+        live: impl Fn(&str) -> bool,
+    ) -> Vec<(String, Option<u64>)> {
+        ids.into_iter()
+            .filter(|id| !live(id))
+            .map(|id| {
+                let through = self.streams.as_ref()
+                    .and_then(|streams| streams.get(&id))
+                    .and_then(|stream| stream.sealed_through());
+                (id, through)
+            })
+            .collect()
+    }
+
+    fn output_for_read(&mut self, id: &str, parsed: u64) -> Option<Arc<output::Stream>> {
+        let streams = self.streams.as_mut()?;
+        let stream = streams.get(id)?;
+        // Only a cumulative parser acknowledgement retires an EOF stream.
+        // A late duplicate read still holds its own Arc, so it remains safe.
+        if stream.complete(parsed) {
+            streams.remove(id)
+        } else {
+            Some(stream.clone())
+        }
+    }
+
+    fn finish_stream(&mut self, id: &str) -> VecDeque<(PtyReplayChunk, bool)> {
+        self.streams.as_mut().and_then(|streams| streams.remove(id))
+            .map(|stream| stream.finish()).unwrap_or_default()
+    }
+
+    fn release_unclaimed(&mut self, renderer_id: &str, ids: &[String]) {
+        if self.listener_id.as_deref() != Some(renderer_id) {
+            return;
+        }
+        let Some(streams) = &mut self.streams else { return };
+        for id in ids {
+            if streams.get(id).is_some_and(|s| s.unclaimed()) {
+                if let Some(stream) = streams.remove(id) {
+                    stream.finish();
+                }
+            }
+        }
+    }
+
+    // Called with delivery and sessions locked, before taking the snapshot.
+    // A re-attachment after release needs fresh replay through this instant.
+    fn adopt_stream(&mut self, id: &str) -> bool {
+        let Some(streams) = &mut self.streams else { return false };
+        if let Some(stream) = streams.get(id) {
+            stream.adopt();
+            return true;
+        }
+        streams.insert(id.to_string(), Arc::new(output::Stream::default()));
+        false
+    }
+
     fn mark_unavailable(&mut self) {
+        self.cancel_streams();
         self.listener_id = None;
         self.promote_pending_exits();
     }
@@ -667,12 +887,15 @@ impl RendererDeliveryState {
         if respawn {
             return None;
         }
+        self.retained_exit(persist_id).map(tombstone_attach_result)
+    }
+
+    fn retained_exit(&self, persist_id: &str) -> Option<&SessionExitTombstone> {
         self.exit_tombstones
             .iter()
             .rev()
             .chain(self.pending_live_exits.iter().rev())
             .find(|tombstone| tombstone.session.persist_id.as_deref() == Some(persist_id))
-            .map(tombstone_attach_result)
     }
 
     fn evicted_exit_for_create(
@@ -706,6 +929,7 @@ impl RendererDeliveryState {
         }
         let exits = self.exit_tombstones.iter().cloned().collect();
         let exits_truncated = self.exit_tombstones_truncated;
+        self.cancel_streams();
         self.listener_id = Some(renderer_id);
         (exits, exits_truncated)
     }
@@ -747,9 +971,26 @@ enum SessionCreationStart<'a> {
     Reserved(SessionCreationReservation<'a>),
 }
 
+fn live_session<'a>(
+    sessions: &'a HashMap<String, PtySession>,
+    persist_id: &str,
+) -> Option<(&'a String, &'a PtySession)> {
+    sessions
+        .iter()
+        .filter(|(_, session)| {
+            !session.io.closing.load(Ordering::Acquire)
+                && session.persist_id.as_deref() == Some(persist_id)
+        })
+        // Prefer the oldest backend ID if an older build already left
+        // duplicate attachments behind. New creation is serialized, so
+        // this compatibility branch is not reached for new sessions.
+        .min_by_key(|(id, _)| id.parse::<u64>().unwrap_or(u64::MAX))
+}
+
 fn reserve_or_adopt_session<'a>(
     inner: &'a AppStateInner,
     persist_id: &str,
+    known_live: Option<&str>,
 ) -> Result<SessionCreationStart<'a>, String> {
     let mut creating = inner
         .creating_persist_ids
@@ -758,21 +999,17 @@ fn reserve_or_adopt_session<'a>(
 
     loop {
         let adopted = {
+            let mut delivery = RENDERER_DELIVERY
+                .lock()
+                .map_err(|_| "renderer delivery state poisoned")?;
             let sessions = inner
                 .sessions
                 .lock()
                 .map_err(|_| "state poisoned".to_string())?;
-            sessions
-                .iter()
-                .filter(|(_, session)| {
-                    !session.io.closing.load(Ordering::Acquire)
-                        && session.persist_id.as_deref() == Some(persist_id)
-                })
-                // Prefer the oldest backend ID if an older build already left
-                // duplicate attachments behind. New creation is serialized, so
-                // this compatibility branch is not reached for new sessions.
-                .min_by_key(|(id, _)| id.parse::<u64>().unwrap_or(u64::MAX))
-                .map(|(id, session)| session_attach_result(id, session, true))
+            live_session(&sessions, persist_id).map(|(id, session)| {
+                let known = delivery.adopt_stream(id) && known_live == Some(id.as_str());
+                session_attach_result(id, session, known)
+            })
         };
         if let Some(adopted) = adopted {
             return Ok(SessionCreationStart::Adopted(adopted));
@@ -803,36 +1040,27 @@ fn normalized_renderer_id(renderer_id: String) -> Result<String, String> {
     Ok(renderer_id.to_string())
 }
 
-fn notify_native_api(app: &AppHandle, event: &str, data: serde_json::Value) {
-    let Some(event_bus) = app.try_state::<ApiEventBus>() else {
+// A closed tab can still have an orchestration listener reading its
+// last output. Batch cleanup after that handoff. A retained exit, including
+// one being adopted by a replacement renderer, is still a usable terminal.
+fn schedule_output_cleanup(bus: &ApiEventBus) {
+    if !bus.schedule_cleanup() {
         return;
-    };
-    let _ = event_bus.sender().send(StateChangeNotification {
-        event: event.to_string(),
-        data,
+    }
+    let bus = bus.clone();
+    tauri::async_runtime::spawn(async move {
+        loop {
+            let before = Instant::now();
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            if !bus.release_finished(before, || {
+                let state = RENDERER_DELIVERY.lock().unwrap_or_else(|e| e.into_inner());
+                state.pending_live_exits.iter().chain(&state.exit_tombstones)
+                    .map(|exit| exit.session.id.clone()).collect()
+            }) {
+                break;
+            }
+        }
     });
-}
-
-fn notify_native_api_output(app: &AppHandle, id: &str, data: &str) {
-    notify_native_api(
-        app,
-        "sessions.output",
-        serde_json::json!({
-            "sessionId": id,
-            "output": data,
-        }),
-    );
-}
-
-fn notify_native_api_exit(app: &AppHandle, id: &str, exit_code: Option<u32>) {
-    notify_native_api(
-        app,
-        "sessions.exit",
-        serde_json::json!({
-            "sessionId": id,
-            "exitCode": exit_code,
-        }),
-    );
 }
 
 /// Stops PTY output from being serialized into JavaScript while the main
@@ -874,10 +1102,11 @@ pub fn renderer_listener_unavailable(renderer_id: String) -> Result<(), String> 
 /// Atomically snapshots retained output and enables future live events. The JS
 /// caller must install both output and exit listeners before invoking this.
 #[tauri::command]
-pub fn renderer_listener_ready(
+pub async fn renderer_listener_ready(
     state: State<'_, AppState>,
     renderer_id: String,
     content_generation: u64,
+    output_version: Option<u8>,
 ) -> Result<RendererListenerReady, String> {
     let renderer_id = normalized_renderer_id(renderer_id)?;
     let mut delivery = RENDERER_DELIVERY
@@ -924,12 +1153,17 @@ pub fn renderer_listener_ready(
             replay: chunks,
             replay_through_sequence: through_sequence,
             replay_truncated: truncated,
+            replay_after_sequence: None,
         });
     }
     snapshots.sort_by(|a, b| a.id.cmp(&b.id));
     let (mut exits, exits_truncated) = delivery
         .try_enable_renderer(renderer_id.clone(), content_generation)
         .map_err(str::to_string)?;
+    let output_version = output_version.filter(|v| *v == output::VERSION);
+    if output_version.is_some() {
+        delivery.page_replays(&mut snapshots, &mut exits);
+    }
     exits.sort_by(|a, b| a.session.id.cmp(&b.session.id));
     // main.rs marks PTY delivery unavailable before it marks display recovery
     // unavailable. Calling this while still holding the delivery lock preserves
@@ -940,11 +1174,85 @@ pub fn renderer_listener_ready(
     drop(delivery);
     Ok(RendererListenerReady {
         renderer_id,
+        output_version,
+        batch_adoption: output_version.is_some(),
+        binary_input: cfg!(target_os = "macos"),
+        ordered_submit: true,
         sessions: snapshots,
         temporary_sessions,
         exits,
         exits_truncated,
     })
+}
+
+// Revalidate a group of known sessions in one round trip. This path can
+// only adopt an exact match from the handshake. It never spawns a shell,
+// replays a command, or replaces an exit. A lifecycle change goes through
+// the normal idempotent create_session path with its fresh replay.
+#[tauri::command]
+pub async fn adopt_pty_sessions(
+    webview: tauri::Webview,
+    state: State<'_, AppState>,
+    renderer_id: String,
+    claims: Vec<(String, String, bool)>,
+) -> Result<Vec<Option<SessionAttachResult>>, String> {
+    if webview.label() != "main" || claims.len() > 32 {
+        return Err("invalid terminal adoption request".into());
+    }
+    let delivery = RENDERER_DELIVERY
+        .lock()
+        .map_err(|_| "renderer delivery state poisoned")?;
+    if delivery.listener_id.as_deref() != Some(renderer_id.as_str()) || delivery.streams.is_none() {
+        return Err("expired terminal renderer".into());
+    }
+    let sessions = state.inner.sessions.lock().map_err(|_| "state poisoned")?;
+    Ok(claims
+        .into_iter()
+        .map(|(persist_id, id, exited)| {
+            delivery.adopt_known(&persist_id, &id, exited, || {
+                let (current_id, session) = live_session(&sessions, &persist_id)?;
+                (current_id == &id && session.temporary.is_none())
+                    .then(|| session_info(&id, session))
+            })
+        })
+        .collect())
+}
+
+impl RendererDeliveryState {
+    fn adopt_known(
+        &self,
+        persist_id: &str,
+        id: &str,
+        exited: bool,
+        live: impl FnOnce() -> Option<SessionInfo>,
+    ) -> Option<SessionAttachResult> {
+        let (session, exit_code) = match self.retained_exit(persist_id) {
+            Some(exit) if exited && exit.session.id == id => {
+                if !exit.replay.is_empty() {
+                    self.streams.as_ref()?.get(id)?.adopt();
+                }
+                (exit.session.clone(), exit.exit_code)
+            }
+            None if !exited => {
+                let info = live()?;
+                if info.id != id || info.persist_id.as_deref() != Some(persist_id) {
+                    return None;
+                }
+                self.streams.as_ref()?.get(id)?.adopt();
+                (info, None)
+            }
+            _ => return None,
+        };
+        Some(SessionAttachResult {
+            session,
+            adopted: true,
+            exited,
+            exit_code,
+            replay: Vec::new(),
+            replay_through_sequence: 0,
+            replay_truncated: false,
+        })
+    }
 }
 
 /// Emitted when a session's requested shell couldn't be launched and we fell
@@ -1043,7 +1351,7 @@ fn shell_from_passwd() -> Option<String> {
         if !line.starts_with(&prefix) {
             continue;
         }
-        let shell = line.split(':').last()?;
+        let shell = line.rsplit(':').next()?;
         return validated_shell_path(shell);
     }
     None
@@ -1063,7 +1371,7 @@ fn default_user_shell() -> String {
 
     #[cfg(target_os = "macos")]
     {
-        return "/bin/zsh".to_string();
+        "/bin/zsh".to_string()
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -1071,7 +1379,7 @@ fn default_user_shell() -> String {
         if Path::new("/bin/bash").is_file() {
             return "/bin/bash".to_string();
         }
-        return "/bin/sh".to_string();
+        "/bin/sh".to_string()
     }
 }
 
@@ -1083,6 +1391,7 @@ fn run_command_output_with_timeout(
     run_command_output_with_timeout_bounded(cmd, timeout, label, 256 * 1024, 256 * 1024)
 }
 
+#[cfg(not(unix))]
 fn read_pipe_bounded(mut reader: impl Read, limit: usize) -> (Vec<u8>, bool) {
     let mut output = Vec::with_capacity(limit.min(8192));
     let mut chunk = [0u8; 8192];
@@ -1111,8 +1420,45 @@ fn run_command_output_with_timeout_bounded(
 ) -> Result<std::process::Output, String> {
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
-    let mut child = cmd.spawn().map_err(|e| format!("{label} failed: {e}"))?;
+    let child = cmd.spawn().map_err(|e| format!("{label} failed: {e}"))?;
+    collect_helper_output(child, timeout, label, stdout_limit, stderr_limit)
+}
 
+#[cfg(unix)]
+fn collect_helper_output(
+    mut child: std::process::Child,
+    timeout: Duration,
+    label: &str,
+    stdout_limit: usize,
+    stderr_limit: usize,
+) -> Result<std::process::Output, String> {
+    let timed_out = || format!("{label} timed out after {}ms", timeout.as_millis());
+    match crate::child_pipes::capture(
+        &mut child,
+        label,
+        timeout,
+        stdout_limit,
+        stderr_limit,
+        timed_out,
+    ) {
+        Ok((output, false)) => Ok(output),
+        Ok((_, true)) => Err(format!("{label} exceeded its bounded output limit")),
+        Err(error) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            Err(error)
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn collect_helper_output(
+    mut child: std::process::Child,
+    timeout: Duration,
+    label: &str,
+    stdout_limit: usize,
+    stderr_limit: usize,
+) -> Result<std::process::Output, String> {
     let stdout_pipe = child
         .stdout
         .take()
@@ -1170,10 +1516,10 @@ fn unique_nul_marker(output: &[u8], marker: &[u8]) -> Option<usize> {
     }
     let mut found = None;
     for (index, window) in output.windows(marker.len() + 1).enumerate() {
-        if &window[..marker.len()] == marker && window[marker.len()] == 0 {
-            if found.replace(index).is_some() {
-                return None;
-            }
+        if window[marker.len()] == 0 && &window[..marker.len()] == marker
+            && found.replace(index).is_some()
+        {
+            return None;
         }
     }
     found
@@ -1587,6 +1933,27 @@ fn zellij_socket_dir_candidates(preferred: &Path) -> Vec<PathBuf> {
     out
 }
 
+// "attach -c" already handles both an existing and a fresh session. Only
+// installations with a second socket directory need a listing to choose
+// between them. Check locations in order in that case, without
+// caching a stale answer across a detach, close or external restart.
+#[cfg(unix)]
+fn zellij_attach_directory(
+    preferred: &Path,
+    candidates: &[PathBuf],
+    session: &str,
+    mut list: impl FnMut(&Path) -> Result<Vec<String>, String>,
+) -> PathBuf {
+    if candidates.len() > 1 {
+        for dir in candidates {
+            if list(dir).is_ok_and(|names| names.iter().any(|name| name == session)) {
+                return dir.clone();
+            }
+        }
+    }
+    preferred.to_path_buf()
+}
+
 #[cfg(target_family = "unix")]
 fn ensure_zellij_paths(app: &AppHandle) -> Option<ZellijPaths> {
     let app_data = app.path().app_data_dir().ok()?;
@@ -1596,7 +1963,7 @@ fn ensure_zellij_paths(app: &AppHandle) -> Option<ZellijPaths> {
     // Store sockets in a stable per-user path so sessions survive app restarts without relying on /tmp.
     // Fallback to the legacy /tmp dir if we cannot create the preferred location (or in older installs).
     let socket_dir =
-        ensure_preferred_zellij_socket_dir(app).or_else(|| ensure_legacy_zellij_socket_dir())?;
+        ensure_preferred_zellij_socket_dir(app).or_else(ensure_legacy_zellij_socket_dir)?;
 
     Some(ZellijPaths {
         home_dir: base,
@@ -1913,7 +2280,7 @@ fn write_recording_event(rec: &mut SessionRecording, t: u64, data: &str) -> Resu
 }
 
 fn skip_csi(iter: &mut std::iter::Peekable<std::str::Chars<'_>>) {
-    while let Some(ch) = iter.next() {
+    for ch in iter.by_ref() {
         // CSI sequence terminator is any byte in 0x40..=0x7E.
         if ('@'..='~').contains(&ch) {
             break;
@@ -2040,83 +2407,53 @@ fn unique_name(existing: &HashMap<String, PtySession>, base: &str) -> String {
     }
 }
 
-fn decode_utf8_stream(carry: &mut Vec<u8>, chunk: &[u8]) -> String {
+fn decode_utf8_stream(carry: &mut Vec<u8>, mut chunk: &[u8]) -> String {
     if chunk.is_empty() {
         return String::new();
     }
 
-    // Fast path: no leftover bytes from previous call — validate chunk directly
-    // without copying into carry, avoiding re-validation of already-processed data.
-    if carry.is_empty() {
-        if let Ok(s) = std::str::from_utf8(chunk) {
-            return s.to_string();
-        }
-        let mut out = String::with_capacity(chunk.len());
-        let mut idx = 0usize;
-        while idx < chunk.len() {
-            match std::str::from_utf8(&chunk[idx..]) {
-                Ok(s) => {
-                    out.push_str(s);
-                    break;
-                }
-                Err(e) => {
-                    let valid = e.valid_up_to();
-                    if valid > 0 {
-                        let end = idx + valid;
-                        out.push_str(unsafe { std::str::from_utf8_unchecked(&chunk[idx..end]) });
-                        idx = end;
-                    }
-                    match e.error_len() {
-                        None => {
-                            // Incomplete multi-byte at end — stash tail in carry
-                            carry.extend_from_slice(&chunk[idx..]);
-                            break;
-                        }
-                        Some(len) => {
-                            out.push('\u{FFFD}');
-                            idx = (idx + len).min(chunk.len());
-                        }
-                    }
-                }
+    let mut out = String::with_capacity(carry.len() + chunk.len());
+    // Complete just the one scalar split across reads. Copying the whole next
+    // read here can double memory traffic for sustained non-ASCII output.
+    while !carry.is_empty() {
+        let Some((&next, rest)) = chunk.split_first() else {
+            return out;
+        };
+        carry.push(next);
+        match std::str::from_utf8(carry) {
+            Ok(text) => {
+                out.push_str(text);
+                chunk = rest;
             }
+            Err(err) if err.error_len().is_none() => {
+                chunk = rest;
+                continue;
+            }
+            // The previous bytes were a valid partial scalar. This byte
+            // cannot continue it, so parse this byte again as a new start.
+            Err(_) => out.push(char::REPLACEMENT_CHARACTER),
         }
-        return out;
+        carry.clear();
     }
 
-    // Slow path: carry has leftover bytes from a previous incomplete sequence.
-    // Typically only 1-3 bytes, so re-validating the full buffer is cheap.
-    carry.extend_from_slice(chunk);
-
-    let mut out = String::with_capacity(carry.len());
-    let mut idx = 0usize;
-    while idx < carry.len() {
-        match std::str::from_utf8(&carry[idx..]) {
-            Ok(s) => {
-                out.push_str(s);
-                idx = carry.len();
+    loop {
+        match std::str::from_utf8(chunk) {
+            Ok(text) => {
+                out.push_str(text);
                 break;
             }
-            Err(e) => {
-                let valid = e.valid_up_to();
-                if valid > 0 {
-                    let end = idx + valid;
-                    out.push_str(unsafe { std::str::from_utf8_unchecked(&carry[idx..end]) });
-                    idx = end;
-                }
-
-                match e.error_len() {
-                    None => break,
-                    Some(len) => {
-                        out.push('\u{FFFD}');
-                        idx = (idx + len).min(carry.len());
-                    }
-                }
+            Err(error) => {
+                let (prefix, rest) = chunk.split_at(error.valid_up_to());
+                // SAFETY: from_utf8 just validated this exact prefix.
+                out.push_str(unsafe { std::str::from_utf8_unchecked(prefix) });
+                let Some(length) = error.error_len() else {
+                    carry.extend_from_slice(rest);
+                    break;
+                };
+                out.push(char::REPLACEMENT_CHARACTER);
+                chunk = &rest[length..];
             }
         }
-    }
-
-    if idx > 0 {
-        carry.drain(..idx);
     }
     out
 }
@@ -2392,12 +2729,9 @@ fn shell_supports_integration(family: &str) -> bool {
 fn is_executable_file(path: &Path) -> bool {
     #[cfg(target_family = "unix")]
     {
-    use std::os::unix::fs::PermissionsExt;
-    return match fs::metadata(path) {
-        // `fs::metadata` follows symlinks, so /usr/local/bin/zsh → /bin/zsh works.
-        Ok(m) => m.is_file() && (m.permissions().mode() & 0o111 != 0),
-        Err(_) => false,
-    };
+        use std::os::unix::fs::PermissionsExt;
+        // Follow shell symlinks such as /usr/local/bin/zsh → /bin/zsh.
+        fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
     }
     #[cfg(not(target_family = "unix"))]
     {
@@ -3042,6 +3376,22 @@ $env.PROMPT_MULTILINE_INDICATOR = {|| "… " }
     ))
 }
 
+// The wake/focus path needs neither the launch commands nor the working
+// directories of all sessions. Only return exceptions to the caller's list.
+#[tauri::command]
+pub async fn check_workspace_sessions(
+    webview: tauri::Webview,
+    state: State<'_, AppState>,
+    ids: Vec<String>,
+) -> Result<Vec<(String, Option<u64>)>, String> {
+    if webview.label() != "main" {
+        return Err("Workspace unavailable".into());
+    }
+    let delivery = RENDERER_DELIVERY.lock().map_err(|_| "renderer delivery state poisoned")?;
+    let sessions = state.inner.sessions.lock().map_err(|_| "state poisoned")?;
+    Ok(delivery.unavailable_sessions(ids, |id| sessions.contains_key(id)))
+}
+
 #[tauri::command]
 pub fn list_sessions(state: State<'_, AppState>) -> Result<Vec<SessionInfo>, String> {
     let sessions = state.inner.sessions.lock().map_err(|_| "state poisoned")?;
@@ -3073,10 +3423,11 @@ pub async fn create_session(
     worktree: Option<crate::persist::PersistedWorktreeV1>,
     shell_choice: Option<ShellChoice>,
     temporary: Option<TemporaryTerminal>,
+    known_replay: Option<(String, bool)>,
 ) -> Result<SessionAttachResult, String> {
     let state_clone = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        create_session_sync(
+        let mut result = create_session_sync(
             app,
             state_clone,
             name,
@@ -3092,7 +3443,19 @@ pub async fn create_session(
             worktree,
             shell_choice,
             temporary,
-        )
+            known_replay.as_ref().and_then(|(id, exited)| (!exited).then_some(id.as_str())),
+        )?;
+        // Only omit the duplicate for the exact backend and lifecycle
+        // captured by this renderer. If a live PTY exited during adoption,
+        // the newer tombstone must still carry its complete replay.
+        if result.adopted && result.exited && known_replay.is_some_and(|(id, exited)| {
+            id == result.session.id && exited == result.exited
+        }) {
+            result.replay.clear();
+            result.replay_through_sequence = 0;
+            result.replay_truncated = false;
+        }
+        Ok(result)
     })
     .await
     .map_err(|e| format!("create_session task failed: {e}"))?
@@ -3115,6 +3478,7 @@ fn create_session_sync(
     worktree: Option<crate::persist::PersistedWorktreeV1>,
     shell_choice: Option<ShellChoice>,
     temporary: Option<TemporaryTerminal>,
+    known_live: Option<&str>,
 ) -> Result<SessionAttachResult, String> {
     if temporary.is_some()
         && (persistent.unwrap_or(false)
@@ -3137,7 +3501,7 @@ fn create_session_sync(
         }
     }
     let creation_reservation = if let Some(persist_id) = persist_id.as_deref() {
-        match reserve_or_adopt_session(state.inner.as_ref(), persist_id)? {
+        match reserve_or_adopt_session(state.inner.as_ref(), persist_id, known_live)? {
             SessionCreationStart::Adopted(session) => return Ok(session),
             SessionCreationStart::Reserved(reservation) => Some(reservation),
         }
@@ -3265,16 +3629,12 @@ fn create_session_sync(
             ResolvedShell::System(p) => (p.clone(), false),
         };
 
-        let mut socket_dir = zellij_paths.socket_dir.clone();
-        for candidate in zellij_socket_dir_candidates(&zellij_paths.socket_dir) {
-            if let Ok(existing) = zellij_list_sessions(&zellij, &zellij_paths.home_dir, &candidate)
-            {
-                if existing.iter().any(|s| s == &zellij_session) {
-                    socket_dir = candidate;
-                    break;
-                }
-            }
-        }
+        let socket_dir = zellij_attach_directory(
+            &zellij_paths.socket_dir,
+            &zellij_socket_dir_candidates(&zellij_paths.socket_dir),
+            &zellij_session,
+            |dir| zellij_list_sessions(&zellij, &zellij_paths.home_dir, dir),
+        );
         persistent_zellij_env = Some((
             path_to_utf8_string(&zellij_paths.home_dir, "zellij home path")?,
             path_to_utf8_string(&socket_dir, "zellij socket path")?,
@@ -3634,7 +3994,7 @@ fn create_session_sync(
         }
     };
 
-    let mut reader = match pair.master.try_clone_reader() {
+    let reader = match pair.master.try_clone_reader() {
         Ok(r) => r,
         Err(e) => {
             if let Some(dir) = temp_zdotdir {
@@ -3655,7 +4015,13 @@ fn create_session_sync(
     };
     let child_pid = child.process_id();
     let killer = child.clone_killer();
+    let schedule = Arc::new(crate::workspace::Schedule::default());
+    #[cfg(target_os = "macos")]
+    let engine = Arc::new(crate::native_canvas::terminal::Engine::new(size.cols, size.rows));
     let io = PtySessionIo {
+        schedule: schedule.clone(),
+        #[cfg(target_os = "macos")]
+        engine: engine.clone(),
         master: Arc::new(Mutex::new(pair.master)),
         writer: Arc::new(Mutex::new(writer)),
         write_order: Arc::new(tokio::sync::Mutex::new(())),
@@ -3685,6 +4051,9 @@ fn create_session_sync(
     };
     let final_name = unique_name(&sessions, base_trimmed);
     let replay = Arc::new(Mutex::new(PtyReplayBuffer::default()));
+    if let Some(streams) = delivery.streams.as_mut() {
+        streams.insert(id.clone(), Arc::new(output::Stream::default()));
+    }
 
     sessions.insert(
         id.clone(),
@@ -3736,136 +4105,139 @@ fn create_session_sync(
     let replay_for_emitter = replay.clone();
     let state_for_emitter = state.clone();
     let app_for_emitter = app.clone();
+    let event_bus = app.state::<ApiEventBus>().inner().clone();
+    if respawn { schedule_output_cleanup(&event_bus); }
+    let mut terminal_events = event_bus.terminal(id_for_emitter.clone());
     // Bounded channel so a flooding child can't grow the queue without limit:
     // when the emitter falls behind, send() blocks the reader, the kernel PTY
     // buffer fills, and the child throttles on write — the same backpressure a
     // real terminal applies. No output is ever dropped. 256 slots × ≤64 KiB
     // reads gives ample burst absorption before that kicks in.
     let (tx, rx) = mpsc::sync_channel::<String>(256);
+    let tx = Arc::new(tx);
+    schedule.bind_output(&tx);
 
-    // Reader thread: reads from PTY, decodes UTF-8, sends strings to channel.
-    // Blocking reader.read() is isolated here so the emitter can flush on timeout.
+    std::thread::spawn(move || batch::read(reader, tx));
     std::thread::spawn(move || {
-        // 64 KiB read buffer: read() returns as soon as data is available (so
-        // interactive echo latency is unaffected by the size), but a larger
-        // buffer means far fewer read syscalls + channel sends when a program
-        // floods output, which keeps the pipeline ahead of the producer.
-        let mut buf = [0u8; 65536];
-        let mut utf8_carry: Vec<u8> = Vec::new();
-        loop {
-            match reader.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    let data = decode_utf8_stream(&mut utf8_carry, &buf[..n]);
-                    if !data.is_empty() {
-                        if tx.send(data).is_err() {
-                            break;
-                        }
-                    }
-                }
-                Err(_) => break,
-            }
-        }
-        if !utf8_carry.is_empty() {
-            let data = String::from_utf8_lossy(&utf8_carry).to_string();
-            if !data.is_empty() {
-                let _ = tx.send(data);
-            }
-        }
-        // tx dropped here → emitter receives Disconnected
-    });
+        let mut activity = crate::workspace::Activity::default();
 
-    // Emitter thread: coalesces reader chunks into batched pty-output events.
-    //
-    // Strategy: leading-edge emit + trailing coalesce. The first chunk of every
-    // burst is emitted immediately (after a non-blocking drain of anything else
-    // already queued), so interactive keystroke echo reaches the UI with the
-    // lowest possible latency instead of waiting out a batching interval.
-    // Remaining chunks of the same burst are then coalesced for up to
-    // OUTPUT_EMIT_INTERVAL, and flushed early whenever the buffer reaches
-    // OUTPUT_EMIT_BYTES — so heavy output still collapses into a few large IPC
-    // messages. When a burst goes idle we flush the tail and block until the
-    // next chunk, so the thread parks at ~0 wakeups when nothing is happening.
-    std::thread::spawn(move || {
-        const OUTPUT_EMIT_BYTES: usize = 32 * 1024;
-        const OUTPUT_EMIT_INTERVAL: Duration = Duration::from_millis(8);
-
-        let mut output_buffer = String::new();
-
-        let emit_buffered_output = |buffer: &mut String| {
-            if buffer.is_empty() {
-                return;
+        // Idle deadlines share the emitter thread. A quiet shell with no
+        // pending transition parks indefinitely, even with many open tabs.
+        #[cfg(target_os = "macos")]
+        let monitor = |meaningful: bool| {
+            let (enabled, event) = schedule.monitor.lock().unwrap_or_else(|e| e.into_inner())
+                .update(Instant::now(), meaningful, !persistent || schedule.tier() == 0);
+            if let Some(event) = event {
+                let reason = if !event.working && event.duration_ms >= 3000 {
+                    engine.classify()
+                } else { None };
+                crate::workspace::TRANSITIONS.fetch_add(1, Ordering::Relaxed);
+                let _ = app_for_emitter.emit_to("main", "pty-activity", serde_json::json!({
+                    "id": &*id_for_emitter, "event": event, "reason": reason
+                }));
             }
-            let data = std::mem::take(buffer);
-            let (target, sequence) = {
+            enabled
+        };
+
+        let notify = || {
+            let _ = app_for_emitter.emit_to("main", "pty-output-ready", id_for_emitter.clone());
+        };
+        let mut retry = output::Retry::default();
+        let mut emit = |text: String, retry: &mut output::Retry| {
+            let data = Arc::new(text);
+            crate::workspace::PTY_BYTES.fetch_add(data.len() as u64, Ordering::Relaxed);
+            let meaningful = activity.observe(&data);
+            let (deliver, sequence, stream) = {
                 let delivery = RENDERER_DELIVERY
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 let sequence = replay_for_emitter
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .append(&data);
-                (delivery.delivery_target(), sequence)
+                    .append(data.clone(), PTY_REPLAY_MAX_BYTES);
+                let stream = delivery.streams.as_ref()
+                    .and_then(|streams| streams.get(&id_for_reader).cloned());
+                // Explicit close and unclaimed startup sessions have no mirror.
+                // Don't fall back to unbounded legacy events during shutdown.
+                let deliver = matches!(delivery.delivery_target(), DeliveryTarget::RendererAndNativeApi)
+                    && (delivery.streams.is_none() || stream.is_some());
+                (deliver, sequence, stream)
             };
             // MCP and the socket API consume the same native stream even if
             // either server is disabled or the webview is recovering.
-            notify_native_api_output(&app_for_emitter, &id_for_emitter, &data);
-            if matches!(target, DeliveryTarget::RendererAndNativeApi) {
-                let _ = app_for_emitter.emit_to(
+            terminal_events.output(&data);
+            #[cfg(target_os = "macos")]
+            engine.advance(&id_for_emitter, &data);
+            #[cfg(target_os = "macos")]
+            let meaningful = !monitor(meaningful) && meaningful;
+            if deliver {
+                if let Some(stream) = &stream {
+                    retry.track(stream);
+                    let action = stream.enqueue(sequence, data.clone(), meaningful);
+                    if action != output::Action::Direct {
+                        if action == output::Action::Notify {
+                            notify();
+                        }
+                        stream.wait_for_space(notify);
+                        return;
+                    }
+                    // Direct packets are always small. Enqueue switches to
+                    // pull mode before they alone can fill this window.
+                }
+                if activity.ops.is_some() {
+                    crate::workspace::DISPATCH_BYTES.fetch_add(data.len() as u64, Ordering::Relaxed);
+                }
+                crate::workspace::IPC_BATCHES.fetch_add(1, Ordering::Relaxed);
+                crate::workspace::IPC_BYTES.fetch_add(data.len() as u64, Ordering::Relaxed);
+                let sent = app_for_emitter.emit_to(
                     "main",
                     "pty-output",
                     PtyOutput {
+                        ops: activity.ops.take(),
+                        meaningful,
                         id: id_for_emitter.clone(),
                         persist_id: persist_id_for_emitter.clone(),
                         sequence,
                         data,
                     },
                 );
-            }
-        };
-
-        // Pull everything already waiting in the channel into the buffer without
-        // blocking, stopping once we have a full batch's worth of bytes.
-        let drain_available = |buffer: &mut String| {
-            while buffer.len() < OUTPUT_EMIT_BYTES {
-                match rx.try_recv() {
-                    Ok(data) => buffer.push_str(&data),
-                    Err(_) => break,
+                if sent.is_err() && stream.is_some() {
+                    notify();
                 }
             }
         };
 
-        'bursts: loop {
-            // Block until the first chunk of a new burst arrives.
-            match rx.recv() {
-                Ok(data) => output_buffer.push_str(&data),
-                Err(_) => break, // reader disconnected
-            }
-            // Leading edge: grab anything else already queued, then emit at once.
-            drain_available(&mut output_buffer);
-            emit_buffered_output(&mut output_buffer);
-
-            // Trailing coalesce: keep batching while the burst continues.
-            loop {
-                match rx.recv_timeout(OUTPUT_EMIT_INTERVAL) {
-                    Ok(data) => {
-                        output_buffer.push_str(&data);
-                        drain_available(&mut output_buffer);
-                        if output_buffer.len() >= OUTPUT_EMIT_BYTES {
-                            emit_buffered_output(&mut output_buffer);
-                        }
-                    }
+        loop {
+            // One blocking wait services the output, monitor and delivery
+            // retry deadlines. Quiet, credited terminals wake only on data.
+            let deadline = retry.deadline(Instant::now(), notify);
+            #[cfg(target_os = "macos")]
+            let deadline = {
+                let idle = schedule.monitor.lock().unwrap_or_else(|e| e.into_inner()).deadline();
+                idle.into_iter().chain(deadline).min()
+            };
+            let first = if let Some(deadline) = deadline {
+                match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                    Ok(data) => data,
+                    Err(RecvTimeoutError::Disconnected) => break,
                     Err(RecvTimeoutError::Timeout) => {
-                        // Burst idled — flush the tail and wait for the next one.
-                        emit_buffered_output(&mut output_buffer);
-                        continue 'bursts;
-                    }
-                    Err(RecvTimeoutError::Disconnected) => {
-                        emit_buffered_output(&mut output_buffer);
-                        break 'bursts;
+                        #[cfg(target_os = "macos")]
+                        monitor(false);
+                        continue;
                     }
                 }
+            } else {
+                let Ok(data) = rx.recv() else { break };
+                data
+            };
+            if first.is_empty() {
+                continue; // Promotion with no trailing batch.
             }
+            if !batch::burst(first, &rx, &schedule, |text| emit(text, &mut retry)) {
+                break;
+            }
+            #[cfg(target_os = "macos")]
+            if schedule.tier() >= 2 { engine.prepare(); }
         }
 
         // Publish exit presence in the same delivery→sessions critical section
@@ -3873,7 +4245,7 @@ fn create_session_sync(
         // therefore cannot observe an absent live session and absent tombstone.
         // Child wait may take arbitrarily long, so publish with an unknown code
         // first and fill it in afterward.
-        let mut session = {
+        let (mut session, final_output, _index_exit) = {
             let mut delivery = RENDERER_DELIVERY
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -3892,10 +4264,23 @@ fn create_session_sync(
                 (claimed_exit && session.persist_id.is_some())
                     .then(|| session_exit_tombstone(&id_for_reader, session, None))
             });
+            let index_exit = placeholder.is_some() && delivery.listener_id.is_some();
             delivery.classify_exit(placeholder);
-            session
+            let last = delivery.seal_stream(&id_for_reader);
+            (session, delivery.listener_id.clone().zip(last), index_exit)
         };
 
+        if final_output.is_some() {
+            notify();
+        }
+        // This walk may cover 5,000 rows. Keep it outside both registries.
+        #[cfg(target_os = "macos")]
+        if _index_exit {
+            if let Some(history) = engine.final_history() {
+                RENDERER_DELIVERY.lock().unwrap_or_else(|e| e.into_inner())
+                    .index_exit(&id_for_reader, history);
+            }
+        }
         let exit_code = session.as_mut().and_then(|session| {
             let code = session
                 .io
@@ -3909,7 +4294,7 @@ fn create_session_sync(
             code
         });
 
-        let (target, renderer_recovery) = {
+        let (target, renderer_recovery, through_sequence) = {
             let mut delivery = RENDERER_DELIVERY
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -3920,9 +4305,15 @@ fn create_session_sync(
                 retained_location,
                 Some(RetainedExitLocation::RecoveryTombstone)
             );
-            (delivery.delivery_target(), renderer_recovery)
+            // A new renderer already received its own retained snapshot and
+            // must never wait for the previous listener's output stream.
+            let through = final_output.and_then(|(owner, last)| {
+                (delivery.listener_id.as_ref() == Some(&owner)).then_some(last)
+            });
+            (delivery.delivery_target(), renderer_recovery, through)
         };
-        notify_native_api_exit(&app_for_emitter, &id_for_reader, exit_code);
+        event_bus.exit_event(&id_for_reader, exit_code);
+        schedule_output_cleanup(&event_bus);
         if matches!(target, DeliveryTarget::RendererAndNativeApi) {
             let _ = app_for_emitter.emit_to(
                 "main",
@@ -3931,6 +4322,7 @@ fn create_session_sync(
                     id: id_for_reader,
                     exit_code,
                     renderer_recovery,
+                    through_sequence,
                 },
             );
         }
@@ -4097,11 +4489,17 @@ fn start_session_recording_sync(
 }
 
 #[tauri::command]
-pub fn stop_session_recording(
+pub async fn stop_session_recording(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<Option<String>, String> {
     let io = session_io(state.inner.as_ref(), &id)?;
+    tauri::async_runtime::spawn_blocking(move || stop_recording(&io))
+        .await
+        .map_err(|e| format!("stop recording task failed: {e}"))?
+}
+
+fn stop_recording(io: &PtySessionIo) -> Result<Option<String>, String> {
     let mut rec = match io
         .recording
         .lock()
@@ -4117,6 +4515,34 @@ pub fn stop_session_recording(
     Ok(Some(rec.id))
 }
 
+// Keep large pastes out of JSON. A raw Tauri request owns the body, so the
+// blocking writer needs one owned copy. Use the same ordered write, recording
+// and close checks as individual keystrokes and API input.
+#[tauri::command]
+pub async fn write_pty_bytes(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    webview: tauri::Webview,
+    request: tauri::ipc::Request<'_>,
+) -> Result<(), String> {
+    if webview.label() != "main" {
+        return Err("Terminal input is restricted to the main webview".into());
+    }
+    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
+        return Err("Expected binary terminal input".into());
+    };
+    let header = |name| request.headers().get(name).and_then(|v| v.to_str().ok());
+    let id = header("x-session-id")
+        .filter(|id| !id.is_empty())
+        .ok_or("Missing terminal session ID")?;
+    let source = header("x-source")
+        .filter(|source| matches!(*source, "user" | "ui" | "system"))
+        .ok_or("Invalid terminal input source")?;
+    let submit = input::Submit::from_headers(header("x-submit-delay"), header("x-submit-enters"))?;
+    let data = String::from_utf8(bytes.clone()).map_err(|_| "Invalid UTF-8 terminal input")?;
+    write_to_session(app, state, id.to_owned(), data, Some(source.to_owned()), submit).await
+}
+
 #[tauri::command]
 pub async fn write_to_session(
     app: AppHandle,
@@ -4124,58 +4550,45 @@ pub async fn write_to_session(
     id: String,
     data: String,
     source: Option<String>,
+    submit: Option<input::Submit>,
 ) -> Result<(), String> {
     let io = session_io(state.inner.as_ref(), &id)?;
     if io.closing.load(Ordering::Acquire) {
         return Ok(());
     }
-    // Acquire the per-session FIFO mutex before spawning onto the blocking pool,
-    // so writes keep the order in which their tasks got here and write_all stays
-    // off the UI thread. Tauri runs each command as its own task, so callers must
-    // also await one write before sending the next (see OrderedInput).
-    let order_guard = io.write_order.clone().lock_owned().await;
-    let state_clone = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let _order = order_guard;
-        write_to_session_sync(&app, &state_clone, id, data, source)
+    let is_user = source.as_deref() == Some("user");
+    input::ordered(io.write_order.clone(), data, submit, move |part| {
+        write_input(&app, &io, &id, part, is_user)
     })
     .await
-    .map_err(|e| format!("write_to_session task failed: {e}"))?
 }
 
-pub(crate) fn write_to_session_sync(
+fn write_input(
     app: &AppHandle,
-    state: &AppState,
-    id: String,
-    data: String,
-    source: Option<String>,
-) -> Result<(), String> {
-    let io = session_io(state.inner.as_ref(), &id)?;
-    if io.closing.load(Ordering::Acquire) {
-        return Ok(());
-    }
-
+    io: &PtySessionIo,
+    id: &str,
+    data: &str,
+    is_user: bool,
+) -> Result<bool, String> {
     // PTY input is literal. MCP control-key shorthand is decoded at its boundary.
     let mut writer = io.writer.lock().map_err(|_| "session writer poisoned")?;
     if io.closing.load(Ordering::Acquire) {
-        return Ok(());
+        return Ok(false);
     }
-    writer
-        .write_all(data.as_bytes())
+    input::write_all(&mut *writer, data.as_bytes())
         .map_err(|e| format!("write failed: {e}"))?;
     writer.flush().ok();
 
     // Keep the per-session writer guard through recording so concurrent input
     // is recorded in exactly the same order in which it reached the PTY. This
     // lock is deliberately session-local; no registry/delivery lock is held.
-    let is_user = source.as_deref() == Some("user");
     if is_user {
         let mut recording = io
             .recording
             .lock()
             .map_err(|_| "recording state poisoned")?;
         if let Some(rec) = recording.as_mut() {
-            if let Err(message) = record_user_input(rec, &data) {
+            if let Err(message) = record_user_input(rec, data) {
                 let recording_id = rec.id.clone();
                 *recording = None;
                 drop(recording);
@@ -4189,17 +4602,31 @@ pub(crate) fn write_to_session_sync(
             }
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 #[tauri::command]
-pub fn resize_session(
+pub async fn resize_session(
     state: State<'_, AppState>,
     id: String,
     cols: u16,
     rows: u16,
 ) -> Result<(), String> {
-    let io = session_io(state.inner.as_ref(), &id)?;
+    // Reflowing thousands of history lines and the PTY ioctl must never
+    // run on the window thread. The UI keeps one resize in flight per PTY.
+    let state = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || resize_session_sync(&state, &id, cols, rows))
+        .await
+        .map_err(|e| format!("resize_session task failed: {e}"))?
+}
+
+pub(crate) fn resize_session_sync(
+    state: &AppState,
+    id: &str,
+    cols: u16,
+    rows: u16,
+) -> Result<(), String> {
+    let io = session_io(state.inner.as_ref(), id)?;
     if io.closing.load(Ordering::Acquire) {
         return Ok(());
     }
@@ -4207,15 +4634,27 @@ pub fn resize_session(
     if io.closing.load(Ordering::Acquire) {
         return Ok(());
     }
-    master
-        .resize(PtySize {
-            rows,
-            cols,
-            pixel_width: 0,
-            pixel_height: 0,
-        })
-        .map_err(|e| format!("resize failed: {e}"))?;
-    Ok(())
+    let apply = || {
+        master
+            .resize(PtySize {
+                rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .map_err(|e| format!("resize failed: {e}"))
+    };
+    #[cfg(target_os = "macos")]
+    {
+        io.schedule
+            .monitor
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .resized(Instant::now());
+        io.engine.resize(id, cols, rows, apply)
+    }
+    #[cfg(not(target_os = "macos"))]
+    apply()
 }
 
 #[tauri::command]
@@ -4253,7 +4692,7 @@ pub fn temporary_foreground_job(state: State<'_, AppState>, id: String) -> Optio
 }
 
 #[tauri::command]
-pub fn close_session(state: State<'_, AppState>, id: String) -> Result<(), String> {
+pub async fn close_session(state: State<'_, AppState>, events: State<'_, ApiEventBus>, id: String) -> Result<(), String> {
     // Claim the lifecycle while the entry is still protected by the registry.
     // The exit path holds delivery→sessions while removing that same entry and
     // publishing its placeholder. Consequently close either wins here (and
@@ -4265,14 +4704,28 @@ pub fn close_session(state: State<'_, AppState>, id: String) -> Result<(), Strin
             try_claim_session_closing(&session.io.closing).then(|| session.io.clone())
         })
     };
-    let Some(io) = io else {
+    {
         let mut delivery = RENDERER_DELIVERY
             .lock()
             .map_err(|_| "renderer delivery state poisoned")?;
-        delivery.remove_exit_by_id(&id);
+        delivery.finish_stream(&id);
+        if io.is_none() {
+            delivery.remove_exit_by_id(&id);
+        }
+    }
+    let Some(io) = io else {
+        schedule_output_cleanup(&events);
         return Ok(());
     };
 
+    // The lifecycle is already claimed and any waiting emitter is awake.
+    // Recording I/O, process termination and cleanup can block on disk.
+    tauri::async_runtime::spawn_blocking(move || finish_close(&io))
+        .await
+        .map_err(|e| format!("close session task failed: {e}"))
+}
+
+fn finish_close(io: &PtySessionIo) {
     // Flush any buffered recording tail now rather than relying on BufWriter's
     // silent Drop flush when the emitter thread removes the session.
     if let Ok(mut recording) = io.recording.lock() {
@@ -4283,8 +4736,7 @@ pub fn close_session(state: State<'_, AppState>, id: String) -> Result<(), Strin
     if let Ok(mut killer) = io.killer.lock() {
         let _ = killer.kill();
     }
-    cleanup_temp_zdotdir(&io);
-    Ok(())
+    cleanup_temp_zdotdir(io);
 }
 
 /// Best-effort cleanup at app exit: process exit does not run destructors for
@@ -4304,6 +4756,7 @@ pub fn quit_session_counts(state: &AppState) -> (usize, usize) {
 }
 
 pub fn shutdown_flush_all(state: &AppState) {
+    mark_renderer_unavailable();
     let Ok(sessions) = state.inner.sessions.lock() else {
         return;
     };
@@ -4327,7 +4780,7 @@ pub fn shutdown_flush_all(state: &AppState) {
 }
 
 #[tauri::command]
-pub fn detach_session(state: State<'_, AppState>, id: String) -> Result<(), String> {
+pub async fn detach_session(state: State<'_, AppState>, id: String) -> Result<(), String> {
     #[cfg(not(target_family = "unix"))]
     {
         let _ = state;
@@ -4345,16 +4798,94 @@ pub fn detach_session(state: State<'_, AppState>, id: String) -> Result<(), Stri
             return Ok(());
         }
 
-        // Default zellij detach: Ctrl+o then d.
-        let mut writer = io.writer.lock().map_err(|_| "session writer poisoned")?;
-        if io.closing.load(Ordering::Acquire) {
-            return Ok(());
+        // A paste may still own this writer and a full PTY can block even
+        // a two-byte detach. Wait in the same FIFO as keyboard input.
+        let order = io.write_order.clone().lock_owned().await;
+        tauri::async_runtime::spawn_blocking(move || {
+            let _order = order;
+            let mut writer = io.writer.lock().map_err(|_| "session writer poisoned")?;
+            if io.closing.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            // Default zellij detach key sequence (Ctrl+o then d).
+            writer.write_all(&[0x0f, b'd']).map_err(|e| format!("write failed: {e}"))?;
+            writer.flush().ok();
+            Ok(())
+        }).await.map_err(|e| format!("detach session task failed: {e}"))?
+    }
+}
+
+#[cfg(all(test, unix))]
+mod helper_tests {
+    use super::*;
+
+    #[test]
+    fn persistent_attach_lists_only_ambiguous_locations_and_prefers_the_first_match() {
+        let paths = [PathBuf::from("preferred"), PathBuf::from("legacy")];
+        let select = |count, result: &mut dyn FnMut(&Path) -> Result<Vec<String>, String>| {
+            zellij_attach_directory(&paths[0], &paths[..count], "wanted", result)
+        };
+        assert_eq!(select(1, &mut |_| panic!("unnecessary list")), paths[0]);
+        let mut calls = Vec::new();
+        let found = select(2, &mut |path| {
+            calls.push(path.to_owned());
+            if path == paths[0] {
+                Err("unavailable".into())
+            } else {
+                Ok(vec!["wanted".into()])
+            }
+        });
+        assert_eq!(found, paths[1]);
+        assert_eq!(calls, paths);
+        assert_eq!(select(2, &mut |_| Ok(vec!["unrelated".into()])), paths[0]);
+        let found = select(2, &mut |path| {
+            assert_eq!(path, paths[0]);
+            Ok(vec!["wanted".into()])
+        });
+        assert_eq!(found, paths[0]);
+    }
+
+    fn helper(script: &str, ms: u64) -> Result<std::process::Output, String> {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.env_clear().args(["-c", script]).stdin(Stdio::null());
+        run_command_output_with_timeout_bounded(cmd, Duration::from_millis(ms), "test", 4, 3)
+    }
+
+    #[test]
+    fn helpers_keep_exit_status_and_reject_either_incomplete_stream() {
+        let captured = helper("printf done; printf err >&2; exit 7", 2000).unwrap();
+        assert_eq!(captured.status.code(), Some(7));
+        assert_eq!(captured.stdout, b"done");
+        assert_eq!(captured.stderr, b"err");
+        for script in ["printf '%131072s' x", "printf '%131072s' x >&2"] {
+            let error = helper(script, 2000).unwrap_err();
+            assert!(error.contains("bounded output limit"), "{error}");
         }
-        writer
-            .write_all(&[0x0f, b'd'])
-            .map_err(|e| format!("write failed: {e}"))?;
-        writer.flush().ok();
-        Ok(())
+        let error = helper("exec /bin/sleep 8", 80).unwrap_err();
+        assert_eq!(error, "test timed out after 80ms");
+    }
+
+    #[test]
+    fn a_pipe_held_by_another_process_does_not_leak_a_blocked_reader() {
+        let mut holder = Command::new("/bin/cat")
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut process = Command::new("/usr/bin/true")
+            .env_clear()
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Simulate a descendant holding stdout past exit without leaving an
+        // orphan process. Closing the read handle must return a broken pipe.
+        process.stdout = holder.stdout.take();
+        let result = collect_helper_output(process, Duration::from_secs(2), "test", 10, 10);
+        let _ = holder.stdin.take().unwrap().write_all(b"no reader");
+        let status = holder.wait().unwrap();
+        assert!(!status.success());
+        assert!(result.unwrap_err().contains("finish reading output"));
     }
 }
 
@@ -4594,12 +5125,81 @@ mod path_identity_tests {
 
 #[cfg(test)]
 mod renderer_recovery_tests {
+    use std::sync::Arc;
     use super::{
         normalized_renderer_id, try_claim_session_closing, DeliveryTarget, PtyReplayBuffer,
         PtyReplayChunk, RendererDeliveryState, RetainedExitLocation, SessionExitTombstone,
         SessionInfo, PTY_EXIT_TOMBSTONE_MAX_SESSIONS, PTY_REPLAY_MAX_BYTES,
         RENDERER_CANCELED_ID_MAX, RENDERER_TICKET_MAX,
     };
+
+    #[test]
+    fn terminal_eof_retains_the_tail_until_parser_credit_without_serializing_it() {
+        use super::output::{Action, Stream};
+        let mut delivery = RendererDeliveryState::default();
+        let stream = Arc::new(Stream::default());
+        delivery.streams = Some([
+            ("eof".into(), stream.clone()),
+            ("empty".into(), Arc::new(Stream::default())),
+        ].into());
+        stream.enqueue(1, Arc::new("x".repeat(120_000)), true);
+        stream.enqueue(2, Arc::new("last".into()), true);
+        assert_eq!(delivery.seal_stream("empty"), None);
+        assert!(delivery.output_for_read("empty", 0).is_none());
+        let through_sequence = delivery.seal_stream("eof");
+        assert_eq!(through_sequence, Some(2));
+        let health = |state: &RendererDeliveryState| {
+            state.unavailable_sessions(
+                vec!["live".into(), "empty".into(), "eof".into()],
+                |id| id == "live",
+            )
+        };
+        assert_eq!(health(&delivery), [("empty".into(), None), ("eof".into(), Some(2))]);
+        let event = super::PtyExit {
+            id: "eof".into(),
+            exit_code: Some(0),
+            renderer_recovery: false,
+            through_sequence,
+        };
+        assert!(serde_json::to_vec(&event).unwrap().len() < 100);
+        assert_eq!(stream.enqueue(3, Arc::new("late".into()), false), Action::Closed);
+        for parsed in [0, 0, 1, 1, 2] {
+            let request = delivery.output_for_read("eof", parsed).unwrap();
+            assert!(Arc::ptr_eq(&request, &stream));
+        }
+        assert!(delivery.output_for_read("eof", 2).is_none());
+        assert_eq!(health(&delivery), [("empty".into(), None), ("eof".into(), None)]);
+    }
+
+    #[test]
+    fn restore_releases_only_unclaimed_streams_and_later_adoption_rearms_live_output() {
+        use super::output::{Action, Stream};
+        let mut delivery = RendererDeliveryState::default();
+        delivery.enable_renderer("active".into());
+        let lost = Arc::new(Stream::with_replay(Vec::new()));
+        let restored = Arc::new(Stream::with_replay(Vec::new()));
+        let fresh = Arc::new(Stream::default());
+        delivery.streams = Some([
+            ("lost".into(), lost.clone()),
+            ("restored".into(), restored.clone()),
+            ("fresh".into(), fresh.clone()),
+        ].into());
+        let ids = ["lost".to_owned(), "restored".into(), "fresh".into()];
+        assert!(delivery.adopt_stream("restored"));
+        delivery.release_unclaimed("stale", &ids);
+        assert_eq!(delivery.streams.as_ref().unwrap().len(), 3);
+        delivery.release_unclaimed("active", &ids);
+        assert_eq!(delivery.streams.as_ref().unwrap().len(), 2);
+        let packet = |stream: &Stream| stream.enqueue(1, Arc::new("x".into()), true);
+        assert_eq!(packet(&lost), Action::Closed);
+        assert_eq!(packet(&restored), Action::Direct);
+        assert_eq!(packet(&fresh), Action::Direct);
+        // The first adoption needs a fresh snapshot through the current
+        // sequence and all later data must go to the new stream.
+        assert!(!delivery.adopt_stream("lost"));
+        delivery.release_unclaimed("active", &ids);
+        assert_eq!(packet(&delivery.streams.as_ref().unwrap()["lost"]), Action::Direct);
+    }
 
     fn exit_tombstone(id: &str, persist_id: &str) -> SessionExitTombstone {
         SessionExitTombstone {
@@ -4611,13 +5211,77 @@ mod renderer_recovery_tests {
                 cwd: Some("/tmp/project".to_string()),
             },
             exit_code: Some(23),
-            replay: vec![PtyReplayChunk {
-                sequence: 1,
-                data: "retained output".to_string(),
-            }],
+            replay_after_sequence: None,
+            #[cfg(target_os = "macos")]
+            history: None,
+            replay: vec![PtyReplayChunk::new(1, Arc::new("retained output".to_string()))],
             replay_through_sequence: 1,
             replay_truncated: false,
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn exited_history_is_ephemeral_bounded_and_never_part_of_recovery() {
+        use crate::native_canvas::terminal::Engine;
+        let mut delivery = RendererDeliveryState::default();
+        delivery.listener_id = Some("live".into());
+        let engine = Engine::new(100, 25);
+        engine.advance("x", &"hist-only-content\r\n".repeat(5000));
+        let text = engine.final_history().unwrap();
+        let limit = crate::native_canvas::terminal::History::EXIT_BUDGET / text.bytes();
+        assert!((1..240).contains(&limit));
+        for n in 0..limit + 2 {
+            let id = n.to_string();
+            delivery.classify_exit(Some(exit_tombstone(&id, &id)));
+            delivery.index_exit(&id, text.clone());
+        }
+        let items = &delivery.pending_live_exits;
+        assert_eq!(items.iter().filter(|t| t.history.is_some()).count(), limit);
+        assert!(items.front().unwrap().history.is_none());
+        let last = items.back().unwrap();
+        assert!(last.history.is_some());
+        assert!(!serde_json::to_string(last)
+            .unwrap()
+            .contains("hist-only-content"));
+        let id = last.session.id.clone();
+        delivery.remove_exit_by_id(&id);
+        delivery.index_exit(&id, text.clone());
+        assert!(delivery.retained_exit(&id).is_none());
+        delivery.promote_pending_exits();
+        assert!(delivery.exit_tombstones.iter().all(|t| t.history.is_none()));
+        delivery.index_exit("2", text.clone());
+        assert!(delivery.retained_exit("2").unwrap().history.is_none());
+        assert_eq!(Arc::strong_count(&text), 2); // local handle and the live engine
+    }
+
+    #[test]
+    fn grouped_adoption_requires_an_exact_live_backend_or_retained_exit() {
+        let mut delivery = RendererDeliveryState::default();
+        let mut exits = [exit_tombstone("1", "saved")];
+        let live = || Some(exits[0].session.clone());
+        assert!(delivery.adopt_known("saved", "1", false, live).is_none());
+        delivery.page_replays(&mut [], &mut exits.clone());
+        assert!(delivery.adopt_known("other", "1", false, live).is_none());
+        assert!(delivery.adopt_known("saved", "1", true, live).is_none());
+        assert!(delivery.adopt_known("saved", "2", false, live).is_none());
+        assert!(delivery.adopt_known("saved", "1", false, || None).is_none());
+        let record = delivery.adopt_known("saved", "1", false, live).unwrap();
+        assert!(record.adopted && !record.exited && record.replay.is_empty());
+        assert!(!delivery.streams.as_ref().unwrap()["1"].unclaimed());
+
+        // The live backend exited after the listener handshake. Only a
+        // caller that also saw this exit can omit the replacement replay.
+        delivery.exit_tombstones.push_back(exits[0].clone());
+        assert!(delivery.adopt_known("saved", "1", false, live).is_none());
+        assert!(delivery.adopt_known("saved", "2", true, live).is_none());
+        delivery.cancel_streams();
+        assert!(delivery.adopt_known("saved", "1", true, live).is_none());
+        delivery.page_replays(&mut [], &mut exits);
+        let record = delivery.adopt_known("saved", "1", true, || unreachable!()).unwrap();
+        assert!(record.adopted && record.exited && record.replay.is_empty());
+        assert_eq!(record.exit_code, Some(23));
+        assert_eq!(delivery.exit_tombstones[0].replay.len(), 1);
     }
 
     #[test]
@@ -4633,7 +5297,7 @@ mod renderer_recovery_tests {
         assert_eq!(
             chunks
                 .iter()
-                .map(|chunk| (chunk.sequence, chunk.data.as_str()))
+                .flat_map(PtyReplayChunk::records)
                 .collect::<Vec<_>>(),
             vec![(1, "one"), (2, "two"), (3, "three")]
         );
@@ -4652,11 +5316,11 @@ mod renderer_recovery_tests {
         assert_eq!(
             chunks
                 .iter()
-                .map(|chunk| (chunk.sequence, chunk.data.as_str()))
+                .flat_map(PtyReplayChunk::records)
                 .collect::<Vec<_>>(),
             vec![(2, "5678"), (3, "90")]
         );
-        assert!(chunks.iter().map(|chunk| chunk.data.len()).sum::<usize>() <= 8);
+        assert!(chunks.iter().map(PtyReplayChunk::bytes).sum::<usize>() <= 8);
     }
 
     #[test]
@@ -4674,7 +5338,7 @@ mod renderer_recovery_tests {
         assert_eq!(PTY_REPLAY_MAX_BYTES, 512 * 1024);
         let mut replay = PtyReplayBuffer::default();
         for _ in 0..513 {
-            replay.append(&"x".repeat(1024));
+            replay.append(Arc::new("x".repeat(1024)), PTY_REPLAY_MAX_BYTES);
         }
 
         let (chunks, through, truncated) = replay.snapshot();
@@ -4682,7 +5346,7 @@ mod renderer_recovery_tests {
         assert!(truncated);
         assert_eq!(chunks.len(), 512);
         assert_eq!(chunks.first().map(|chunk| chunk.sequence), Some(2));
-        assert!(chunks.iter().map(|chunk| chunk.data.len()).sum::<usize>() <= PTY_REPLAY_MAX_BYTES);
+        assert!(chunks.iter().map(PtyReplayChunk::bytes).sum::<usize>() <= PTY_REPLAY_MAX_BYTES);
     }
 
     #[test]
@@ -4693,6 +5357,38 @@ mod renderer_recovery_tests {
         );
         assert!(normalized_renderer_id("  ".into()).is_err());
         assert!(normalized_renderer_id("x".repeat(129)).is_err());
+    }
+
+    #[test]
+    fn binary_recovery_keeps_live_and_exited_histories_out_of_listener_json() {
+        let mut delivery = RendererDeliveryState::default();
+        let mut exit = exit_tombstone("closed", "last-closed");
+        let text = Arc::new("x".repeat(PTY_REPLAY_MAX_BYTES));
+        exit.replay[0].data = text.clone();
+        exit.replay[0].sequence = 44;
+        exit.replay_through_sequence = 44;
+        exit.replay_truncated = true;
+        delivery.classify_exit(Some(exit));
+        let (mut exits, _) = delivery.enable_renderer("new".into());
+        let mut live = [super::SessionReplaySnapshot {
+            id: "running".into(),
+            persist_id: Some("last-live".into()),
+            replay: vec![PtyReplayChunk::new(88, text.clone())],
+            replay_through_sequence: 88,
+            replay_after_sequence: None,
+            replay_truncated: true,
+        }];
+        delivery.page_replays(&mut live, &mut exits);
+        assert!(serde_json::to_vec(&(&live, &exits)).unwrap().len() < 1024);
+        assert_eq!(live[0].replay_after_sequence, Some(87));
+        assert_eq!(exits[0].replay_after_sequence, Some(43));
+        let retained = delivery.retained_exit_for_create("last-closed", false).unwrap();
+        assert!(retained.exited && retained.replay_truncated);
+        assert!(Arc::ptr_eq(&retained.replay[0].data, &text));
+        for id in ["running", "closed"] {
+            let queued = delivery.finish_stream(id);
+            assert!(Arc::ptr_eq(&queued[0].0.data, &text));
+        }
     }
 
     #[test]
@@ -5090,7 +5786,7 @@ mod renderer_recovery_tests {
         assert!(restored.adopted);
         assert!(restored.exited);
         assert_eq!(restored.exit_code, Some(23));
-        assert_eq!(restored.replay[0].data, "retained output");
+        assert_eq!(restored.replay[0].data.as_str(), "retained output");
 
         // Only the explicit reconnect/respawn input may proceed to PTY spawn.
         assert!(delivery
@@ -5202,6 +5898,33 @@ mod renderer_recovery_tests {
             delivery.exit_tombstones.len(),
             PTY_EXIT_TOMBSTONE_MAX_SESSIONS
         );
+    }
+
+    #[test]
+    fn decode_utf8_stream_is_independent_of_read_boundaries() {
+        let mut bytes = Vec::new();
+        let mut seed = 0xcafeu32;
+        // Include valid split scalars, invalid continuation bytes, consecutive
+        // errors, OSC terminators and an incomplete final read.
+        for i in 0..512 {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            bytes.extend_from_slice("🦀中é\x1b]8;;\x07".as_bytes());
+            bytes.extend_from_slice(&seed.to_le_bytes());
+            bytes.extend_from_slice(&[0xf0, 0x9f, i as u8]);
+        }
+        bytes.extend_from_slice(&[0xe0, 0xa0]);
+        let expected = String::from_utf8_lossy(&bytes);
+        for size in (1..=64).chain([127, 4093, 4096, 65536]) {
+            let mut carry = Vec::new();
+            let mut actual = String::new();
+            for block in bytes.chunks(size) {
+                actual.push_str(&super::decode_utf8_stream(&mut carry, block));
+                assert!(carry.len() <= 3);
+                assert!(super::decode_utf8_stream(&mut carry, &[]).is_empty());
+            }
+            actual.push_str(&String::from_utf8_lossy(&carry));
+            assert_eq!(actual, expected, "split size {size}");
+        }
     }
 
     #[test]

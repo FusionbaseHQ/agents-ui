@@ -40,10 +40,37 @@ export function registerHandlers(
   }
 }
 
+type Notification = { event: string; data: unknown };
+let shellEvents: Notification[] = [];
+let shellChars = 0;
+let scheduled = false;
+
+function flushShellEvents() {
+  if (!shellEvents.length) return;
+  const [notification, ...following] = shellEvents;
+  shellEvents = [];
+  shellChars = 0;
+  void invoke("api_notify_state_change", { notification, following }).catch(() => {});
+}
+
 export function notifyStateChange(event: string, data: unknown) {
-  invoke("api_notify_state_change", {
-    notification: { event, data },
-  }).catch(() => {});
+  // An xterm write can contain many completed commands. Keep their order,
+  // and give Rust a bounded batch before returning to the event loop,
+  // including when the window is asleep and animation frames are paused.
+  if (event === "shell.command_complete" || event === "shell.prompt_ready") {
+    const record = data as { command?: string; output?: string };
+    const size = (record.command?.length ?? 0) + (record.output?.length ?? 0);
+    if (shellEvents.length >= 32 || shellChars + size > 65536) flushShellEvents();
+    shellEvents.push({ event, data });
+    shellChars += size;
+    if (!scheduled) {
+      scheduled = true;
+      queueMicrotask(() => { scheduled = false; flushShellEvents(); });
+    }
+    return;
+  }
+  flushShellEvents();
+  void invoke("api_notify_state_change", { notification: { event, data } }).catch(() => {});
 }
 
 export async function initBridge() {
@@ -100,6 +127,7 @@ export async function initBridge() {
 }
 
 export function destroyBridge() {
+  flushShellEvents();
   bridgeGeneration += 1;
   initPromise = null;
   if (unlisten) {

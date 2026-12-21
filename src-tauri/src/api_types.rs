@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 // ── JSON-RPC 2.0 core types ──
 
@@ -31,10 +32,10 @@ pub struct JsonRpcError {
 }
 
 #[derive(Debug, Serialize)]
-pub struct JsonRpcNotification {
-    pub jsonrpc: String,
-    pub method: String,
-    pub params: serde_json::Value,
+pub struct JsonRpcNotification<T> {
+    pub jsonrpc: &'static str,
+    pub method: &'static str,
+    pub params: T,
 }
 
 // ── Error codes ──
@@ -86,11 +87,11 @@ impl JsonRpcResponse {
     }
 }
 
-impl JsonRpcNotification {
-    pub fn new(method: &str, params: serde_json::Value) -> Self {
+impl<T> JsonRpcNotification<T> {
+    pub fn new(method: &'static str, params: T) -> Self {
         Self {
-            jsonrpc: "2.0".to_string(),
-            method: method.to_string(),
+            jsonrpc: "2.0",
+            method,
             params,
         }
     }
@@ -153,10 +154,10 @@ pub struct SubscribeResult {
 
 #[derive(Debug, Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
-pub struct EventPayload {
-    pub subscription_id: String,
-    pub event: String,
-    pub data: serde_json::Value,
+pub struct EventPayload<'a> {
+    pub subscription_id: &'a str,
+    pub event: &'a str,
+    pub data: &'a EventData,
 }
 
 // ── Bridge command (Rust → Frontend) ──
@@ -185,7 +186,31 @@ pub struct BridgeResponse {
 #[serde(rename_all = "camelCase")]
 pub struct StateChangeNotification {
     pub event: String,
-    pub data: serde_json::Value,
+    pub data: EventData,
+}
+
+// Keep one immutable allocation from the PTY through every subscriber.
+// Only a subscribed socket needs a JSON representation. The web bridge
+// retains its original unrestricted JSON payload shape.
+#[derive(Debug, Deserialize, Serialize, Clone)]
+#[serde(untagged)]
+pub enum EventData {
+    #[serde(skip_deserializing)]
+    Output {
+        #[serde(rename = "sessionId")]
+        session_id: Arc<str>,
+        output: Arc<String>,
+    },
+    State(Arc<serde_json::Value>),
+}
+
+impl EventData {
+    pub fn session_id(&self) -> Option<&str> {
+        match self {
+            Self::Output { session_id, .. } => Some(session_id),
+            Self::State(value) => value.get("sessionId")?.as_str(),
+        }
+    }
 }
 
 // ── Method metadata (for api.methods / api.describe) ──
@@ -235,7 +260,12 @@ impl Subscription {
 
 // ── Method catalog ──
 
-pub fn method_catalog() -> Vec<MethodInfo> {
+pub fn method_catalog() -> &'static [MethodInfo] {
+    static METHODS: std::sync::OnceLock<Vec<MethodInfo>> = std::sync::OnceLock::new();
+    METHODS.get_or_init(build_method_catalog)
+}
+
+fn build_method_catalog() -> Vec<MethodInfo> {
     vec![
         // auth
         MethodInfo { name: "auth.authenticate".into(), description: "Authenticate with API token".into(), category: "auth".into(), bridge: false },
@@ -303,6 +333,16 @@ pub fn method_catalog() -> Vec<MethodInfo> {
         MethodInfo { name: "ssh.connect".into(), description: "Connect to SSH host".into(), category: "ssh".into(), bridge: true },
         MethodInfo { name: "ssh.history".into(), description: "Get SSH connection history".into(), category: "ssh".into(), bridge: true },
         MethodInfo { name: "ssh.delete_history".into(), description: "Delete SSH history entry".into(), category: "ssh".into(), bridge: true },
+        // vnc
+        MethodInfo { name: "vnc.connect".into(), description: "Open a VNC remote desktop session (Direct, TLS, macOS Screen Sharing, or via SSH tunnel)".into(), category: "vnc".into(), bridge: true },
+        MethodInfo { name: "vnc.disconnect".into(), description: "Disconnect a VNC remote desktop session".into(), category: "vnc".into(), bridge: true },
+        MethodInfo { name: "vnc.status".into(), description: "Get live status and resolution of a VNC session".into(), category: "vnc".into(), bridge: true },
+        MethodInfo { name: "vnc.screenshot".into(), description: "Capture a PNG screenshot of a connected VNC remote desktop".into(), category: "vnc".into(), bridge: true },
+        MethodInfo { name: "vnc.click".into(), description: "Click at remote desktop pixel coordinates (x, y) in a VNC session".into(), category: "vnc".into(), bridge: true },
+        MethodInfo { name: "vnc.move".into(), description: "Move the remote pointer to (x, y) in a VNC session".into(), category: "vnc".into(), bridge: true },
+        MethodInfo { name: "vnc.scroll".into(), description: "Scroll at (x, y) in a VNC session".into(), category: "vnc".into(), bridge: true },
+        MethodInfo { name: "vnc.type".into(), description: "Type UTF-8 text into a VNC session".into(), category: "vnc".into(), bridge: true },
+        MethodInfo { name: "vnc.key".into(), description: "Send a key press/down/up with optional modifiers to a VNC session".into(), category: "vnc".into(), bridge: true },
         // files
         MethodInfo { name: "files.list".into(), description: "List directory entries".into(), category: "files".into(), bridge: false },
         MethodInfo { name: "files.read".into(), description: "Read a text file".into(), category: "files".into(), bridge: false },
@@ -328,7 +368,8 @@ pub fn method_catalog() -> Vec<MethodInfo> {
         MethodInfo { name: "browser.navigate".into(), description: "Navigate an embedded browser tab".into(), category: "browser".into(), bridge: true },
         MethodInfo { name: "browser.action".into(), description: "Run browser navigation action".into(), category: "browser".into(), bridge: true },
         MethodInfo { name: "browser.snapshot".into(), description: "Get embedded browser tab state".into(), category: "browser".into(), bridge: true },
-        MethodInfo { name: "file_viewer.snapshot".into(), description: "Get active file viewer state and text content when available".into(), category: "file_viewer".into(), bridge: true },
+        MethodInfo { name: "file_viewer.snapshot".into(), description: "Get active file viewer state, text content or 3D model budget when available".into(), category: "file_viewer".into(), bridge: true },
+        MethodInfo { name: "model.render_sheet".into(), description: "Render four views of a workspace model as a PNG with geometry, materials and animation metadata".into(), category: "file_viewer".into(), bridge: true },
         MethodInfo { name: "capture.screenshot".into(), description: "Capture a PNG screenshot from the active file viewer or embedded browser visual surface".into(), category: "capture".into(), bridge: true },
         // split_views
         MethodInfo { name: "split_views.list".into(), description: "List split views".into(), category: "split_views".into(), bridge: true },
@@ -380,10 +421,12 @@ pub fn is_bridge_method(method: &str) -> bool {
         "assets.delete" | "assets.apply" | "assets.update_settings" |
         "recordings.start" | "recordings.stop" |
         "ssh.connect" | "ssh.history" | "ssh.delete_history" |
+        "vnc.connect" | "vnc.disconnect" | "vnc.status" | "vnc.screenshot" |
+        "vnc.click" | "vnc.move" | "vnc.scroll" | "vnc.type" | "vnc.key" |
         "file_viewer.tabs.list" | "file_viewer.tabs.open" | "file_viewer.tabs.focus" | "file_viewer.tabs.close" |
         "workspace.tabs.list" | "workspace.tabs.open" | "workspace.tabs.focus" | "workspace.tabs.close" |
         "browser.navigate" | "browser.action" | "browser.snapshot" |
-        "file_viewer.snapshot" |
+        "file_viewer.snapshot" | "model.render_sheet" |
         "capture.screenshot" |
         "split_views.list" | "split_views.create" | "split_views.update" | "split_views.close" |
         "ui.state" | "ui.activate_session" | "ui.toggle_panel" | "ui.command_palette" |
@@ -400,8 +443,8 @@ pub fn rate_category(method: &str) -> RateCategory {
         "sessions.write" => RateCategory::TerminalIO,
         m if m.ends_with(".list") || m.ends_with(".get") || m.ends_with(".search")
             || m == "app.info" || m == "app.state" || m == "ui.state"
-            || m == "browser.snapshot" || m == "file_viewer.snapshot"
-            || m == "capture.screenshot"
+            || m == "browser.snapshot" || m == "file_viewer.snapshot" || m == "model.render_sheet"
+            || m == "capture.screenshot" || m == "vnc.screenshot" || m == "vnc.status"
             || m == "api.methods" || m == "api.describe"
             || m == "auth.authenticate"
             || m == "recordings.load" || m == "files.read" || m == "ssh_files.read"

@@ -26,7 +26,7 @@ pub fn open_path_in_file_manager(path: String) -> Result<(), String> {
             .arg(path)
             .spawn()
             .map_err(|e| format!("open failed: {e}"))?;
-        return Ok(());
+        Ok(())
     }
 
     #[cfg(target_os = "windows")]
@@ -56,13 +56,13 @@ pub fn open_path_in_vscode(path: String) -> Result<(), String> {
     // This is more reliable than the 'code' CLI when app is launched from Finder/Dock.
     #[cfg(target_os = "macos")]
     {
-        return Command::new("/usr/bin/open")
+        Command::new("/usr/bin/open")
             .arg("-a")
             .arg("Visual Studio Code")
             .arg(path)
             .spawn()
             .map(|_| ())
-            .map_err(|e| format!("Failed to open VS Code: {e}"));
+            .map_err(|e| format!("Failed to open VS Code: {e}"))
     }
 
     // On other platforms, try common locations for the 'code' command

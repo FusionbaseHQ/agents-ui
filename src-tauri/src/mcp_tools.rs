@@ -1,14 +1,16 @@
 use crate::api_handlers::{self, HandlerContext};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::Notify;
 
 // ── Output buffer types ──
 
+#[derive(Default)]
 pub struct OutputBuffer {
-    pub chunks: Vec<String>,
+    chunks: VecDeque<Arc<String>>,
+    first_byte: usize,
     pub total_bytes: usize,
     /// True if eviction dropped output since the last read — surfaced to the
     /// reader so truncation is never silent.
@@ -18,84 +20,311 @@ pub struct OutputBuffer {
 const MAX_BUFFER_BYTES: usize = 200 * 1024; // 200KB per session
 
 impl OutputBuffer {
-    pub fn new() -> Self {
-        Self {
-            chunks: Vec::new(),
-            total_bytes: 0,
-            overflowed: false,
-        }
-    }
-
-    pub fn append(&mut self, text: String) {
+    pub fn append(&mut self, text: Arc<String>) {
         let len = text.len();
-        self.chunks.push(text);
+        if len == 0 {
+            return;
+        }
+        // A shell may echo every keystroke separately. Pack tiny writes
+        // without cloning a large string shared with the PTY or API.
+        if let Some(page) = self.chunks.back_mut().filter(|tail| {
+            len <= 64
+                && tail.len() + len <= 4096
+                && (tail.len() <= 64 || Arc::strong_count(tail) == 1)
+        }) {
+            Arc::make_mut(page).push_str(&text);
+        } else {
+            self.chunks.push_back(text);
+        }
         self.total_bytes += len;
-        // Evict oldest chunks if over limit
-        while self.total_bytes > MAX_BUFFER_BYTES && !self.chunks.is_empty() {
-            let removed = self.chunks.remove(0);
-            self.total_bytes -= removed.len();
+        // The MCP reader has a separate, explicitly bounded history. Keep
+        // the most recent complete UTF-8 suffix even for oversized writes.
+        while self.total_bytes > MAX_BUFFER_BYTES {
             self.overflowed = true;
+            let first = self.chunks.front().unwrap();
+            let mut end = (self.first_byte + self.total_bytes - MAX_BUFFER_BYTES).min(first.len());
+            while !first.is_char_boundary(end) {
+                end += 1;
+            }
+            self.total_bytes -= end - self.first_byte;
+            if end == first.len() {
+                self.chunks.pop_front();
+                self.first_byte = 0;
+            } else {
+                self.first_byte = end;
+            }
         }
     }
 
-    pub fn read_and_clear(&mut self, raw: bool) -> String {
-        let text: String = self.chunks.drain(..).collect();
-        self.total_bytes = 0;
-        let overflowed = std::mem::take(&mut self.overflowed);
-        let text = if raw { text } else { strip_ansi(&text) };
+    fn into_text(self, raw: bool) -> String {
+        let mut text = String::with_capacity(self.total_bytes);
+        for (i, chunk) in self.chunks.into_iter().enumerate() {
+            let start = if i == 0 { self.first_byte } else { 0 };
+            text.push_str(&chunk[start..]);
+        }
+        let overflowed = self.overflowed;
+        let text = if raw || !text.contains('\x1b') {
+            text
+        } else {
+            strip_ansi(&text)
+        };
         if overflowed {
             format!("[note: output buffer overflowed; oldest output was dropped]\n{text}")
         } else {
             text
         }
     }
+}
 
-    pub fn is_empty(&self) -> bool {
-        self.total_bytes == 0
+// A burst from one PTY must not overrun another PTY's event subscription.
+// Append directly to the owning session. The shard lock protects only
+// buffer ownership and waiter registration, never parsing, IPC or an await.
+#[derive(Default)]
+pub struct SessionBuffers<B> {
+    shards: [std::sync::Mutex<SessionShard<B>>; 32],
+    hasher: std::hash::RandomState,
+}
+
+#[derive(Default)]
+struct SessionShard<B> {
+    buffers: HashMap<String, B>,
+    waiters: HashMap<String, (Arc<Notify>, usize)>,
+}
+
+struct SessionWait<'a, B> {
+    shard: &'a std::sync::Mutex<SessionShard<B>>,
+    id: &'a str,
+    ready: Arc<Notify>,
+}
+
+impl<B> Drop for SessionWait<'_, B> {
+    fn drop(&mut self) {
+        let mut shard = self.shard.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, count)) = shard.waiters.get_mut(self.id) {
+            *count -= 1;
+            if *count == 0 {
+                shard.waiters.remove(self.id);
+            }
+        }
     }
 }
 
-pub type OutputBuffers = Arc<Mutex<HashMap<String, OutputBuffer>>>;
+impl<B: Default> SessionBuffers<B> {
+    fn shard(&self, id: &str) -> &std::sync::Mutex<SessionShard<B>> {
+        use std::hash::BuildHasher;
+        &self.shards[self.hasher.hash_one(id) as usize % self.shards.len()]
+    }
 
-pub type SessionNotifications = Arc<Mutex<HashMap<String, Arc<Notify>>>>;
+    fn publish(&self, id: &str, append: impl FnOnce(&mut B)) {
+        let ready = {
+            let mut shard = self.shard(id).lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(buffer) = shard.buffers.get_mut(id) {
+                append(buffer);
+            } else {
+                let mut buffer = B::default();
+                append(&mut buffer);
+                shard.buffers.insert(id.to_owned(), buffer);
+            }
+            shard.waiters.get(id).map(|(notify, _)| notify.clone())
+        };
+        if let Some(ready) = ready {
+            ready.notify_waiters();
+        }
+    }
 
-pub async fn session_notifier(notifications: &SessionNotifications, session_id: &str) -> Arc<Notify> {
-    let mut map = notifications.lock().await;
-    map.entry(session_id.to_string())
-        .or_insert_with(|| Arc::new(Notify::new()))
-        .clone()
-}
+    fn take(&self, id: &str) -> Option<B> {
+        self.shard(id)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .buffers
+            .remove(id)
+    }
 
-pub async fn notify_session(notifications: &SessionNotifications, session_id: &str) {
-    let notify = {
-        let map = notifications.lock().await;
-        map.get(session_id).cloned()
-    };
-    if let Some(notify) = notify {
-        notify.notify_waiters();
+    pub fn contains(&self, id: &str) -> bool {
+        self.shard(id)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .buffers
+            .contains_key(id)
+    }
+
+    pub fn discard(&self, id: &str) {
+        drop(self.take(id));
+    }
+
+    async fn receive<T>(
+        &self,
+        id: &str,
+        deadline: std::time::Instant,
+        take: impl Fn() -> Option<T>,
+    ) -> Option<T> {
+        if let Some(item) = take() {
+            return Some(item);
+        }
+        let shard = self.shard(id);
+        let subscription = {
+            let mut state = shard.lock().unwrap_or_else(|e| e.into_inner());
+            let (ready, count) = state.waiters.entry(id.to_owned()).or_default();
+            *count += 1;
+            SessionWait {
+                shard,
+                id,
+                ready: ready.clone(),
+            }
+        };
+        loop {
+            let notified = subscription.ready.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            // Check after registration, and take atomically. Two consumers
+            // racing for one reply must not both claim the same bytes.
+            if let Some(item) = take() {
+                return Some(item);
+            }
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() || tokio::time::timeout(remaining, notified).await.is_err() {
+                return take();
+            }
+        }
     }
 }
 
-// ── Idle notification buffer types ──
+pub type OutputBuffers = SessionBuffers<OutputBuffer>;
 
-pub type IdleNotifications = Arc<Mutex<HashMap<String, Vec<u64>>>>;
+impl OutputBuffers {
+    pub fn append(&self, id: &str, text: Arc<String>) {
+        if !text.is_empty() {
+            self.publish(id, |buffer| buffer.append(text));
+        }
+    }
 
-pub const MAX_IDLE_NOTIFICATIONS_PER_SESSION: usize = 100;
+    pub fn read(&self, id: &str, raw: bool) -> String {
+        self.take(id).map(|b| b.into_text(raw)).unwrap_or_default()
+    }
 
-// ── Command completion buffer types ──
+    async fn wait(&self, id: &str, deadline: std::time::Instant) -> String {
+        self.receive(id, deadline, || self.take(id))
+            .await
+            .map(|buffer| buffer.into_text(false))
+            .unwrap_or_default()
+    }
+}
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+// One command queue per terminal, owned by a single MCP server instance.
+// Read the fields only when a consumer claims a result. The bridge and
+// socket subscribers can share the original (potentially large) JSON.
+const MAX_COMPLETIONS_PER_SESSION: usize = 50;
+type IdleWaiters = std::sync::Mutex<HashMap<String, VecDeque<tokio::sync::oneshot::Sender<u64>>>>;
+
+#[derive(Default)]
+pub struct ShellInbox {
+    completions: SessionBuffers<VecDeque<Arc<Value>>>,
+    idle: IdleWaiters,
+}
+
+struct IdleRegistration<'a> {
+    waiters: &'a IdleWaiters,
+    id: &'a str,
+}
+
+impl Drop for IdleRegistration<'_> {
+    fn drop(&mut self) {
+        let mut map = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(waiters) = map.get_mut(self.id) {
+            waiters.retain(|tx| !tx.is_closed());
+            if waiters.is_empty() {
+                map.remove(self.id);
+            }
+        }
+    }
+}
+
+impl ShellInbox {
+    pub fn finish(&self, id: &str, data: Arc<Value>) {
+        self.completions.publish(id, |entries| {
+            if entries.len() == MAX_COMPLETIONS_PER_SESSION {
+                entries.pop_front();
+            }
+            entries.push_back(data);
+        });
+    }
+
+    fn pop(&self, id: &str) -> Option<Arc<Value>> {
+        let mut shard = self
+            .completions
+            .shard(id)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let entries = shard.buffers.get_mut(id)?;
+        let item = entries.pop_front();
+        if entries.is_empty() {
+            shard.buffers.remove(id);
+        }
+        item
+    }
+
+    pub async fn completion(&self, id: &str, deadline: std::time::Instant) -> Option<Arc<Value>> {
+        self.completions
+            .receive(id, deadline, || self.pop(id))
+            .await
+    }
+
+    pub fn prompt(&self, id: &str, timestamp: u64) {
+        let mut map = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(waiters) = map.get_mut(id) {
+            while let Some(tx) = waiters.pop_front() {
+                if tx.send(timestamp).is_ok() {
+                    break;
+                }
+            }
+        }
+    }
+
+    // wait_for_idle waits for a new prompt. Never retain prompts when no
+    // request is pending, or let a new request clear another waiter's reply.
+    pub async fn wait_for_idle(&self, id: &str, deadline: std::time::Instant) -> Option<u64> {
+        let _registration = IdleRegistration {
+            waiters: &self.idle,
+            id,
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.idle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(id.to_owned())
+            .or_default()
+            .push_back(tx);
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        tokio::time::timeout(remaining, rx).await.ok()?.ok()
+    }
+
+    pub fn discard(&self, id: &str) {
+        self.completions.discard(id);
+        self.idle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id);
+    }
+}
+
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct CommandCompletion {
-    pub command: Option<String>,
-    pub exit_code: Option<i64>,
-    pub output: Option<String>,
-    pub duration_ms: Option<i64>,
+struct CommandCompletion<'a> {
+    command: Option<&'a str>,
+    exit_code: Option<i64>,
+    output: Option<&'a str>,
+    duration_ms: Option<i64>,
 }
 
-pub type CommandCompletionBuffers = Arc<Mutex<HashMap<String, Vec<CommandCompletion>>>>;
-
-pub const MAX_COMPLETIONS_PER_SESSION: usize = 50;
+fn completion_text(data: &Value) -> String {
+    let result = CommandCompletion {
+        command: data.get("command").and_then(Value::as_str),
+        exit_code: data.get("exitCode").and_then(Value::as_i64),
+        output: data.get("output").and_then(Value::as_str),
+        duration_ms: data.get("durationMs").and_then(Value::as_i64),
+    };
+    serde_json::to_string_pretty(&result).unwrap_or_default()
+}
 
 pub fn strip_ansi(text: &str) -> String {
     let mut result = String::with_capacity(text.len());
@@ -368,7 +597,7 @@ pub fn tool_list() -> Vec<Value> {
                 "path": { "type": "string", "description": "File path for kind=file" },
                 "url": { "type": "string", "description": "URL for kind=browser" },
                 "title": { "type": "string", "description": "Optional browser tab title" },
-                "mode": { "type": "string", "enum": ["auto", "text", "image", "bytes", "markdown", "json", "csv", "xlsx"], "description": "File viewer mode for kind=file" }
+                "mode": { "type": "string", "enum": ["auto", "text", "image", "model", "media", "bytes", "markdown", "json", "csv", "xlsx"], "description": "File viewer mode for kind=file" }
             },
             "required": ["kind"]
         })),
@@ -410,7 +639,7 @@ pub fn tool_list() -> Vec<Value> {
                 "tabId": { "type": "string", "description": "Optional browser tab ID or label" }
             }
         })),
-        tool_def("file_viewer_snapshot", "Get the active file viewer/editor tab metadata and, for text editor tabs, current unsaved text content. Pass maxContentLength to cap returned text.", json!({
+        tool_def("file_viewer_snapshot", "Get active tab metadata, playback and frame information for media, geometry budget, textures, warnings and clips for a loaded 3D model, or current unsaved editor text. Pass maxContentLength to cap returned text.", json!({
             "type": "object",
             "properties": {
                 "tabId": { "type": "string", "description": "Optional file tab ID/path" },
@@ -418,7 +647,23 @@ pub fn tool_list() -> Vec<Value> {
                 "maxContentLength": { "type": "number", "description": "Maximum text characters to return for editable text tabs (default: 20000, max: 200000)" }
             }
         })),
-        tool_def("capture_screenshot", "Capture a PNG screenshot from the active file-viewer or embedded-browser visual surface and return it as MCP image content plus JSON metadata. Supports image tabs, rendered PDF pages, and browser tabs. Browser screenshots use native WKWebView capture on macOS, so they capture only the browser viewport and do not require Screen Recording permission. If the target is closed, hidden, loading, or replaced during capture, the tool returns structured failure text with a recovery hint.", json!({
+        tool_def("render_model_sheet", "Inspect a GLB, glTF, OBJ, STL, PLY, FBX or OFF model. Returns a four-view PNG as MCP image content plus budget, dimensions, texture, warning and clip metadata. Defaults to the active model's shading and pose or PBR and rest pose for an unopened file. Preserves the live camera and playback.", json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "path": { "type": "string", "description": "Absolute or relative model path within the current workspace folder" },
+                "tabId": { "type": "string", "description": "Open model tab ID instead of path" },
+                "size": { "type": "integer", "minimum": 512, "maximum": 2048, "default": 1280, "description": "Full square PNG edge in pixels" },
+                "layout": { "type": "string", "enum": ["orthographic", "turntable"], "description": "Front, Back, Left and Iso by default, or four turntable angles" },
+                "shading": { "type": "string", "enum": ["pbr", "matcap", "wireframe", "normals", "uv"] },
+                "upAxis": { "type": "string", "enum": ["X", "Y", "Z"] },
+                "sourceUnit": { "type": "string", "enum": ["m", "cm", "mm", "in"], "description": "Assume this source unit for unitless models only" },
+                "skeleton": { "type": "boolean", "description": "Overlay the skeleton" },
+                "clip": { "oneOf": [{"type":"string"}, {"type":"integer", "minimum":0}], "description": "glTF clip name or zero-based index" },
+                "time": { "type": "number", "minimum": 0, "description": "Seconds within the selected clip" }
+            }
+        })),
+        tool_def("capture_screenshot", "Capture a PNG screenshot from the active file-viewer or embedded-browser visual surface and return it as MCP image content plus JSON metadata. Supports images, decoded video frames, 3D viewports, rendered PDF pages, and browser tabs. Browser screenshots use native WKWebView capture on macOS, so they capture only the browser viewport and do not require Screen Recording permission. If the target is closed, hidden, loading, or replaced during capture, the tool returns structured failure text with a recovery hint.", json!({
             "type": "object",
             "properties": {
                 "target": { "type": "string", "enum": ["file_viewer", "browser"], "description": "Capture target. Defaults to the active file-viewer/browser tab." },
@@ -527,6 +772,92 @@ pub fn tool_list() -> Vec<Value> {
             },
             "required": ["sessionId"]
         })),
+        // VNC remote desktop
+        tool_def("vnc_connect", "Open a VNC remote desktop session in a project. Supports Direct TCP, Direct TLS (vncs://), macOS Screen Sharing (Apple DH), VeNCrypt X.509, and SSH tunneling via ssh -W.", json!({
+            "type": "object",
+            "properties": {
+                "host": { "type": "string", "description": "VNC host, IP, or vnc(s)://host:port (use 127.0.0.1 when tunneling via SSH)" },
+                "port": { "type": "number", "description": "VNC port (default 5900) or display number 0-99" },
+                "sshTarget": { "type": "string", "description": "Optional SSH host alias or user@host to tunnel VNC through via ssh -W" },
+                "tls": { "type": "boolean", "description": "Enable Direct TLS before RFB handshake (vncs://)" },
+                "username": { "type": "string", "description": "Optional username (e.g. for macOS Screen Sharing or VeNCrypt Plain)" },
+                "password": { "type": "string", "description": "Optional VNC password" },
+                "projectId": { "type": "string", "description": "Target project ID (defaults to active project)" },
+                "name": { "type": "string", "description": "Optional session display name" },
+                "viewOnly": { "type": "boolean", "description": "Open in read-only observation mode" },
+                "scaleMode": { "type": "string", "enum": ["fit", "actual", "remote-resize"], "description": "Viewport scaling mode" }
+            },
+            "required": ["host"]
+        })),
+        tool_def("vnc_disconnect", "Disconnect an active VNC remote desktop session (keeps the tab open so it can be reconnected, or use close_session to remove it).", json!({
+            "type": "object",
+            "properties": {
+                "sessionId": { "type": "string", "description": "VNC session ID" }
+            },
+            "required": ["sessionId"]
+        })),
+        tool_def("vnc_status", "Get connection state, desktop name, security protocol, and pixel dimensions of a VNC session.", json!({
+            "type": "object",
+            "properties": {
+                "sessionId": { "type": "string", "description": "VNC session ID (defaults to active VNC session)" }
+            }
+        })),
+        tool_def("vnc_screenshot", "Capture a PNG screenshot of a connected VNC remote desktop session directly from its framebuffer.", json!({
+            "type": "object",
+            "properties": {
+                "sessionId": { "type": "string", "description": "VNC session ID (defaults to active VNC session)" },
+                "maxWidth": { "type": "number", "description": "Maximum image width in pixels (default 1440)" }
+            }
+        })),
+        tool_def("vnc_click", "Click at remote desktop pixel coordinates (x, y) in a connected VNC session.", json!({
+            "type": "object",
+            "properties": {
+                "sessionId": { "type": "string", "description": "VNC session ID (defaults to active VNC session)" },
+                "x": { "type": "number", "description": "Horizontal pixel coordinate in remote framebuffer coordinates" },
+                "y": { "type": "number", "description": "Vertical pixel coordinate in remote framebuffer coordinates" },
+                "button": { "type": "string", "enum": ["left", "right", "middle"], "description": "Mouse button (default: left)" },
+                "doubleClick": { "type": "boolean", "description": "Perform a double click" }
+            },
+            "required": ["x", "y"]
+        })),
+        tool_def("vnc_move", "Move the remote mouse cursor to pixel coordinates (x, y) in a connected VNC session.", json!({
+            "type": "object",
+            "properties": {
+                "sessionId": { "type": "string", "description": "VNC session ID (defaults to active VNC session)" },
+                "x": { "type": "number", "description": "Horizontal pixel coordinate" },
+                "y": { "type": "number", "description": "Vertical pixel coordinate" }
+            },
+            "required": ["x", "y"]
+        })),
+        tool_def("vnc_scroll", "Scroll at pixel coordinates (x, y) in a connected VNC session.", json!({
+            "type": "object",
+            "properties": {
+                "sessionId": { "type": "string", "description": "VNC session ID (defaults to active VNC session)" },
+                "x": { "type": "number", "description": "Horizontal pixel coordinate" },
+                "y": { "type": "number", "description": "Vertical pixel coordinate" },
+                "deltaX": { "type": "number", "description": "Horizontal scroll delta" },
+                "deltaY": { "type": "number", "description": "Vertical scroll delta (positive scrolls down)" }
+            },
+            "required": ["x", "y"]
+        })),
+        tool_def("vnc_type", "Type text into a connected VNC remote desktop session.", json!({
+            "type": "object",
+            "properties": {
+                "sessionId": { "type": "string", "description": "VNC session ID (defaults to active VNC session)" },
+                "text": { "type": "string", "description": "Text to type" }
+            },
+            "required": ["text"]
+        })),
+        tool_def("vnc_key", "Send a keyboard key event (press, down, or up) with optional modifiers to a connected VNC session.", json!({
+            "type": "object",
+            "properties": {
+                "sessionId": { "type": "string", "description": "VNC session ID (defaults to active VNC session)" },
+                "key": { "type": "string", "description": "Key name (e.g. Enter, Escape, Tab, ArrowDown, F5, a) or single character" },
+                "action": { "type": "string", "enum": ["press", "down", "up"], "description": "Key action (default: press)" },
+                "modifiers": { "type": "array", "items": { "type": "string" }, "description": "Optional modifiers (e.g. [\"Control\", \"Shift\"] or [\"Meta\"])" }
+            },
+            "required": ["key"]
+        })),
     ]
 }
 
@@ -559,6 +890,15 @@ fn tool_to_method(name: &str) -> Option<&'static str> {
         "reorder_projects" => Some("projects.reorder"),
         "ssh_connect" => Some("ssh.connect"),
         "ssh_list_hosts" => Some("ssh.list_hosts"),
+        "vnc_connect" => Some("vnc.connect"),
+        "vnc_disconnect" => Some("vnc.disconnect"),
+        "vnc_status" => Some("vnc.status"),
+        "vnc_screenshot" => Some("vnc.screenshot"),
+        "vnc_click" => Some("vnc.click"),
+        "vnc_move" => Some("vnc.move"),
+        "vnc_scroll" => Some("vnc.scroll"),
+        "vnc_type" => Some("vnc.type"),
+        "vnc_key" => Some("vnc.key"),
         "list_files" => Some("files.list"),
         "read_file" => Some("files.read"),
         "write_file" => Some("files.write"),
@@ -573,6 +913,7 @@ fn tool_to_method(name: &str) -> Option<&'static str> {
         "browser_action" => Some("browser.action"),
         "browser_snapshot" => Some("browser.snapshot"),
         "file_viewer_snapshot" => Some("file_viewer.snapshot"),
+        "render_model_sheet" => Some("model.render_sheet"),
         "capture_screenshot" => Some("capture.screenshot"),
         "list_prompts" => Some("prompts.list"),
         "send_prompt" => Some("prompts.send"),
@@ -722,6 +1063,13 @@ fn map_params(name: &str, args: &Value) -> Value {
             if let Some(v) = args.get("maxContentLength") { p["maxContentLength"] = v.clone(); }
             p
         },
+        "render_model_sheet" => {
+            let mut params = json!({});
+            for key in ["path", "tabId", "layout", "size", "shading", "upAxis", "sourceUnit", "skeleton", "clip", "time"] {
+                if let Some(value) = args.get(key) { params[key] = value.clone(); }
+            }
+            params
+        },
         "capture_screenshot" => {
             let mut p = json!({});
             if let Some(v) = args.get("target") { p["target"] = v.clone(); }
@@ -768,12 +1116,7 @@ fn map_params(name: &str, args: &Value) -> Value {
 
 pub async fn call_tool(
     ctx: &Arc<HandlerContext>,
-    buffers: &OutputBuffers,
-    completion_buffers: &CommandCompletionBuffers,
-    idle_notifications: &IdleNotifications,
-    output_waiters: &SessionNotifications,
-    completion_waiters: &SessionNotifications,
-    idle_waiters: &SessionNotifications,
+    shell: &ShellInbox,
     name: &str,
     args: Value,
 ) -> Result<Value, String> {
@@ -784,52 +1127,19 @@ pub async fn call_tool(
                 .and_then(|v| v.as_str())
                 .ok_or("Missing required parameter: sessionId")?;
             let raw = args.get("raw").and_then(|v| v.as_bool()).unwrap_or(false);
-            let mut bufs = buffers.lock().await;
-            let text = if let Some(buf) = bufs.get_mut(session_id) {
-                buf.read_and_clear(raw)
-            } else {
-                String::new()
-            };
+            let text = ctx.event_bus.output().read(session_id, raw);
             return Ok(mcp_text_result(&text));
         }
         "wait_for_output" => {
             let session_id = args.get("sessionId")
                 .and_then(|v| v.as_str())
-                .ok_or("Missing required parameter: sessionId")?
-                .to_string();
+                .ok_or("Missing required parameter: sessionId")?;
             let timeout_ms = args.get("timeout")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(5000);
             let deadline = compute_wait_deadline(timeout_ms);
 
-            loop {
-                let notify = session_notifier(output_waiters, &session_id).await;
-                let notified = notify.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
-                {
-                    let bufs = buffers.lock().await;
-                    if let Some(buf) = bufs.get(&session_id) {
-                        if !buf.is_empty() {
-                            break;
-                        }
-                    }
-                }
-                if std::time::Instant::now() >= deadline {
-                    break;
-                }
-                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-                if tokio::time::timeout(remaining, notified).await.is_err() {
-                    break;
-                }
-            }
-
-            let mut bufs = buffers.lock().await;
-            let text = if let Some(buf) = bufs.get_mut(&session_id) {
-                buf.read_and_clear(false)
-            } else {
-                String::new()
-            };
+            let text = ctx.event_bus.output().wait(session_id, deadline).await;
             return Ok(mcp_text_result(&text));
         }
         "send_command" => {
@@ -844,66 +1154,18 @@ pub async fn call_tool(
                 .and_then(|v| v.as_str())
                 .ok_or("Missing required parameter: command")?;
 
-            // Write the command text wrapped in bracketed paste markers so TUI apps
-            // that enable bracketed paste mode process the text as an atomic paste.
-            // This is safe: if the app hasn't enabled the mode, the CSI sequences
-            // are silently ignored as unrecognized escape sequences.
-            if !command.is_empty() {
-                let wrapped = format!("\x1b[200~{}\x1b[201~", command);
-                let text_params = json!({ "id": session_id, "data": wrapped });
-                api_handlers::dispatch(ctx, "sessions.write", text_params).await
-                    .map_err(|e| e.message)?;
-            }
-
-            // Small delay so the TUI app processes the text input first
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-
-            // Write Enter separately
-            let enter_params = json!({ "id": session_id, "data": "\r" });
-            api_handlers::dispatch(ctx, "sessions.write", enter_params).await
-                .map_err(|e| e.message)?;
-
+            // Reserve both writes in the same PTY queue, including the
+            // delay. Other MCP clients and keyboard input must not split them.
+            api_handlers::send_command(&ctx.app_handle, session_id, command).await?;
             return Ok(mcp_text_result("Command sent"));
         }
         "wait_for_command_complete" => {
             let session_id = args.get("sessionId")
-                .and_then(|v| v.as_str())
-                .ok_or("Missing required parameter: sessionId")?
-                .to_string();
-            let timeout_ms = args.get("timeout")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(30000);
-            let deadline = compute_wait_deadline(timeout_ms);
-
-            loop {
-                let notify = session_notifier(completion_waiters, &session_id).await;
-                let notified = notify.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
-                {
-                    let bufs = completion_buffers.lock().await;
-                    if let Some(completions) = bufs.get(&session_id) {
-                        if !completions.is_empty() {
-                            break;
-                        }
-                    }
-                }
-                if std::time::Instant::now() >= deadline {
-                    break;
-                }
-                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-                if tokio::time::timeout(remaining, notified).await.is_err() {
-                    break;
-                }
-            }
-
-            let mut bufs = completion_buffers.lock().await;
-            if let Some(completions) = bufs.get_mut(&session_id) {
-                if !completions.is_empty() {
-                    let completion = completions.remove(0);
-                    let text = serde_json::to_string_pretty(&completion).unwrap_or_default();
-                    return Ok(mcp_text_result(&text));
-                }
+                .and_then(Value::as_str)
+                .ok_or("Missing required parameter: sessionId")?;
+            let timeout_ms = args.get("timeout").and_then(Value::as_u64).unwrap_or(30000);
+            if let Some(data) = shell.completion(session_id, compute_wait_deadline(timeout_ms)).await {
+                return Ok(mcp_text_result(&completion_text(&data)));
             }
             return Ok(mcp_text_result("Timeout: no command completed within the deadline"));
         }
@@ -928,49 +1190,16 @@ pub async fn call_tool(
         }
         "wait_for_idle" => {
             let session_id = args.get("sessionId")
-                .and_then(|v| v.as_str())
-                .ok_or("Missing required parameter: sessionId")?
-                .to_string();
-            let timeout_ms = args.get("timeout")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(30000);
-            let deadline = compute_wait_deadline(timeout_ms);
-
-            // Drain any stale notifications for this session before waiting
-            {
-                let mut notifs = idle_notifications.lock().await;
-                if let Some(entries) = notifs.get_mut(&session_id) {
-                    entries.clear();
-                }
+                .and_then(Value::as_str)
+                .ok_or("Missing required parameter: sessionId")?;
+            let timeout_ms = args.get("timeout").and_then(Value::as_u64).unwrap_or(30000);
+            if let Some(ts) = shell.wait_for_idle(session_id, compute_wait_deadline(timeout_ms)).await {
+                return Ok(mcp_text_result(&json!({
+                    "status": "idle",
+                    "sessionId": session_id,
+                    "timestamp": ts
+                }).to_string()));
             }
-
-            loop {
-                let notify = session_notifier(idle_waiters, &session_id).await;
-                let notified = notify.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
-                {
-                    let mut notifs = idle_notifications.lock().await;
-                    if let Some(entries) = notifs.get_mut(&session_id) {
-                        if !entries.is_empty() {
-                            let ts = entries.remove(0);
-                            return Ok(mcp_text_result(&json!({
-                                "status": "idle",
-                                "sessionId": session_id,
-                                "timestamp": ts
-                            }).to_string()));
-                        }
-                    }
-                }
-                if std::time::Instant::now() >= deadline {
-                    break;
-                }
-                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-                if tokio::time::timeout(remaining, notified).await.is_err() {
-                    break;
-                }
-            }
-
             return Ok(mcp_text_result(&json!({
                 "status": "timeout",
                 "sessionId": session_id,
@@ -986,7 +1215,9 @@ pub async fn call_tool(
     let params = map_params(name, &args);
 
     match api_handlers::dispatch(ctx, method, params).await {
-        Ok(result) if name == "capture_screenshot" => mcp_screenshot_result(&result),
+        Ok(result) if matches!(name, "capture_screenshot" | "vnc_screenshot" | "render_model_sheet") => {
+            mcp_screenshot_result(result)
+        }
         Ok(result) => Ok(mcp_text_result(&serde_json::to_string_pretty(&result).unwrap_or_default())),
         Err(err) if name == "capture_screenshot" => Ok(mcp_capture_failure_result(&err.message)),
         Err(err) => Err(err.message),
@@ -999,28 +1230,29 @@ fn mcp_text_result(text: &str) -> Value {
     })
 }
 
-fn mcp_screenshot_result(result: &Value) -> Result<Value, String> {
-    let data = result
-        .get("data")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| "capture_screenshot response did not include PNG data".to_string())?;
-    let mime_type = result
+fn mcp_screenshot_result(mut metadata: Value) -> Result<Value, String> {
+    // Move the potentially multi-megabyte PNG into its image block without
+    // duplicating it while separating the small text metadata.
+    let data = metadata
+        .as_object_mut()
+        .and_then(|map| map.remove("data"))
+        .filter(Value::is_string)
+        .ok_or_else(|| "Capture response did not include PNG data".to_string())?;
+    let mime_type = metadata
         .get("mimeType")
         .and_then(|v| v.as_str())
         .unwrap_or("image/png");
 
-    let mut metadata = result.clone();
-    if let Value::Object(map) = &mut metadata {
-        map.remove("data");
-    }
     let text = serde_json::to_string_pretty(&metadata).unwrap_or_else(|_| "{}".to_string());
 
-    Ok(json!({
+    let mut result = json!({
         "content": [
             { "type": "text", "text": text },
-            { "type": "image", "mimeType": mime_type, "data": data }
+            { "type": "image", "mimeType": mime_type }
         ]
-    }))
+    });
+    result["content"][1]["data"] = data;
+    Ok(result)
 }
 
 fn mcp_capture_failure_result(message: &str) -> Value {
@@ -1069,6 +1301,186 @@ mod tests {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
     use tokio::sync::Notify;
+
+    #[test]
+    fn model_sheet_is_a_read_only_image_tool() {
+        use crate::api_types::{is_bridge_method, method_catalog, rate_category, RateCategory};
+        use serde_json::{json, Value};
+        let name = "render_model_sheet";
+        let method = super::tool_to_method(name).unwrap();
+        assert_eq!(method, "model.render_sheet");
+        assert!(is_bridge_method(method));
+        assert!(matches!(rate_category(method), RateCategory::Read));
+        assert!(method_catalog().iter().any(|m| m.name == method && m.bridge));
+        let definitions = super::tool_list();
+        let tool = definitions.iter().find(|t| t["name"] == name).unwrap();
+        let options = json!({
+            "path": "model.glb", "clip": 0, "time": 0.25, "shading": "wireframe",
+            "layout": "orthographic", "size": 768, "upAxis": "Y", "skeleton": true, "sourceUnit": "cm"
+        });
+        for key in options.as_object().unwrap().keys() {
+            assert!(tool["inputSchema"]["properties"][key].is_object());
+        }
+        let mut args = options.clone();
+        args["root"] = json!("/");
+        args["target"] = json!("elsewhere");
+        assert_eq!(super::map_params(name, &args), options);
+
+        let result = super::mcp_screenshot_result(json!({
+            "data": "iVBORw==", "mimeType": "image/png", "model": {"budget":{"triangles":12}},
+            "views":["Front", "Back", "Left", "Iso"]
+        })).unwrap();
+        let blocks = &result["content"];
+        assert_eq!(blocks[1], json!({"type":"image","mimeType":"image/png","data":"iVBORw=="}));
+        let meta: Value = serde_json::from_str(blocks[0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(meta["model"]["budget"]["triangles"], 12);
+        assert_eq!(meta["views"][3], "Iso");
+        assert!(meta.get("data").is_none());
+        assert!(super::mcp_screenshot_result(json!({"data": false})).is_err());
+    }
+
+    #[tokio::test]
+    async fn command_results_are_bounded_ordered_and_wait_for_their_own_session() {
+        let inbox = super::ShellInbox::default();
+        let now = Instant::now();
+        for n in 0..55 {
+            inbox.finish("busy", Arc::new(serde_json::json!({"output": n})));
+        }
+        let sample = Arc::new(serde_json::json!({
+            "sessionId":"quiet", "command":"printf", "output":"🌻", "exitCode":0, "timestamp":77
+        }));
+        inbox.finish("quiet", sample.clone());
+        let item = inbox.completion("quiet", now).await.unwrap();
+        assert!(Arc::ptr_eq(&item, &sample));
+        let wire: serde_json::Value = serde_json::from_str(&super::completion_text(&item)).unwrap();
+        assert_eq!(
+            wire,
+            serde_json::json!({
+                "command":"printf", "output":"🌻", "exitCode":0, "durationMs":null
+            })
+        );
+        assert!(inbox.completion("quiet", now).await.is_none());
+        for n in 5..55 {
+            assert_eq!(inbox.completion("busy", now).await.unwrap()["output"], n);
+        }
+        assert!(!inbox.completions.contains("busy"));
+    }
+
+    #[tokio::test]
+    async fn idle_waiters_only_consume_fresh_prompts_and_release_registrations() {
+        let inbox = Arc::new(super::ShellInbox::default());
+        inbox.prompt("s", 1);
+        let count = || inbox.idle.lock().unwrap().get("s").map_or(0, |w| w.len());
+        let waiter = || {
+            let inbox = inbox.clone();
+            tokio::spawn(async move { inbox.wait_for_idle("s", compute_wait_deadline(3000)).await })
+        };
+        let await_count = |n| {
+            tokio::time::timeout(Duration::from_secs(1), async move {
+                while count() != n {
+                    tokio::task::yield_now().await;
+                }
+            })
+        };
+        let first = waiter();
+        await_count(1).await.unwrap();
+        let cancelled = waiter();
+        await_count(2).await.unwrap();
+        let second = waiter();
+        await_count(3).await.unwrap();
+        cancelled.abort();
+        assert!(cancelled.await.unwrap_err().is_cancelled());
+        assert_eq!(count(), 2);
+        inbox.prompt("other", 2);
+        inbox.prompt("s", 3);
+        inbox.prompt("s", 4);
+        assert_eq!(first.await.unwrap(), Some(3));
+        assert_eq!(second.await.unwrap(), Some(4));
+        assert_eq!(inbox.wait_for_idle("s", Instant::now()).await, None);
+        assert!(inbox.idle.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn output_waiters_are_session_local_atomic_and_removed_on_every_exit() {
+        let store = Arc::new(super::OutputBuffers::default());
+        let readers = || {
+            store
+                .shard("id")
+                .lock()
+                .unwrap()
+                .waiters
+                .get("id")
+                .map_or(0, |w| w.1)
+        };
+        let wait_for_readers = |count| {
+            tokio::time::timeout(Duration::from_secs(1), async move {
+                while readers() != count {
+                    tokio::task::yield_now().await;
+                }
+            })
+        };
+        let waiter = || {
+            let store = store.clone();
+            tokio::spawn(async move { store.wait("id", compute_wait_deadline(3000)).await })
+        };
+        let first = waiter();
+        let second = waiter();
+        let cancelled = waiter();
+        wait_for_readers(3).await.unwrap();
+        cancelled.abort();
+        assert!(cancelled.await.unwrap_err().is_cancelled());
+        assert_eq!(readers(), 2);
+
+        store.append("other", Arc::new("isolated".into()));
+        store.append("id", Arc::new("\x1b[34mone\x1b[m".into()));
+        wait_for_readers(1).await.unwrap();
+        store.append("id", Arc::new("two".into()));
+        let mut replies = [first.await.unwrap(), second.await.unwrap()];
+        replies.sort();
+        assert_eq!(replies, ["one", "two"]);
+        assert_eq!(readers(), 0);
+        assert_eq!(store.wait("id", Instant::now()).await, "");
+        assert_eq!(readers(), 0);
+        assert_eq!(store.wait("other", Instant::now()).await, "isolated");
+        assert_eq!(store.read("other", true), "");
+    }
+
+    #[test]
+    fn mcp_history_packs_short_echoes_without_changing_shared_data() {
+        let mut buffer = super::OutputBuffer::default();
+        let echo = Arc::new("x".to_string());
+        for _ in 0..super::MAX_BUFFER_BYTES + 300 {
+            buffer.append(echo.clone());
+        }
+        assert_eq!(echo.as_str(), "x");
+        assert!(buffer.chunks.len() <= super::MAX_BUFFER_BYTES / 4096 + 1);
+        buffer.append(Arc::new("🚀".into()));
+        let text = buffer.into_text(true);
+        let (_, text) = text.split_once('\n').unwrap();
+        assert_eq!(
+            text,
+            format!("{}🚀", "x".repeat(super::MAX_BUFFER_BYTES - 4))
+        );
+    }
+
+    #[test]
+    fn mcp_history_retains_utf8_tail_across_packet_boundaries() {
+        let mut buffer = super::OutputBuffer::default();
+        buffer.append(Arc::new("x".into()));
+        buffer.append(Arc::new(format!(
+            "🚀{}",
+            "a".repeat(super::MAX_BUFFER_BYTES - 2)
+        )));
+        assert_eq!(buffer.first_byte, 4);
+        assert_eq!(buffer.total_bytes, super::MAX_BUFFER_BYTES - 2);
+        buffer.append(Arc::new("xyz".into()));
+        assert_eq!(buffer.total_bytes, super::MAX_BUFFER_BYTES);
+        let data = buffer.into_text(true);
+        let (notice, text) = data.split_once('\n').unwrap();
+        assert!(notice.contains("overflowed"));
+        assert_eq!(text.len(), super::MAX_BUFFER_BYTES);
+        assert!(text.ends_with("aaaaxyz"));
+    }
 
     #[test]
     fn raw_mcp_terminal_tool_preserves_control_key_shorthand() {

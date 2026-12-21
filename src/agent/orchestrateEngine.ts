@@ -1,5 +1,6 @@
 import type { AgentMessage, Plan, PlanTask, AgentSettings, AgentLaunchSettings } from "./agentTypes";
 import { invoke } from "@tauri-apps/api/core";
+import { writeSessionInput } from "../utils/sessionInput";
 import { CODEX_MODELS, codexModel } from "./codexModels";
 
 // ── Plan generation prompt ──
@@ -307,11 +308,7 @@ export async function dispatchTask(
 
   // Wait for the CLI to initialize, then send the prompt
   await sleep(INIT_DELAY_MS);
-  await invoke("write_to_session", {
-    id: sessionId,
-    data: prompt + "\n",
-    source: "system",
-  });
+  await writeSessionInput(sessionId, prompt + "\n", "system");
 
   return { sessionId, resultPath: rfp };
 }

@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { Icon } from "../components/Icon";
+import { runAgentPrompt } from "./agentTransport";
 import { PlanBoard } from "./PlanBoard";
 import { loadPlans, savePlans } from "./agentStorage";
 import {
@@ -408,40 +409,52 @@ export function OrchestratePanel({ settings, projectBasePath, onCreateTaskSessio
   const goalInputRef = useRef(goalInput);
   goalInputRef.current = goalInput;
 
-  // ── Listen for plan generation events ──
-  useEffect(() => {
-    let disposed = false;
-    const cleanups: (() => void)[] = [];
+  useEffect(() => () => {
+    resizeCleanupRef.current?.();
+    const id = runIdRef.current;
+    runIdRef.current = null;
+    if (id) void invoke("stop_agent", { runId: id }).catch(() => {});
+  }, []);
 
-    listen<{ runId: string; data: string }>("agent-output", (event) => {
-      if (!runIdRef.current || event.payload.runId !== runIdRef.current) return;
-      const update = parserRef.current.parseLine(event.payload.data);
-      if (!update) return;
+  // ── Generate plan ──
+  const generatePlan = useCallback(async () => {
+    const goal = goalInput.trim();
+    if (!goal || generating) return;
 
-      // Update messages ref immediately (no React state delay)
-      messagesRef.current = builderRef.current.apply(messagesRef.current, update);
-    })
-      .then((fn) => { if (disposed) fn(); else cleanups.push(fn); })
-      .catch(() => {});
+    const clientRunId = nextOrchRunId();
+    builderRef.current = new StreamingMessageBuilder();
+    parserRef.current = new AgentStreamParser();
+    messagesRef.current = [];
+    runIdRef.current = clientRunId;
+    setGenerateError(null);
+    setGenerating(true);
 
-    listen<{ runId: string; data: string }>("agent-stderr", (event) => {
-      if (!runIdRef.current || event.payload.runId !== runIdRef.current) return;
-      // Log stderr for debugging
-      console.warn("[orchestrate-stderr]", event.payload.data);
-    })
-      .then((fn) => { if (disposed) fn(); else cleanups.push(fn); })
-      .catch(() => {});
+    const fullPrompt = `${PLAN_GENERATION_PROMPT}\n\nUser's goal: ${goal}`;
 
-    listen<{ runId: string; exitCode: number | null }>("agent-done", (event) => {
-      if (!runIdRef.current || event.payload.runId !== runIdRef.current) return;
-      runIdRef.current = null;
+    try {
+      const launchSettings: AgentLaunchSettings = {
+        provider: "claude-code",
+        model: coordinatorModel,
+        effort: coordinatorEffort,
+      };
+
+      await runAgentPrompt({
+        prompt: fullPrompt,
+        sessionId: null,
+        settings: launchSettings,
+        runId: clientRunId,
+      }, record => {
+        if (runIdRef.current !== clientRunId) return;
+        const update = parserRef.current.parseLine(record);
+        if (update) messagesRef.current = builderRef.current.apply(messagesRef.current, update);
+      }, line => {
+        if (runIdRef.current === clientRunId) console.warn("[orchestrate-stderr]", line);
+      });
+      if (runIdRef.current !== clientRunId) return;
 
       // Finalize messages from the ref (always up-to-date)
       const finalMessages = builderRef.current.apply(messagesRef.current, { kind: "finalize" });
       messagesRef.current = finalMessages;
-
-      console.log("[orchestrate] agent-done, messages:", finalMessages.length,
-        "last content:", finalMessages[finalMessages.length - 1]?.content?.slice(0, 200));
 
       const tasks = parsePlanFromOutput(finalMessages);
 
@@ -476,59 +489,11 @@ export function OrchestratePanel({ settings, projectBasePath, onCreateTaskSessio
         );
       }
 
+      runIdRef.current = null;
       setGenerating(false);
-    })
-      .then((fn) => { if (disposed) fn(); else cleanups.push(fn); })
-      .catch(() => {});
-
-    return () => {
-      disposed = true;
-      resizeCleanupRef.current?.();
-      if (runIdRef.current) {
-        const rid = runIdRef.current;
-        runIdRef.current = null;
-        void invoke("stop_agent", { runId: rid }).catch(() => {});
-      }
-      cleanups.forEach((fn) => fn());
-    };
-  }, []); // eslint-disable-line react-hooks/exhaustive-deps
-
-  // ── Generate plan ──
-  const generatePlan = useCallback(async () => {
-    const goal = goalInput.trim();
-    if (!goal || generating) return;
-
-    const clientRunId = nextOrchRunId();
-    builderRef.current = new StreamingMessageBuilder();
-    parserRef.current = new AgentStreamParser();
-    messagesRef.current = [];
-    runIdRef.current = clientRunId;
-    setGenerateError(null);
-    setGenerating(true);
-
-    const fullPrompt = `${PLAN_GENERATION_PROMPT}\n\nUser's goal: ${goal}`;
-
-    try {
-      const launchSettings: AgentLaunchSettings = {
-        provider: "claude-code",
-        model: coordinatorModel,
-        effort: coordinatorEffort,
-      };
-
-      const returnedRunId: string = await invoke("start_agent_prompt", {
-        prompt: fullPrompt,
-        sessionId: null,
-        settings: launchSettings,
-        runId: clientRunId,
-      });
-
-      if (runIdRef.current === clientRunId && returnedRunId !== clientRunId) {
-        runIdRef.current = returnedRunId;
-      }
     } catch (err) {
-      if (runIdRef.current === clientRunId) {
-        runIdRef.current = null;
-      }
+      if (runIdRef.current !== clientRunId) return;
+      runIdRef.current = null;
       setGenerating(false);
       console.error("Failed to start plan generation:", err);
       setGenerateError(String(err));

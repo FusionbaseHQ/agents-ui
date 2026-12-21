@@ -1,6 +1,10 @@
 import { temporaryPath, type TemporaryTerminal } from "./utils/temporaryTerminals";
 import React, { useState, useRef, useEffect, useLayoutEffect, useMemo, useCallback } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import { Icon } from "./components/Icon";
+import {
+  GROUP_LABEL, layoutResults, searchHistories, visibleResults, type HistoryMatches, type PaletteCache,
+} from "./utils/paletteResults";
 
 type Prompt = {
   id: string;
@@ -28,6 +32,7 @@ type RecordingIndexEntry = {
 };
 
 type Session = {
+  sessionKind?: string;
   temporary?: TemporaryTerminal;
   sshReportedCwd?: string | null;
   id: string;
@@ -189,13 +194,26 @@ export function CommandPalette({
   extraActions,
 }: CommandPaletteProps) {
   const [query, setQuery] = useState("");
-  const [selectedIndex, setSelectedIndex] = useState(0);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [scrollTop, setScrollTop] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
-  // Cache translated terminal scrollback per session for the lifetime of an
-  // open palette so typing/filtering or background App re-renders don't re-scan
-  // every terminal buffer synchronously on every keystroke.
-  const terminalTextCacheRef = useRef<Map<string, { text: string; lower: string }>>(new Map());
+  const terminalTextCacheRef = useRef<PaletteCache>(new Map());
+  const [history, setHistory] = useState<{ query: string; results: HistoryMatches; complete: boolean }>();
+  const nativeSearch = "__TAURI_INTERNALS__" in window && /Macintosh|Mac OS X/.test(navigator.userAgent);
+  const searchIds = isOpen ? JSON.stringify(sessions.filter(s => s.sessionKind !== "vnc").map(s => s.id)) : "";
+  const searchQuery = query.trim();
+  useEffect(() => {
+    if (!searchIds || searchQuery.length < 2) { setHistory(undefined); return; }
+    let current = true;
+    const timer = window.setTimeout(() => {
+      void searchHistories(JSON.parse(searchIds), searchQuery,
+        nativeSearch ? (ids, query) => invoke<HistoryMatches>("search_terminal_history", { ids, query }) : undefined,
+        getTerminalText, terminalTextCacheRef.current, () => current,
+        (results, complete) => setHistory({ query: searchQuery, results, complete }));
+    }, nativeSearch ? 50 : 0);
+    return () => { current = false; clearTimeout(timer); };
+  }, [searchIds, searchQuery, nativeSearch, getTerminalText]);
 
   // Build unified command items
   const allItems = useMemo<CommandItem[]>(() => {
@@ -212,7 +230,7 @@ export function CommandPalette({
         id: `prompt-${p.id}`,
         type: "prompt",
         title: p.title,
-        subtitle: p.content.split("\n")[0].slice(0, 60),
+        subtitle: p.content.slice(0, 60).split("\n")[0],
         icon: "star",
         shortcut: `${i + 1}`,
         pinned: true,
@@ -229,7 +247,7 @@ export function CommandPalette({
           id: `prompt-${p.id}`,
           type: "prompt",
           title: p.title,
-          subtitle: p.content.split("\n")[0].slice(0, 60),
+          subtitle: p.content.slice(0, 60).split("\n")[0],
           data: p,
         });
       });
@@ -368,7 +386,7 @@ export function CommandPalette({
     if (!query.trim()) return allItems;
 
     const q = query.trim();
-    const qLower = q.toLowerCase();
+    const matches = history?.query === q ? history.results : undefined;
 
     return allItems
       .map(item => {
@@ -377,40 +395,15 @@ export function CommandPalette({
         const subtitleResult = item.subtitle ? fuzzyMatch(item.subtitle, q) : { match: false, score: 0 };
         let best = titleResult.score >= subtitleResult.score ? titleResult : subtitleResult;
 
-        // For session items, also search terminal content (cached per palette open)
-        let terminalSnippet: string | undefined;
-        if (isOpen && item.type === "session" && getTerminalText && q.length >= 2) {
-          const session = item.data as Session;
-          let cached = terminalTextCacheRef.current.get(session.id);
-          if (!cached) {
-            const raw = getTerminalText(session.id) || "";
-            cached = { text: raw, lower: raw.toLowerCase() };
-            terminalTextCacheRef.current.set(session.id, cached);
-          }
-          if (cached.text) {
-            const idx = cached.lower.lastIndexOf(qLower);
-            if (idx >= 0) {
-              // Extract a context snippet around the match
-              const start = Math.max(0, idx - 30);
-              const end = Math.min(cached.text.length, idx + q.length + 30);
-              let snippet = cached.text.slice(start, end).replace(/\s+/g, " ").trim();
-              if (start > 0) snippet = "…" + snippet;
-              if (end < cached.text.length) snippet = snippet + "…";
-              terminalSnippet = snippet;
-              // Terminal content match: score 55 (below "contains" 70, above fuzzy 30-50)
-              if (!best.match || best.score < 55) {
-                best = { match: true, score: 55 };
-              }
-            }
-          }
-        }
+        const terminalSnippet = item.type === "session" ? matches?.[(item.data as Session).id] ?? undefined : undefined;
+        if (terminalSnippet && best.score < 55) best = { match: true, score: 55 };
 
         return { item: { ...item, terminalMatch: terminalSnippet }, ...best };
       })
       .filter(r => r.match)
       .sort((a, b) => b.score - a.score)
       .map(r => r.item);
-  }, [allItems, query, getTerminalText, isOpen]);
+  }, [allItems, query, history]);
 
   // Group items by type
   const groupedItems = useMemo(() => {
@@ -433,39 +426,33 @@ export function CommandPalette({
     return groups;
   }, [filteredItems]);
 
-  const displayedItems = useMemo(() => groupedItems.flatMap((g) => g.items), [groupedItems]);
+  const { rows, sections } = useMemo(() => layoutResults(groupedItems), [groupedItems]);
+  // New terminal matches can be inserted above a highlighted action.
+  // Never redirect Enter to a different item just because its index moved.
+  const selected = (selectedId && rows.find(row => row.item.id === selectedId)) || rows[0];
 
-  // Reset selection when query changes; clamp without jumping to 0 when
-  // background updates change item list length.
-  useEffect(() => {
-    setSelectedIndex(0);
-  }, [query]);
-
-  useEffect(() => {
-    setSelectedIndex((prev) => {
-      if (displayedItems.length === 0) return 0;
-      return prev >= displayedItems.length ? displayedItems.length - 1 : prev;
-    });
-  }, [displayedItems.length]);
-
-  // Focus input on open and refresh per-open terminal text cache
   useLayoutEffect(() => {
     terminalTextCacheRef.current.clear();
     if (isOpen) {
       setQuery("");
-      setSelectedIndex(0);
+      setSelectedId(null);
       inputRef.current?.focus();
     }
   }, [isOpen]);
 
-  // Scroll selected item into view
-  useEffect(() => {
-    if (!listRef.current) return;
-    const selected = listRef.current.querySelector("[data-selected='true']");
-    if (selected) {
-      selected.scrollIntoView({ block: "nearest" });
+  const selectedTop = selected?.top;
+  const selectedHeight = selected?.height;
+  useLayoutEffect(() => {
+    const list = listRef.current;
+    if (!list || selectedTop === undefined || !selectedHeight) return;
+    const top = selectedTop + 6; // list padding
+    if (selectedTop === GROUP_LABEL) list.scrollTop = 0;
+    else if (top < list.scrollTop) list.scrollTop = top;
+    else if (top + selectedHeight > list.scrollTop + list.clientHeight) {
+      list.scrollTop = top + selectedHeight - list.clientHeight;
     }
-  }, [selectedIndex]);
+    setScrollTop(list.scrollTop);
+  }, [selectedTop, selectedHeight, query]);
 
   const executeItem = useCallback((item: CommandItem) => {
     onClose();
@@ -540,17 +527,15 @@ export function CommandPalette({
     switch (e.key) {
       case "ArrowDown":
         e.preventDefault();
-        setSelectedIndex(i => Math.min(i + 1, displayedItems.length - 1));
+        if (selected) setSelectedId(rows[Math.min(selected.index + 1, rows.length - 1)].item.id);
         break;
       case "ArrowUp":
         e.preventDefault();
-        setSelectedIndex(i => Math.max(i - 1, 0));
+        if (selected) setSelectedId(rows[Math.max(selected.index - 1, 0)].item.id);
         break;
       case "Enter":
         e.preventDefault();
-        if (displayedItems[selectedIndex]) {
-          executeItem(displayedItems[selectedIndex]);
-        }
+        if (selected) executeItem(selected.item);
         break;
       case "Escape":
         e.preventDefault();
@@ -572,7 +557,7 @@ export function CommandPalette({
         }
         break;
     }
-  }, [displayedItems, selectedIndex, executeItem, onClose, prompts, onSendPrompt]);
+  }, [rows, selected, executeItem, onClose, prompts, onSendPrompt]);
 
   if (!isOpen) return null;
 
@@ -593,7 +578,7 @@ export function CommandPalette({
     }
   };
 
-  let flatIndex = 0;
+  const searching = searchQuery.length >= 2 && (history?.query !== searchQuery || !history.complete);
 
   return (
     <div className="commandPaletteBackdrop" onClick={onClose}>
@@ -605,35 +590,40 @@ export function CommandPalette({
             className="commandPaletteInput"
             type="text"
             value={query}
-            onChange={e => setQuery(e.target.value)}
+            onChange={e => { setSelectedId(null); setQuery(e.target.value); }}
             onKeyDown={handleKeyDown}
             placeholder="Search projects, sessions, terminal content..."
             role="combobox"
             aria-expanded="true"
             aria-controls="commandPaletteList"
+            aria-activedescendant={selected && "palette-option-" + selected.index}
             aria-autocomplete="list"
           />
         </div>
-        <div className="commandPaletteList" id="commandPaletteList" role="listbox" ref={listRef}>
-          {groupedItems.length === 0 && (
-            <div className="commandPaletteEmpty">No results found</div>
+        <div className="commandPaletteList" id="commandPaletteList" role="listbox" ref={listRef}
+          aria-busy={searching} onScroll={e => setScrollTop(e.currentTarget.scrollTop)}>
+          {!rows.length && (
+            <div className="commandPaletteEmpty">{searching ? "Searching terminal history…" : "No results found"}</div>
           )}
-          {groupedItems.map(group => (
-            <div key={group.label} className="commandPaletteGroup">
-              <div className="commandPaletteGroupLabel">{group.label}</div>
-              {group.items.map(item => {
-                const isSelected = flatIndex === selectedIndex;
-                const currentIndex = flatIndex;
-                flatIndex++;
+          {sections.map(group => (
+            <div key={group.label} className="commandPaletteGroup" style={{ height: group.height }}
+              role="group" aria-label={group.label}>
+              <div className="commandPaletteGroupLabel" style={{ height: GROUP_LABEL }}>{group.label}</div>
+              {visibleResults(group.items, scrollTop, selected).map(({ item, top, height, index }) => {
+                const isSelected = index === selected?.index;
                 return (
                   <div
+                    id={"palette-option-" + index}
+                    aria-setsize={rows.length}
+                    aria-posinset={index + 1}
+                    style={{ top: top - group.start, height }}
                     key={item.id}
                     role="option"
                     aria-selected={isSelected}
                     className={`commandPaletteItem ${isSelected ? "commandPaletteItemSelected" : ""}`}
                     data-selected={isSelected}
                     onClick={() => executeItem(item)}
-                    onMouseEnter={() => setSelectedIndex(currentIndex)}
+                    onMouseMove={() => { if (!isSelected) setSelectedId(item.id); }}
                   >
                     <span className={`commandPaletteItemIcon ${item.icon === "star" ? "iconPinned" : ""} ${item.icon === "recording" ? "iconRecording" : ""} ${item.icon === "active" ? "iconActive" : ""}`}>
                       {item.iconSrc ? (

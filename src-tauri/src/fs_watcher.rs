@@ -31,8 +31,12 @@ struct WatcherSession {
     _tx: mpsc::SyncSender<PathBuf>,
 }
 
+// Looking up a watcher cannot wait behind filesystem calls, a slow
+// canonicalization on a mount, or destruction of an unrelated watcher.
+type Watchers = Arc<Mutex<HashMap<String, Arc<Mutex<WatcherSession>>>>>;
+
 pub struct FsWatcherState {
-    inner: Arc<Mutex<HashMap<String, WatcherSession>>>,
+    inner: Watchers,
 }
 
 impl Default for FsWatcherState {
@@ -83,7 +87,7 @@ fn affected_directories_for_event_path(path: &std::path::Path, root: &std::path:
 
 fn start_fs_watcher_sync(
     app: AppHandle,
-    inner: Arc<Mutex<HashMap<String, WatcherSession>>>,
+    inner: Watchers,
     watcher_id: String,
     root: String,
 ) -> Result<(), String> {
@@ -248,10 +252,11 @@ fn start_fs_watcher_sync(
         session.watched_paths.insert(root_path);
     }
 
-    let mut map = inner
+    let old = inner
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    map.insert(watcher_id, session);
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(watcher_id, Arc::new(Mutex::new(session)));
+    drop(old);
 
     Ok(())
 }
@@ -264,10 +269,13 @@ pub async fn watch_directory(
 ) -> Result<(), String> {
     let inner = state.inner.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let mut map = inner
+        let session = inner
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(session) = map.get_mut(&watcher_id) {
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&watcher_id)
+            .cloned();
+        if let Some(session) = session {
+            let mut session = session.lock().unwrap_or_else(|e| e.into_inner());
             if session.watched_paths.len() >= MAX_FS_WATCH_DIRS {
                 return Ok(());
             }
@@ -298,10 +306,13 @@ pub async fn unwatch_directory(
 ) -> Result<(), String> {
     let inner = state.inner.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let mut map = inner
+        let session = inner
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(session) = map.get_mut(&watcher_id) {
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&watcher_id)
+            .cloned();
+        if let Some(session) = session {
+            let mut session = session.lock().unwrap_or_else(|e| e.into_inner());
             let dir_path = PathBuf::from(&path);
             let _ = session.watcher.unwatch(&dir_path);
             session.watched_paths.remove(&dir_path);
@@ -319,11 +330,11 @@ pub async fn stop_fs_watcher(
 ) -> Result<(), String> {
     let inner = state.inner.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let mut map = inner
+        let removed = inner
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        // Dropping the session stops the watcher and disconnects the channel
-        map.remove(&watcher_id);
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&watcher_id);
+        drop(removed);
         Ok(())
     })
     .await
@@ -336,7 +347,9 @@ pub fn shutdown_all_watchers(state: &FsWatcherState) {
         .inner
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    map.clear();
+    let watchers = std::mem::take(&mut *map);
+    drop(map);
+    drop(watchers);
 }
 
 #[cfg(test)]

@@ -5,8 +5,9 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc,
 };
-use tauri::Emitter;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tauri::{Emitter, Manager};
+mod stream;
+use stream::{Message, Record};
 use tokio::process::Command;
 use std::sync::Mutex;
 
@@ -39,7 +40,9 @@ fn default_user_shell() -> String {
         }
     }
     #[cfg(target_os = "macos")]
-    { return "/bin/zsh".to_string(); }
+    {
+        "/bin/zsh".to_string()
+    }
     #[cfg(not(target_os = "macos"))]
     {
         if std::path::Path::new("/bin/bash").is_file() {
@@ -73,7 +76,10 @@ fn path_to_utf8<'a>(path: &'a std::path::Path, context: &str) -> Result<&'a str,
 
 enum AgentRun {
     Preparing,
-    Running(tokio::process::Child),
+    Running {
+        child: tokio::process::Child,
+        waiter: Option<std::task::Waker>,
+    },
     Cancelled,
 }
 
@@ -102,8 +108,15 @@ impl AgentState {
     fn cancel(&self, id: &str) -> Option<tokio::process::Child> {
         let mut runs = self.runs.lock().unwrap_or_else(|e| e.into_inner());
         let run = runs.get_mut(id)?;
-        match std::mem::replace(run, AgentRun::Cancelled) {
-            AgentRun::Running(child) => Some(child),
+        let previous = std::mem::replace(run, AgentRun::Cancelled);
+        drop(runs);
+        match previous {
+            AgentRun::Running { child, waiter } => {
+                if let Some(waiter) = waiter {
+                    waiter.wake();
+                }
+                Some(child)
+            }
             _ => None,
         }
     }
@@ -122,8 +135,33 @@ impl RunReservation {
         let mut child = command.spawn().map_err(|e| format!("Failed to spawn agent: {e}"))?;
         let stdout = child.stdout.take().ok_or("no stdout")?;
         let stderr = child.stderr.take().ok_or("no stderr")?;
-        *run = AgentRun::Running(child);
+        *run = AgentRun::Running { child, waiter: None };
         Ok((stdout, stderr))
+    }
+
+    async fn wait(&self) -> Option<i32> {
+        use std::future::{poll_fn, Future};
+        use std::task::Poll;
+        // Child::wait is cancel safe. Poll it under the same short lock
+        // as Stop so shutdown can still claim the actual child handle,
+        // without ever holding a lock across await or caching a stale PID.
+        poll_fn(|cx| {
+            let mut runs = self.state.runs.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(AgentRun::Running { child, waiter }) = runs.get_mut(&self.id) else {
+                return Poll::Ready(None);
+            };
+            let status = std::pin::pin!(child.wait()).poll(cx);
+            match status {
+                Poll::Pending => {
+                    *waiter = Some(cx.waker().clone());
+                    Poll::Pending
+                }
+                Poll::Ready(status) => {
+                    *waiter = None;
+                    Poll::Ready(status.ok().and_then(|s| s.code()))
+                }
+            }
+        }).await
     }
 }
 
@@ -148,28 +186,46 @@ fn kill_process_group(_pid: u32) {}
 
 /// Synchronously terminate all running agent process groups on app exit.
 pub fn shutdown_all(state: &AgentState) {
-    let mut runs = state.runs.lock().unwrap_or_else(|e| e.into_inner());
-    for (_, run) in runs.drain() {
-        if let AgentRun::Running(child) = run {
+    let runs: Vec<_> = state.runs.lock().unwrap_or_else(|e| e.into_inner())
+        .values_mut()
+        .map(|run| std::mem::replace(run, AgentRun::Cancelled))
+        .collect();
+    for run in runs {
+        if let AgentRun::Running { child, waiter } = run {
             if let Some(pid) = child.id() {
                 kill_process_group(pid);
+            }
+            if let Some(waiter) = waiter {
+                waiter.wake();
             }
         }
     }
 }
 
 async fn drain_agent_output(
-    mut stdout: tokio::task::JoinHandle<()>,
-    mut stderr: tokio::task::JoinHandle<()>,
-) {
-    // A descendant can inherit the pipes. Bound the wait and ensure both
-    // readers have actually stopped before publishing completion.
-    for reader in [&mut stdout, &mut stderr] {
-        if tokio::time::timeout(std::time::Duration::from_secs(1), &mut *reader).await.is_err() {
-            reader.abort();
-            let _ = reader.await;
+    stdout: tokio::task::JoinHandle<()>,
+    stderr: tokio::task::JoinHandle<()>,
+) -> Result<(), tokio::task::JoinError> {
+    async fn finish(mut reader: tokio::task::JoinHandle<()>) -> Result<(), tokio::task::JoinError> {
+        match tokio::time::timeout(std::time::Duration::from_secs(1), &mut reader).await {
+            Ok(result) => result,
+            Err(_) => {
+                // A descendant can inherit the pipe after the agent exits.
+                // Await cancellation so Pipe::drop flushes its last line
+                // before Done. A reader failure must still reach the UI.
+                reader.abort();
+                match reader.await {
+                    Err(e) if e.is_cancelled() => Ok(()),
+                    result => result,
+                }
+            }
         }
     }
+
+    // Both pipes have the same grace period. Always join both, even if
+    // one failed, so no task can publish output after completion.
+    let (out, err) = tokio::join!(finish(stdout), finish(stderr));
+    out.and(err)
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -461,8 +517,7 @@ fn write_private_mcp_config_with_publish(
         |directory| {
             #[cfg(target_family = "unix")]
             {
-                return std::fs::File::open(directory)
-                    .and_then(|handle| handle.sync_all());
+                std::fs::File::open(directory).and_then(|handle| handle.sync_all())
             }
             #[cfg(not(target_family = "unix"))]
             {
@@ -740,16 +795,77 @@ fn ensure_codex_mcp_registered(mcp_port: u16) -> Result<(), String> {
     Ok(())
 }
 
-/// Spawn a headless agent process and stream NDJSON output via Tauri events.
+// A channel belongs to exactly one prompt, including its completion.
+// Keep the original line events for callers that didn't supply a channel.
+#[derive(Clone)]
+struct AgentDelivery {
+    app: tauri::AppHandle,
+    id: Arc<str>,
+    channel: Option<tauri::ipc::Channel<Message>>,
+}
+
+impl AgentDelivery {
+    fn send(&self, message: Message) {
+        if let Some(channel) = &self.channel {
+            let _ = channel.send(message);
+            return;
+        }
+        let line = |event, data: String| {
+            let _ = self
+                .app
+                .emit(event, serde_json::json!({ "runId": self.id, "data": data }));
+        };
+        match message {
+            Message::Output { records } => {
+                for record in records {
+                    if let Record::Raw(raw) = record {
+                        line("agent-output", raw);
+                    }
+                }
+            }
+            Message::Stderr { lines } => {
+                for data in lines {
+                    line("agent-stderr", data);
+                }
+            }
+            Message::Error { message } => line("agent-stderr", message),
+            Message::Done { exit_code } => {
+                let _ = self.app.emit(
+                    "agent-done",
+                    serde_json::json!({ "runId": self.id, "exitCode": exit_code }),
+                );
+            }
+        }
+    }
+
+    fn forward(
+        &self,
+        source: impl tokio::io::AsyncRead + Unpin + Send + 'static,
+        stderr: bool,
+    ) -> tokio::task::JoinHandle<()> {
+        let target = self.clone();
+        tokio::spawn(stream::forward(
+            source,
+            stderr,
+            self.channel.is_some(),
+            move |message| target.send(message),
+        ))
+    }
+}
+
+/// Spawn a headless agent and stream NDJSON over its ordered channel.
 #[tauri::command]
 pub async fn start_agent_prompt(
-    app: tauri::AppHandle,
+    webview: tauri::Webview,
     state: tauri::State<'_, AgentState>,
     prompt: String,
     session_id: Option<String>,
     settings: Option<AgentLaunchSettings>,
+    channel: Option<tauri::ipc::JavaScriptChannelId>,
     run_id: Option<String>,
 ) -> Result<String, String> {
+    let app = webview.app_handle().clone();
+    let channel = channel.map(|id| id.channel_on(webview));
     let settings = settings.unwrap_or_default();
     let run_id = run_id
         .map(|s| s.trim().to_string())
@@ -805,54 +921,16 @@ pub async fn start_agent_prompt(
 
     let (stdout, stderr) = run.spawn(&mut command)?;
 
-    // Spawn stdout reader
-    let app_out = app.clone();
-    let rid_out = run_id.clone();
-    let stdout_reader = tokio::spawn(async move {
-        let mut lines = BufReader::new(stdout).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            let line = line.trim().to_string();
-            if !line.is_empty() {
-                let _ = app_out.emit(
-                    "agent-output",
-                    serde_json::json!({ "runId": rid_out, "data": line }),
-                );
-            }
-        }
-    });
-
-    // Spawn stderr reader
-    let app_err = app.clone();
-    let rid_err = run_id.clone();
-    let stderr_reader = tokio::spawn(async move {
-        let mut lines = BufReader::new(stderr).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
-            let line = line.trim().to_string();
-            if !line.is_empty() {
-                let _ = app_err.emit(
-                    "agent-stderr",
-                    serde_json::json!({ "runId": rid_err, "data": line }),
-                );
-            }
-        }
-    });
+    let delivery = AgentDelivery { app, id: run_id.as_str().into(), channel };
+    let stdout_reader = delivery.forward(stdout, false);
+    let stderr_reader = delivery.forward(stderr, true);
 
     tokio::spawn(async move {
-        let exit_code = loop {
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            let mut runs = run.state.runs.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(AgentRun::Running(child)) = runs.get_mut(&run.id) else { break None };
-            match child.try_wait() {
-                Ok(Some(status)) => break status.code(),
-                Ok(None) => continue,
-                Err(_) => break None,
-            }
-        };
-        drain_agent_output(stdout_reader, stderr_reader).await;
-        let _ = app.emit(
-            "agent-done",
-            serde_json::json!({ "runId": run.id, "exitCode": exit_code }),
-        );
+        let exit_code = run.wait().await;
+        if drain_agent_output(stdout_reader, stderr_reader).await.is_err() {
+            delivery.send(Message::Error { message: "Agent output reader failed".into() });
+        }
+        delivery.send(Message::Done { exit_code });
     });
 
     Ok(run_id)
@@ -1168,6 +1246,7 @@ fn parse_cli_output(output: std::process::Output) -> RegistrationStatus {
 
 /// Drain a child pipe up to `max_bytes` while continuing to consume any excess
 /// so the child process can never block on a full OS pipe buffer.
+#[cfg(not(unix))]
 fn drain_pipe_bounded<R: std::io::Read>(mut reader: R, max_bytes: usize) -> Vec<u8> {
     let mut captured = Vec::new();
     let mut buf = [0u8; 4096];
@@ -1195,11 +1274,16 @@ fn run_with_timeout(
     cmd: &str,
     timeout: std::time::Duration,
 ) -> Result<std::process::Output, String> {
-    const MAX_CAPTURE_BYTES: usize = 64 * 1024;
     let mut command = std::process::Command::new(shell);
+    command.arg("-lc").arg(cmd);
+    run_registration_command(command, timeout)
+}
+
+fn run_registration_command(
+    mut command: std::process::Command,
+    timeout: std::time::Duration,
+) -> Result<std::process::Output, String> {
     command
-        .arg("-lc")
-        .arg(cmd)
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     #[cfg(unix)]
@@ -1207,7 +1291,7 @@ fn run_with_timeout(
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
-    let mut child = command.spawn().map_err(|e| {
+    let child = command.spawn().map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             "not installed".to_string()
         } else {
@@ -1215,16 +1299,51 @@ fn run_with_timeout(
         }
     })?;
 
+    collect_registration_output(child, timeout)
+}
+
+const REGISTRATION_CAPTURE_BYTES: usize = 64 * 1024;
+
+#[cfg(unix)]
+fn collect_registration_output(
+    mut child: std::process::Child,
+    timeout: std::time::Duration,
+) -> Result<std::process::Output, String> {
+    // Keep the diagnostic prefixes even when the CLI prints a longer log.
+    // The helper continues to drain both streams up to EOF or the deadline.
+    let result = crate::child_pipes::capture(
+        &mut child,
+        "agent registration",
+        timeout,
+        REGISTRATION_CAPTURE_BYTES,
+        REGISTRATION_CAPTURE_BYTES,
+        || "timed out".to_string(),
+    );
+    // An inherited pipe can stay open after the leader was reaped. Only
+    // signal a process group while this child still owns its process ID.
+    if result.is_err() && matches!(child.try_wait(), Ok(None)) {
+        kill_process_group(child.id());
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    result.map(|(output, _)| output)
+}
+
+#[cfg(not(unix))]
+fn collect_registration_output(
+    mut child: std::process::Child,
+    timeout: std::time::Duration,
+) -> Result<std::process::Output, String> {
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
     let stdout_handle = std::thread::spawn(move || {
         stdout_pipe
-            .map(|p| drain_pipe_bounded(p, MAX_CAPTURE_BYTES))
+            .map(|p| drain_pipe_bounded(p, REGISTRATION_CAPTURE_BYTES))
             .unwrap_or_default()
     });
     let stderr_handle = std::thread::spawn(move || {
         stderr_pipe
-            .map(|p| drain_pipe_bounded(p, MAX_CAPTURE_BYTES))
+            .map(|p| drain_pipe_bounded(p, REGISTRATION_CAPTURE_BYTES))
             .unwrap_or_default()
     });
 
@@ -1414,16 +1533,10 @@ fn build_agy_task_cmd(
 /// This bridges the MCP output buffer to the frontend for orchestration context passing.
 #[tauri::command]
 pub async fn read_agent_session_output(
-    buffers: tauri::State<'_, crate::mcp_tools::OutputBuffers>,
+    events: tauri::State<'_, crate::api_bridge::ApiEventBus>,
     session_id: String,
 ) -> Result<String, String> {
-    let mut bufs = buffers.lock().await;
-    let text = if let Some(buf) = bufs.get_mut(&session_id) {
-        buf.read_and_clear(false)
-    } else {
-        String::new()
-    };
-    Ok(text)
+    Ok(events.output().read(&session_id, false))
 }
 
 const MAX_ORCHESTRATE_FILE_BYTES: u64 = 4 * 1024 * 1024;
@@ -1512,6 +1625,31 @@ pub async fn register_mcp_with_agents(port: Option<u16>) -> Result<McpRegistrati
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn registration_keeps_both_diagnostic_prefixes_and_times_out_cleanly() {
+        use std::{process::Command, time::Duration};
+        let run = |script: &str, timeout| {
+            let mut command = Command::new("/bin/sh");
+            command.env_clear().args(["-c", script]);
+            super::run_registration_command(command, timeout)
+        };
+        let output = run(
+            "printf 'out%131072s' x; printf 'err%131072s' x >&2; exit 9",
+            Duration::from_secs(3),
+        )
+        .unwrap();
+        assert_eq!(output.status.code(), Some(9));
+        assert!(output.stdout.starts_with(b"out"));
+        assert!(output.stderr.starts_with(b"err"));
+        assert_eq!(output.stdout.len(), 65536);
+        assert_eq!(output.stderr.len(), 65536);
+        assert_eq!(
+            run("exec /bin/sleep 10", Duration::from_millis(100)).unwrap_err(),
+            "timed out"
+        );
+    }
+
     #[test]
     fn cancelled_preparation_cannot_spawn_or_replace_another_run() {
         let state = super::AgentState::default();
@@ -1544,10 +1682,79 @@ mod tests {
         let stderr = tokio::spawn(async move {
             err.read_to_end(&mut Vec::new()).await.unwrap();
         });
-        super::drain_agent_output(stdout, stderr).await;
+        super::drain_agent_output(stdout, stderr).await.unwrap();
         assert_eq!(receiver.await.unwrap(), "final answer");
-        let mut child = state.cancel("fast").unwrap();
-        assert!(child.wait().await.unwrap().success());
+        assert_eq!(run.wait().await, Some(0));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn process_exit_and_stop_wake_the_agent_without_polling_or_losing_ownership() {
+        use std::time::Duration;
+        let state = super::AgentState::default();
+        for action in ["complete", "stop", "shutdown"] {
+            let run = state.reserve("run").unwrap();
+            let mut command = super::Command::new("/bin/sleep");
+            command.arg(if action == "complete" { "0.03" } else { "3" })
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .process_group(0)
+                .kill_on_drop(true);
+            let _pipes = run.spawn(&mut command).unwrap();
+            let waiter = tokio::spawn(async move { run.wait().await });
+            tokio::task::yield_now().await;
+            match action {
+                "stop" => {
+                    let mut child = state.cancel("run").unwrap();
+                    assert!(state.reserve("run").is_err());
+                    child.kill().await.unwrap();
+                }
+                "shutdown" => super::shutdown_all(&state),
+                _ => {}
+            }
+            let status = tokio::time::timeout(Duration::from_secs(2), waiter).await.unwrap().unwrap();
+            assert_eq!(status, (action == "complete").then_some(0));
+            assert!(state.runs.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn completion_follows_unterminated_lines_even_with_both_pipes_inherited() {
+        use super::stream::{forward, Message, Record};
+        use tokio::io::AsyncWriteExt;
+        // The writers stay open just as they would in a surviving descendant.
+        let (mut out, stdout) = tokio::io::duplex(64);
+        let (mut err, stderr) = tokio::io::duplex(64);
+        out.write_all("final 🚀".as_bytes()).await.unwrap();
+        err.write_all(b"diagnostic").await.unwrap();
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel();
+        let other = sender.clone();
+        let stdout = tokio::spawn(forward(stdout, false, true, move |m| {
+            sender.send(m).unwrap()
+        }));
+        let stderr = tokio::spawn(forward(stderr, true, true, move |m| other.send(m).unwrap()));
+        super::drain_agent_output(stdout, stderr).await.unwrap();
+        let output = [receiver.try_recv().unwrap(), receiver.try_recv().unwrap()];
+        assert!(output.contains(&Message::Output {
+            records: vec![Record::Raw("final 🚀".into())]
+        }));
+        assert!(output.contains(&Message::Stderr {
+            lines: vec!["diagnostic".into()]
+        }));
+        assert!(receiver.is_closed());
+    }
+
+    #[tokio::test]
+    async fn completion_follows_surviving_reader_when_another_reader_fails() {
+        let stdout = tokio::spawn(std::future::pending());
+        stdout.abort();
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let stderr = tokio::spawn(async move {
+            tokio::task::yield_now().await;
+            sender.send("still delivered").unwrap();
+        });
+        assert!(super::drain_agent_output(stdout, stderr).await.is_err());
+        assert_eq!(receiver.await.unwrap(), "still delivered");
     }
 
     #[tokio::test]
@@ -1558,8 +1765,10 @@ mod tests {
             tokio::task::yield_now().await;
             sender.send("last line").await.unwrap();
         });
-        let stderr = tokio::spawn(async move { other.send("diagnostic").await.unwrap(); });
-        super::drain_agent_output(stdout, stderr).await;
+        let stderr = tokio::spawn(async move {
+            other.send("diagnostic").await.unwrap();
+        });
+        super::drain_agent_output(stdout, stderr).await.unwrap();
         let mut output = [receiver.try_recv().unwrap(), receiver.try_recv().unwrap()];
         output.sort();
         assert_eq!(output, ["diagnostic", "last line"]);

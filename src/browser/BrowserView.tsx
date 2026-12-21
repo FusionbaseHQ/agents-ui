@@ -2,6 +2,7 @@ import React from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { Icon } from "../components/Icon";
+import { observeWorkspaceLayers, visibleWorkspaceRect } from "../utils/workspaceGeometry";
 import {
   enqueueBrowserNativeOperation,
   isBrowserNativeViewClosing,
@@ -216,14 +217,17 @@ export default function BrowserView({
         scheduleSync(100);
         return;
       }
-      const r = el.getBoundingClientRect();
-      const hasUsableBounds = r.width > 0 && r.height > 0;
-      const viewRect = hasUsableBounds ? viewRef.current?.getBoundingClientRect() ?? null : null;
-      const yOffset = viewRect ? Math.max(0, Math.round(r.top - viewRect.top)) : 0;
+      // The viewport rect already starts below the address bar. Native
+      // siblings must also respect the scrollable workspace's visible area.
+      const bounds = visibleWorkspaceRect(el.getBoundingClientRect(), el.closest(".workspaceRow"));
+      const { x, y, width, height } = bounds;
+      const hasUsableBounds = width >= 1 && height >= 1;
       const key = hasUsableBounds
-        ? `${Math.round(r.left)},${Math.round(r.top)},${Math.round(r.width)},${Math.round(r.height)},${yOffset},${window.devicePixelRatio.toFixed(4)}`
+        ? `${x},${y},${width},${height},${innerWidth},${innerHeight},${window.devicePixelRatio.toFixed(4)}`
         : "";
-      const wantsHidden = suppressedRef.current || !hasUsableBounds;
+      // The child WKWebView would otherwise draw and accept clicks above a
+      // palette, menu or dialog. Keep the page loaded while it is covered.
+      const wantsHidden = suppressedRef.current || !hasUsableBounds || layers.covers(bounds);
       desiredVisible = !wantsHidden;
       desiredKey = desiredVisible ? key : "";
       const nextSignature = wantsHidden
@@ -251,11 +255,8 @@ export default function BrowserView({
         runNativeOperation("open", {
           label,
           url: initialUrlRef.current,
-          x: r.left,
-          y: r.top,
-          width: r.width,
-          height: r.height,
-          yOffset,
+          x, y, width, height,
+          viewport: [innerWidth, innerHeight],
         }, key);
       }
     };
@@ -302,6 +303,15 @@ export default function BrowserView({
 
     const onLayoutChange = () => scheduleSync(0);
     triggerSyncRef.current = onLayoutChange;
+    const onScroll = (event: Event) => {
+      // Background terminal output can scroll every frame.
+      if (event.target instanceof Node && event.target.contains(el)) onLayoutChange();
+    };
+    const layers = observeWorkspaceLayers((_, changed) => {
+      if (!changed) return;
+      syncLayoutObservers();
+      onLayoutChange();
+    });
 
     const observedResizeTargets = new Set<Element>();
     const resizeObserver = typeof ResizeObserver !== "undefined"
@@ -316,6 +326,7 @@ export default function BrowserView({
       if (!resizeObserver) return;
       const nextTargets = new Set<Element>();
       nextTargets.add(el);
+      for (const layer of layers.elements) nextTargets.add(layer);
       if (viewRef.current) nextTargets.add(viewRef.current);
       if (document.documentElement) nextTargets.add(document.documentElement);
       let cur: Element | null = el;
@@ -379,7 +390,7 @@ export default function BrowserView({
     watchDprChange();
 
     window.addEventListener("resize", onLayoutChange);
-    window.addEventListener("scroll", onLayoutChange, { capture: true, passive: true });
+    window.addEventListener("scroll", onScroll, { capture: true, passive: true });
     document.addEventListener("visibilitychange", onLayoutChange);
 
     scheduleSync(0);
@@ -389,6 +400,7 @@ export default function BrowserView({
         triggerSyncRef.current = null;
       }
       clearScheduledTimers();
+      layers.disconnect();
       mutationObserver?.disconnect();
       resizeObserver?.disconnect();
       observedResizeTargets.clear();
@@ -397,7 +409,7 @@ export default function BrowserView({
         dprMediaQuery = null;
       }
       window.removeEventListener("resize", onLayoutChange);
-      window.removeEventListener("scroll", onLayoutChange, true);
+      window.removeEventListener("scroll", onScroll, true);
       document.removeEventListener("visibilitychange", onLayoutChange);
       unlistenRecovery?.();
       // Queue the final native hide behind every prior operation for this label.

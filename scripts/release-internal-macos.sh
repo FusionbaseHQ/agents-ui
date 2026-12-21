@@ -20,6 +20,13 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 cd "$ROOT"
+source "$SCRIPT_DIR/macos-bundle.sh"
+macos_bundle_paths "$ROOT"
+
+if [ "$#" -gt 1 ] || { [ "$#" -eq 1 ] && [[ ! "$1" =~ ^[1-9][0-9]*$ ]]; }; then
+  echo "Usage: bash scripts/release-internal-macos.sh [positive-build-number]" >&2
+  exit 1
+fi
 
 REPO="${BUILDS_REPO:-FusionbaseHQ/agents-ui-builds}"
 VERSION="$(node -p "require('./package.json').version")"
@@ -47,15 +54,7 @@ echo "> internal build $TAG from $BRANCH @ ${COMMIT:0:10} -> $REPO"
 
 BUILD_NUMBER="$BUILD" bash "$SCRIPT_DIR/release-macos.sh"
 
-shopt -s nullglob
-DMGS=( "$ROOT/src-tauri/target/release/bundle/dmg/Agents UI_${VERSION}_"*.dmg )
-shopt -u nullglob
-if [ "${#DMGS[@]}" -ne 1 ]; then
-  echo "Expected exactly one v$VERSION disk image. Found ${#DMGS[@]}. Use a separate output directory per architecture." >&2
-  exit 1
-fi
-DMG="${DMGS[0]}"
-ARCH="$(basename "$DMG" .dmg)"; ARCH="${ARCH##*_}"
+select_macos_dmg "$VERSION"
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
 ASSET="$STAGE/Agents-UI_${VERSION}-build.${BUILD}_${ARCH}.dmg"

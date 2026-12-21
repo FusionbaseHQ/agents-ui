@@ -273,6 +273,7 @@ export function SshManagerModal({
 
   return (
     <Modal
+      ariaLabel="SSH"
       onClose={onClose}
       className={`sshModal ${history.length > 0 ? "sshModalWithHistory" : ""}`}
     >

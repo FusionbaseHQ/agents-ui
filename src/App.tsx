@@ -1,3 +1,4 @@
+import { publishWorkingSessions, subscribeWorkingSessions, useWorkingSessions, workingSessions } from "./stores/workingSessions";
 import { createPortal } from "react-dom";
 import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
@@ -5,9 +6,11 @@ import { homeDir } from "@tauri-apps/api/path";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { initBridge, registerHandlers, destroyBridge, notifyStateChange } from "./apiBridge";
 import React, { useEffect, useMemo, useRef, useState, useCallback, useLayoutEffect } from "react";
-import { type PendingDataBuffer, type TerminalRegistry } from "./SessionTerminal";
+import { type TerminalRegistry } from "./SessionTerminal";
+import type { ShellStatus } from "./shellIntegration";
 import { openUrlInDefaultBrowser, setTerminalUrlOpener, type UrlOpenTarget } from "./terminalLinks";
 import { normalizePreviewUrl } from "./previewUrl";
+import { connectionHistoryLimit, readSshHistory, readVncHistory } from "./utils/connectionHistory";
 import { droppedPathsText, useTerminalFileDrop } from "./terminalFileDrop";
 import {
   commandTagFromCommandLine,
@@ -25,10 +28,22 @@ import {
   type SidebarSession,
   type WorkspaceDeleteOptions,
 } from "./components/WorkspaceSidebar";
-import { TerminalPane, type TerminalPaneSession } from "./components/TerminalPane";
+import {
+  activeCanvasFile, addItem, canvasVersion, defaultCanvas, editView, findCanvasFile, makeWidgetId, openPanel, removeTarget, setVisibility, targetKey,
+  type Placement, type Point, type ProjectCanvas, type UpdateProjectCanvas,
+} from "./canvas/projectCanvas";
+import { canvasViewKey, changedPath, hasUnsavedEditors, updateCanvasPaths, updateEditorPaths, visitCanvasFiles, withinPath } from "./canvas/fileEvents";
+import type { SidebarAction } from "./canvas/sidebar";
+import type { PanelType, WidgetSettings } from "./canvas/widgetRegistry";
+import { cacheCanvas, dropCanvasCache, loadCanvas } from "./canvas/canvasStorage";
+import { TerminalPane, type TerminalPaneSession, type TerminalSelection } from "./components/TerminalPane";
 import { Icon } from "./components/Icon";
 import { ActivityCenter, type ActivityCenterItem } from "./components/ActivityCenter";
 import { FileExplorerPanel, type FileExplorerPersistedState } from "./components/FileExplorerPanel";
+import { trackDivider } from "./utils/dividerDrag";
+import { trackWorkspaceFocus } from "./utils/workspaceFocus";
+import { widthBreakpoints } from "./utils/workspaceGeometry";
+import { holdTranscript } from "./agent/transcriptResize";
 import { tabFileRoot } from "./utils/folders";
 import {
   FILESYSTEM_TEXT_INPUT_PROPS,
@@ -54,12 +69,12 @@ import type {
   CodeEditorWorkspaceTab,
 } from "./components/CodeEditorPanel";
 import { AgentStreamParser, type ParsedUpdate } from "./agent/agentStreamParser";
+import { runAgentPrompt } from "./agent/agentTransport";
 import { loadAgentSettings } from "./agent/agentStorage";
 import type { AgentLaunchSettings } from "./agent/agentTypes";
 import { NewSessionModal, type NewSessionModalHandle, type NewSessionSubmitData } from "./components/modals/NewSessionModal";
 import {
   type ShellChoice,
-  type ShellInfo,
   shellChoiceToPayload,
   shellChoiceShortName,
   shellChoiceLabel,
@@ -83,8 +98,7 @@ import {
   useUpdatesStore,
   fetchAppInfo,
   checkForUpdates,
-  checkForUpdatesSilently,
-  parseGithubRepo,
+  updateSource,
 } from "./stores/updates";
 import type { PersistentSessionsModalItem } from "./components/modals/PersistentSessionsModal";
 import {
@@ -95,12 +109,13 @@ import {
 } from "./components/modals/ProjectModal";
 import { ApplyAssetModal } from "./components/modals/ApplyAssetModal";
 import { ConfirmActionModal } from "./components/modals/ConfirmActionModal";
+import { WorkspacePerformance } from "./components/WorkspacePerformance";
 import { ShortcutsModal } from "./components/modals/ShortcutsModal";
 import { WelcomePane } from "./components/WelcomePane";
 import { SessionTimeline } from "./components/SessionTimeline";
 import { NewSessionFlow, type NewSessionFlowItem } from "./components/modals/NewSessionFlow";
 import { KEY_BINDINGS, formatCombo, matchBinding } from "./keymap";
-import { ToastHost, showToast, EmptyState, Modal } from "./ui";
+import { ToastHost, showToast, dismissToast, EmptyState, Modal } from "./ui";
 import { AttentionQueueButton } from "./components/AttentionQueueButton";
 import {
   classifyTerminalNeedsInput,
@@ -114,7 +129,13 @@ import {
 } from "./stores/attention";
 import { hasLockedContent, unlockContent } from "./utils/lockedContent";
 import { RecordingStarts } from "./utils/recordingStarts";
-import { isTerminalBehind, TerminalOutputQueue, writeTerminalText } from "./utils/terminalOutput";
+import { OUTPUT_VERSION, TerminalDelivery, type PtyChunk } from "./utils/terminalDelivery";
+import { visibleHistory } from "./utils/paletteResults";
+import { FOREGROUND_PER_SLICE, isTerminalBehind, TerminalOutputQueue, writeTerminalText } from "./utils/terminalOutput";
+import { createWorkspaceWriter } from "./utils/workspaceWriter";
+import { createHealthSampler } from "./utils/hostHealth";
+import { failedRestore, missingTerminals, restoreInput, RestoreProjects, restoreBackgroundTabs } from "./utils/sessionRestore";
+import { configureSessionInput, writeSessionInput } from "./utils/sessionInput";
 import { AgentIdleTimers } from "./utils/agentIdleTimers";
 import {
   shouldPersistSession, temporaryCommand, temporaryDestinations, temporaryPath,
@@ -141,6 +162,22 @@ import type {
   SshHistoryEntry,
   SshHostEntry,
 } from "./components/modals/SshManagerModal";
+import type { VncConnectData } from "./components/modals/VncManagerModal";
+import {
+  connectionPasswords,
+  defaultVncSessionName,
+  formatVncTargetLabel,
+  parseVncEndpoint,
+  sameVncAccount,
+  type VncCredential,
+  type VncHistoryEntry,
+  type VncLogin,
+  type VncRegistry,
+  type VncRuntimeStatus,
+  type VncScaleMode,
+  type VncSessionConfig,
+} from "./vnc/vncTypes";
+import { VncPasswordStorage } from "./vnc/RememberPassword";
 
 let codeEditorPreloaded = false;
 function preloadCodeEditorPanel() {
@@ -173,6 +210,9 @@ const LazyShellPickerModal = React.lazy(() =>
 const LazySshManagerModal = React.lazy(() =>
   import("./components/modals/SshManagerModal").then((module) => ({ default: module.SshManagerModal })),
 );
+const LazyVncManagerModal = React.lazy(() =>
+  import("./components/modals/VncManagerModal").then((module) => ({ default: module.VncManagerModal })),
+);
 const LazyPersistentSessionsModal = React.lazy(() =>
   import("./components/modals/PersistentSessionsModal").then((module) => ({ default: module.PersistentSessionsModal })),
 );
@@ -186,6 +226,7 @@ const AGENT_PANEL_ATTENTION_ID = "__agent_panel__";
 
 type Project = {
   id: string;
+  canvas?: ProjectCanvas;
   title: string;
   basePath: string | null;
   environmentId: string | null;
@@ -199,6 +240,8 @@ type Project = {
   // URL of the project's running app (e.g. a dev server). When set, the
   // topbar shows an "Open in Browser" button for it.
   previewUrl?: string | null;
+  // Default VNC remote desktop configuration when this is a VNC project.
+  vncConfig?: VncSessionConfig | null;
 };
 
 // A Workspace groups projects (Workspace → Project → Session). Workspaces are a
@@ -237,6 +280,7 @@ type SessionReplaySnapshot = {
   replay: PtyReplayChunk[];
   replayThroughSequence: number;
   replayTruncated: boolean;
+  replayAfterSequence?: number;
 };
 type SessionAttachResult = SessionInfo & {
   adopted: boolean;
@@ -253,6 +297,10 @@ type BackendSessionAttachment = {
   replayTruncated: boolean;
 };
 type RendererListenerReady = {
+  outputVersion?: number;
+  batchAdoption?: boolean;
+  binaryInput?: boolean;
+  orderedSubmit?: boolean;
   rendererId: string;
   sessions: SessionReplaySnapshot[];
   temporarySessions?: [SessionInfo, TemporaryTerminal][];
@@ -263,6 +311,9 @@ type RendererListenerTicket = {
   rendererId: string;
   contentGeneration: number;
 };
+
+const checkWorkspaceSessions = (ids: string[]) =>
+  invoke<[string, number | null][]>("check_workspace_sessions", { ids });
 
 type Session = SessionInfo & {
   temporary?: TemporaryTerminal;
@@ -298,8 +349,16 @@ type Session = SessionInfo & {
   disconnectReason?: string | null;
   manualReconnectAvailable?: boolean;
   worktreeUnavailable?: boolean;
+  restoreUnavailable?: boolean;
   /** Ephemeral native attachment metadata; persistence serializers ignore it. */
   backendAttachment?: BackendSessionAttachment;
+  /** Session kind: defaults to "terminal"; "vnc" renders a remote desktop canvas without a PTY. */
+  sessionKind?: "terminal" | "vnc";
+  vncConfig?: VncSessionConfig | null;
+  /** Ephemeral: wait until first focus before connecting restored background VNC tabs. */
+  vncLazyConnect?: boolean;
+  /** Ephemeral remote desktop dimensions string (e.g. "1920×1080"). */
+  vncResolution?: string | null;
 };
 
 type WorkspaceView = {
@@ -330,27 +389,24 @@ type SplitView = {
   lastFocusedId: string;
 };
 
-type PtyOutput = {
+type AgentTransition = {
   id: string;
-  persistId?: string | null;
-  sequence: number;
-  data: string;
+  event: { revision: number; working: boolean; durationMs: number };
+  reason: ReturnType<typeof classifyTerminalNeedsInput> | null;
 };
-type PendingPtySequenceBuffer = {
-  events: PtyOutput[];
-  totalBytes: number;
-  truncated: boolean;
-};
+let monitorRevision = 0;
+const nextMonitorRevision = () =>
+  monitorRevision = Math.max(monitorRevision + 1, Math.round((performance.timeOrigin + performance.now()) * 1000));
+
+type PtyOutput = PtyChunk & { id: string };
 type PtyExit = {
+  through_sequence?: number;
   id: string;
   exit_code?: number | null;
   renderer_recovery?: boolean;
 };
-type AgentOutputPayload = { runId: string; data: string };
-type AgentDonePayload = { runId: string; exitCode: number | null };
-type AgentStderrPayload = { runId: string; data: string };
 type AppMenuEventPayload = { id: string };
-type StartupFlags = { clearData: boolean };
+type StartupFlags = { clearData: boolean; clearError?: string | null };
 type TrayMenuEventPayload = {
   id: string;
   effectId?: string | null;
@@ -396,6 +452,7 @@ const STORAGE_WORKSPACE_FILE_TREE_WIDTH_KEY = "agents-ui-workspace-file-tree-wid
 const STORAGE_WORKSPACE_VIEW_BY_KEY = "agents-ui-workspace-view-by-key-v1";
 const STORAGE_RECENT_SESSIONS_KEY = "agents-ui-recent-sessions-v1";
 const STORAGE_SSH_HISTORY_KEY = "agents-ui-ssh-history-v1";
+const STORAGE_VNC_HISTORY_KEY = "agents-ui-vnc-history-v1";
 const STORAGE_SPLIT_VIEWS_KEY = "agents-ui-split-views-v1";
 const STORAGE_AGENT_PANEL_WIDTH_KEY = "agents-ui-agent-panel-width-v1";
 const STORAGE_UI_THEME_KEY = "agents-ui-ui-theme-v1";
@@ -406,14 +463,9 @@ const DEFAULT_UI_THEME: UiTheme = "midnight";
 // Long enough to outlast the pauses inside one agent run (output gaps of a
 // few seconds happen constantly; thinking pauses can reach ~10s).
 const SHORTCUT_HINT_REAPPEAR_DELAY_MS = 15_000;
-const MAX_SSH_HISTORY = 10;
 
-const OUTPUT_FRAME_TIMEOUT_MS = 250;
-const MAX_PENDING_SESSIONS = 32;
-const MAX_PENDING_CHUNKS_PER_SESSION = 200;
-const MAX_PENDING_SEQUENCED_OUTPUT_BYTES_PER_SESSION = 512 * 1024;
-const PTY_REPLAY_TRUNCATED_NOTICE =
-  "\r\n\x1b[33m[terminal output replay truncated; oldest output was discarded while the renderer was unavailable]\x1b[0m\r\n";
+const OUTPUT_FRAME_SLICE_MS = 6;
+const OUTPUT_FRAME_HIDDEN_MS = 40;
 const SSH_RECONNECT_BASE_MS = 1000;
 const SSH_RECONNECT_MAX_MS = 30_000;
 const SSH_RECONNECT_MAX_ATTEMPTS = 6;
@@ -534,6 +586,39 @@ type AutoRenameActivity = {
     tone: AutoRenameLogTone;
   }>;
 };
+
+function LiveActivityCenter({ getItems, ...props }: Omit<React.ComponentProps<typeof ActivityCenter>, "items"> & {
+  getItems: (ids: ReadonlySet<string>) => ActivityCenterItem[];
+}) {
+  const working = useWorkingSessions();
+  const items = useMemo(() => getItems(working), [getItems, working]);
+  return <ActivityCenter {...props} items={items} />;
+}
+
+function ShortcutHint({ sessions, backgroundActivity }: { sessions: Session[]; backgroundActivity: boolean }) {
+  const working = useWorkingSessions();
+  const hasRunningActivityItems = backgroundActivity || sessions.some(s => getSessionActivityState(s, working).isActive);
+  // The running signal is inherently bursty: an agent session counts as
+  // "working" while output flows and drops out after ~2s of silence, so it
+  // toggles every few seconds during a normal agent run. Rendering the ⌘K
+  // hint straight off it made the hint blink in and out of the topbar.
+  // Hysteresis instead: hide as soon as activity starts, but only bring the
+  // hint back once things have stayed quiet for a sustained stretch.
+  const [showShortcutHint, setShowShortcutHint] = useState(true);
+  useEffect(() => {
+    if (hasRunningActivityItems) {
+      setShowShortcutHint(false);
+      return;
+    }
+    const timer = window.setTimeout(
+      () => setShowShortcutHint(true),
+      SHORTCUT_HINT_REAPPEAR_DELAY_MS,
+    );
+    return () => window.clearTimeout(timer);
+  }, [hasRunningActivityItems]);
+
+  return showShortcutHint ? <div className="shortcutHint"><kbd>⌘K</kbd> Quick Access</div> : null;
+}
 
 const EMPTY_STRING_SET: ReadonlySet<string> = new Set();
 
@@ -833,7 +918,6 @@ function compareSessionsForSidebar(
 function sortProjectSessionsForSidebar(sessions: Session[], projectId: string): Session[] {
   return sessions
     .filter((session) => session.projectId === projectId)
-    .slice()
     .sort(compareSessionsForSidebar);
 }
 
@@ -874,8 +958,19 @@ function mergeProjectSessionLayout(
   return changed ? next : sessions;
 }
 
+function isProjectVnc(project: Project | null | undefined): boolean {
+  return Boolean(project?.vncConfig?.host?.trim());
+}
+
 function isProjectSsh(project: Project | null | undefined): boolean {
-  return Boolean(project?.sshTarget?.trim());
+  return !isProjectVnc(project) && Boolean(project?.sshTarget?.trim());
+}
+
+function isVncSession(session: {
+  sessionKind?: "terminal" | "vnc";
+  vncConfig?: VncSessionConfig | null;
+} | null | undefined): boolean {
+  return session?.sessionKind === "vnc" && Boolean(session?.vncConfig);
 }
 
 function shouldTrackLaunchCommandAsRunning(
@@ -904,11 +999,13 @@ function shouldTrackLaunchCommandAsRunning(
 }
 
 function isSshSession(session: {
+  sessionKind?: "terminal" | "vnc";
+  vncConfig?: VncSessionConfig | null;
   sshTarget?: string | null;
   launchCommand?: string | null;
   restoreCommand?: string | null;
 } | null | undefined): boolean {
-  if (!session) return false;
+  if (!session || isVncSession(session)) return false;
   return (
     Boolean((session.sshTarget ?? "").trim()) ||
     isSshCommandLine(session.launchCommand ?? session.restoreCommand ?? null)
@@ -1003,65 +1100,44 @@ function buildSystemHealthDisplay(stats: SystemHealthStats | null): SystemHealth
   return items;
 }
 
-// Self-contained so the 5s poll re-renders only this span, not the whole App
-// (setSystemHealthStats used to live at App's top level, re-running every memo
-// in the 11k-line component on each tick).
+const hostHealth = createHealthSampler<SystemHealthStats>(SYSTEM_HEALTH_REFRESH_MS, async (target) => {
+  const next = target
+    ? await invoke<SystemHealthStats | null>("ssh_system_health_stats", { target })
+    : await invoke<SystemHealthStats | null>("system_health_stats");
+  return hasSystemHealthStats(next) ? next : null;
+});
+
+// Only this span re-renders on a new sample. The parent keys it by host.
 const SystemHealthIndicator = React.memo(function SystemHealthIndicator({ target }: {
   target: string | null;
 }) {
-  const [stats, setStats] = useState<SystemHealthStats | null>(null);
+  const [stats, setStats] = useState<SystemHealthStats | null>(() => hostHealth.current(target)?.value ?? null);
 
   useEffect(() => {
-    let cancelled = false;
-    let inFlight = false;
-    let interval: number | null = null;
-
-    const refresh = async () => {
-      if (cancelled || inFlight) return;
-      inFlight = true;
-      try {
-        const next = target
-          ? await invoke<SystemHealthStats | null>("ssh_system_health_stats", { target })
-          : await invoke<SystemHealthStats | null>("system_health_stats");
-        if (!cancelled) {
-          const normalized = hasSystemHealthStats(next) ? next : null;
-          setStats((prev) => (sameHealthStats(prev, normalized) ? prev : normalized));
-        }
-      } catch {
-        if (!cancelled) setStats(null);
-      } finally {
-        inFlight = false;
-      }
+    let generation = 0;
+    let timer: number | undefined;
+    const refresh = async (force = false) => {
+      if (document.visibilityState !== "visible") return;
+      const request = ++generation;
+      const sample = await hostHealth.refresh(target, force);
+      if (request !== generation || document.visibilityState !== "visible") return;
+      setStats((prev) => sameHealthStats(prev, sample.value) ? prev : sample.value);
+      timer = window.setTimeout(refresh, hostHealth.remaining(sample));
     };
-
-    // Only poll while the window is visible: a backgrounded window issuing a
-    // backend IPC (and, for SSH, a remote command that wakes the radio + host)
-    // every few seconds defeats App Nap. On returning to visible we refresh
-    // immediately, so the status-bar snapshot is at most one tick stale.
-    const startPolling = () => {
-      if (interval !== null) return;
-      void refresh();
-      interval = window.setInterval(() => {
-        void refresh();
-      }, SYSTEM_HEALTH_REFRESH_MS);
+    const stop = () => {
+      generation++;
+      window.clearTimeout(timer);
     };
-    const stopPolling = () => {
-      if (interval !== null) {
-        window.clearInterval(interval);
-        interval = null;
-      }
-    };
+    // Sleep and App Nap should neither run a poll nor display a stale result
+    // when the window returns. An outstanding probe can still be shared.
     const onVisibility = () => {
-      if (document.visibilityState === "visible") startPolling();
-      else stopPolling();
+      stop();
+      if (document.visibilityState === "visible") void refresh(true);
     };
-
-    if (document.visibilityState === "visible") startPolling();
+    void refresh();
     document.addEventListener("visibilitychange", onVisibility);
-
     return () => {
-      cancelled = true;
-      stopPolling();
+      stop();
       document.removeEventListener("visibilitychange", onVisibility);
     };
   }, [target]);
@@ -1281,6 +1357,8 @@ type PersistedSession = {
   persistent?: boolean;
   symbol?: string | null;
   color?: string | null;
+  sessionKind?: "terminal" | "vnc";
+  vncConfig?: VncSessionConfig | null;
   createdAt: number;
 };
 
@@ -1296,12 +1374,17 @@ type PersistedStateV1 = {
   prompts?: Prompt[];
   environments?: EnvironmentConfig[];
   assets?: AssetTemplate[];
+  vncCredentials?: VncCredential[];
   assetSettings?: AssetSettings;
   agentShortcutIds?: string[];
 };
 
 function hasLockedItems(state: PersistedStateV1): boolean {
-  return Boolean(state.assets?.some(hasLockedContent) || state.environments?.some(hasLockedContent));
+  return Boolean(
+    state.assets?.some(hasLockedContent) ||
+    state.environments?.some(hasLockedContent) ||
+    state.vncCredentials?.some((c) => hasLockedContent({ content: c.password })),
+  );
 }
 
 type PersistedStateMetaV1 = {
@@ -1309,6 +1392,7 @@ type PersistedStateMetaV1 = {
   environmentCount: number;
   encryptedEnvironmentCount: number;
   encryptedAssetCount?: number;
+  encryptedVncCredentialCount?: number;
   secureStorageMode?: SecureStorageMode;
 };
 
@@ -1401,8 +1485,29 @@ function toPersistedSession(session: Session): PersistedSession {
     persistent: session.persistent,
     symbol: session.symbol ?? null,
     color: session.color ?? null,
+    sessionKind: session.sessionKind === "vnc" ? "vnc" : undefined,
+    vncConfig: session.sessionKind === "vnc" ? (session.vncConfig ?? null) : undefined,
     createdAt: session.createdAt,
   };
+}
+
+function vncConfigEquals(a: VncSessionConfig | null | undefined, b: VncSessionConfig | null | undefined): boolean {
+  if (!a && !b) return true;
+  if (!a || !b) return false;
+  return (
+    a.host === b.host &&
+    a.port === b.port &&
+    (a.sshTarget ?? null) === (b.sshTarget ?? null) &&
+    Boolean(a.tls) === Boolean(b.tls) &&
+    (a.trustedCertFingerprint ?? null) === (b.trustedCertFingerprint ?? null) &&
+    (a.username ?? null) === (b.username ?? null) &&
+    (a.credentialId ?? null) === (b.credentialId ?? null) &&
+    Boolean(a.viewOnly) === Boolean(b.viewOnly) &&
+    (a.scaleMode ?? "fit") === (b.scaleMode ?? "fit") &&
+    (a.qualityLevel ?? null) === (b.qualityLevel ?? null) &&
+    (a.compressionLevel ?? null) === (b.compressionLevel ?? null) &&
+    (a.shared ?? true) === (b.shared ?? true)
+  );
 }
 
 function persistedSessionEquals(a: PersistedSession, b: PersistedSession): boolean {
@@ -1423,6 +1528,8 @@ function persistedSessionEquals(a: PersistedSession, b: PersistedSession): boole
     (a.sidebarOrder ?? null) === (b.sidebarOrder ?? null) &&
     (a.symbol ?? null) === (b.symbol ?? null) &&
     (a.color ?? null) === (b.color ?? null) &&
+    (a.sessionKind ?? "terminal") === (b.sessionKind ?? "terminal") &&
+    vncConfigEquals(a.vncConfig, b.vncConfig) &&
     a.createdAt === b.createdAt
   );
 }
@@ -1680,6 +1787,8 @@ function coerceCodeEditorPersistedState(value: unknown): CodeEditorPersistedStat
       const viewerKind: CodeEditorPersistedState["tabs"][number]["viewerKind"] =
         rec.viewerKind === "largeText" ||
         rec.viewerKind === "image" ||
+        rec.viewerKind === "model" ||
+        rec.viewerKind === "media" ||
         rec.viewerKind === "bytes" ||
         rec.viewerKind === "text" ||
         rec.viewerKind === "xlsx"
@@ -1698,6 +1807,16 @@ function coerceCodeEditorPersistedState(value: unknown): CodeEditorPersistedStat
     (desiredActive && tabs.some((t) => t.path === desiredActive) && desiredActive) || tabs[0]?.path || null;
 
   return { tabs, activePath };
+}
+
+function sameEditorSnapshot(previous: CodeEditorPersistedState | null, next: CodeEditorPersistedState): boolean {
+  if (!previous || previous.activePath !== next.activePath || previous.tabs.length !== next.tabs.length) return false;
+  return previous.tabs.every((tab, index) => {
+    const other = next.tabs[index];
+    return tab.path === other.path && tab.fileRoot === other.fileRoot && tab.loadedMtimeMs === other.loadedMtimeMs &&
+      tab.dirty === other.dirty && tab.content === other.content && tab.viewerKind === other.viewerKind &&
+      tab.locked === other.locked && tab.title === other.title && tab.url === other.url;
+  });
 }
 
 function sanitizeFileExplorerPersistedStateForStorage(
@@ -1819,10 +1938,33 @@ function buildWorkspaceViewStorageV1(
 
 // The backend runs saves on a thread pool. Number them so that an older
 // snapshot arriving late cannot replace a newer one.
-const saveWriter = makeId();
-let saveRevision = 0;
-function savePersistedState(state: unknown): Promise<void> {
-  return invoke("save_persisted_state", { state, writer: saveWriter, revision: ++saveRevision });
+const savePersistedState = createWorkspaceWriter<PersistedStateV1>(
+  makeId(),
+  request => invoke("save_persisted_state", request),
+  request => invoke("save_workspace_selection", request),
+);
+
+function savedTerminalOptions(s: PersistedSession) {
+  const ssh = migrateLegacySshTarget(s.sshTarget, s.launchCommand ?? s.restoreCommand ?? null);
+  return {
+    projectId: s.projectId,
+    name: s.name,
+    launchCommand: s.launchCommand,
+    restoreCommand: s.restoreCommand ?? null,
+    sshTarget: ssh.target ??
+      sshTargetFromCommandLine(s.launchCommand ?? s.restoreCommand ?? null) ??
+      sshTargetFromSessionName(s.name),
+    // A root resolved against a mis-derived target belongs to another host.
+    sshRootDir: ssh.migrated ? null : s.sshRootDir ?? null,
+    worktree: s.worktree ?? null,
+    lastRecordingId: s.lastRecordingId ?? null,
+    persistent: s.persistent ?? false,
+    persistId: s.persistId,
+    createdAt: s.createdAt,
+    pinned: Boolean(s.pinned),
+    sidebarOrder: s.sidebarOrder,
+    restoreExisting: true,
+  };
 }
 
 async function createSession(input: {
@@ -1847,6 +1989,8 @@ async function createSession(input: {
   respawn?: boolean;
   /** Startup restore must never rerun an exit whose bounded metadata overflowed. */
   restoreExisting?: boolean;
+  knownReplay?: [id: string, exited: boolean];
+  recovered?: SessionAttachResult;
 }): Promise<Session> {
   const persistent = input.persistent ?? false;
   const persistId = input.persistId ?? makeId();
@@ -1880,7 +2024,7 @@ async function createSession(input: {
     name: sessionName,
   });
   if (input.worktree && isSshSession) throw new Error("SSH worktrees are unavailable in this version.");
-  const attachment = await invoke<SessionAttachResult>("create_session", {
+  const attachment = input.recovered ?? await invoke<SessionAttachResult>("create_session", {
     temporary: input.temporary,
     worktree: input.worktree ?? null,
     name: sessionName,
@@ -1891,6 +2035,7 @@ async function createSession(input: {
     persistId,
     respawn: Boolean(input.respawn),
     restoreExisting: Boolean(input.restoreExisting),
+    knownReplay: input.knownReplay,
     shellChoice: shellChoiceToPayload(input.shellChoice),
   });
   const {
@@ -2050,8 +2195,25 @@ function buildSessionAgentPrompt(projectId: string, projectTitle: string | null 
 }
 
 export default function App() {
+  useLayoutEffect(trackWorkspaceFocus, []);
   const [initialProjectState] = useState(() => defaultProjectState());
   const [projects, setProjects] = useState<Project[]>(initialProjectState.projects);
+  const [canvasSelection, setCanvasSelection] = useState<{ id: string } | { itemId: string } | null>(null);
+  const updateProjectCanvas = useCallback<UpdateProjectCanvas>((projectId, update) => {
+    const now = Date.now();
+    setProjects((prev) => {
+      const index = prev.findIndex((p) => p.id === projectId);
+      if (index < 0) return prev;
+      const project = prev[index];
+      if (project.canvas && project.canvas.schemaVersion !== canvasVersion) return prev;
+      const before = project.canvas ?? defaultCanvas();
+      const canvas = update(before);
+      if (before === canvas) return prev;
+      const next = prev.slice();
+      next[index] = { ...project, canvas: { ...canvas, updatedAt: Math.max(now, before.updatedAt + 1) } };
+      return next;
+    });
+  }, []);
   const [activeProjectId, setActiveProjectId] = useState<string>(initialProjectState.activeProjectId);
   const [activeSessionByProject, setActiveSessionByProject] = useState<Record<string, string>>({});
   const [initialWorkspaceState] = useState(() => loadWorkspaceState());
@@ -2083,10 +2245,14 @@ export default function App() {
   const [keepAwakeActive, setKeepAwakeActive] = useState(false);
 
   const [sessions, setSessions] = useState<Session[]>([]);
-  const [agentWorkingIds, setAgentWorkingIds] = useState<ReadonlySet<string>>(EMPTY_STRING_SET);
   const [prompts, setPrompts] = useState<Prompt[]>([]);
   const [environments, setEnvironments] = useState<EnvironmentConfig[]>([]);
   const [assets, setAssets] = useState<AssetTemplate[]>([]);
+  const [vncCredentials, setVncCredentials] = useState<VncCredential[]>([]);
+  const [pendingVncPasswords] = useState(connectionPasswords);
+  const vncCredentialsRef = useRef<VncCredential[]>([]);
+  vncCredentialsRef.current = vncCredentials;
+  const vncRegistry = useRef<VncRegistry>(new Map());
   const [assetSettings, setAssetSettings] = useState<AssetSettings>({ autoApplyEnabled: true });
   const [agentShortcutIds, setAgentShortcutIds] = useState<string[]>(DEFAULT_AGENT_SHORTCUT_IDS);
   const [agentShortcutsOpen, setAgentShortcutsOpen] = useState(false);
@@ -2231,21 +2397,31 @@ export default function App() {
   const [sessionRestoreProgress, setSessionRestoreProgress] = useState<SessionRestoreProgress | null>(
     null,
   );
+  const [restoredCount, setRestoredCount] = useState(0);
   const [newOpen, setNewOpen] = useState(false);
   // Bring-your-own-shell: detected shells (lazy-loaded) + the per-terminal picker.
   const [shellPicker, setShellPicker] = useState<{ projectId: string } | null>(null);
   const [sshManagerOpen, setSshManagerOpen] = useState(false);
+  const [vncManagerOpen, setVncManagerOpen] = useState(false);
+  const [terminalPlacement, setTerminalPlacement] = useState<Placement>();
+  const [vncPlacement, setVncPlacement] = useState<Placement>();
+  useEffect(() => { if (!newOpen) setTerminalPlacement(undefined); }, [newOpen]);
+  useEffect(() => { if (!vncManagerOpen) setVncPlacement(undefined); }, [vncManagerOpen]);
+  const placeCanvasSession = useCallback((session: { projectId: string; persistId: string }, type: "terminal" | "vnc-display", point?: Placement) => {
+    if (!point) return;
+    updateProjectCanvas(session.projectId, (state) => editView(state, point.viewId, (view) =>
+      addItem(view, { type, targetId: session.persistId, displayIndex: type === "vnc-display" ? 0 : undefined }, point)));
+  }, [updateProjectCanvas]);
+  const [vncManagerInitialSshTarget, setVncManagerInitialSshTarget] = useState<string | null>(null);
+  const [vncHistory, setVncHistory] = useState(() => readVncHistory(STORAGE_VNC_HISTORY_KEY));
   const [sshHosts, setSshHosts] = useState<SshHostEntry[]>([]);
   const [sshHostsLoading, setSshHostsLoading] = useState(false);
   const [sshHostsError, setSshHostsError] = useState<string | null>(null);
-  const [sshHistory, setSshHistory] = useState<SshHistoryEntry[]>(() => {
-    try {
-      const raw = localStorage.getItem(STORAGE_SSH_HISTORY_KEY);
-      return raw ? JSON.parse(raw) : [];
-    } catch { return []; }
-  });
+  const [sshHistory, setSshHistory] = useState(() => readSshHistory(STORAGE_SSH_HISTORY_KEY));
   const [projectOpen, setProjectOpen] = useState(false);
-  const [confirmDeleteProjectOpen, setConfirmDeleteProjectOpen] = useState(false);
+  const [deleteProjectId, setDeleteProjectId] = useState<string | null>(null);
+  const pendingDeleteProject = deleteProjectId ? projects.find(project => project.id === deleteProjectId) : undefined;
+  const confirmDeleteProjectOpen = Boolean(pendingDeleteProject);
   const [confirmDeleteRecordingId, setConfirmDeleteRecordingId] = useState<string | null>(null);
   const [confirmDeletePromptId, setConfirmDeletePromptId] = useState<string | null>(null);
   const [confirmDeleteEnvironmentId, setConfirmDeleteEnvironmentId] = useState<string | null>(null);
@@ -2363,8 +2539,6 @@ export default function App() {
   const [promptSearch, setPromptSearch] = useState("");
   const [recordingSearch, setRecordingSearch] = useState("");
   const [assetSearch, setAssetSearch] = useState("");
-  const [recordingStartTime, setRecordingStartTime] = useState<number | null>(null);
-  const [recordingElapsed, setRecordingElapsed] = useState(0);
 
   // Agent panel state
   const [agentPanelOpen, setAgentPanelOpen] = useState(false);
@@ -2424,8 +2598,12 @@ export default function App() {
     [readStoredNumber, workspaceEditorWidthStorageKey, workspaceFileTreeWidthStorageKey],
   );
 
+  const active = useMemo(
+    () => sessions.find((s) => s.id === activeId) ?? null,
+    [sessions, activeId],
+  );
+
   const activeWorkspaceKey = useMemo(() => {
-    const active = sessions.find((s) => s.id === activeId) ?? null;
     if (active?.temporary) return `temporary:${active.persistId}`;
     const projectTarget = !active?.worktree && projects.find((p) => p.id === activeProjectId)?.sshTarget?.trim();
     const projectKey = projectTarget ? `ssh:${activeProjectId}:${projectTarget}` : activeProjectId;
@@ -2443,7 +2621,7 @@ export default function App() {
       return `ssh:${active.projectId}:${active.persistId}${wtSuffix}`;
     }
     return projectTarget ? projectKey : `${active.projectId}${wtSuffix}`;
-  }, [activeId, activeProjectId, projects, sessions]);
+  }, [active, activeProjectId, projects]);
 
   const activeWorkspaceView = useMemo(() => {
     return workspaceViewByKey[activeWorkspaceKey] ?? createInitialWorkspaceView(activeWorkspaceKey.startsWith("temporary:") ? "" : activeProjectId);
@@ -2478,15 +2656,6 @@ export default function App() {
     [activeProjectId, activeWorkspaceKey, updateWorkspaceViewForKey],
   );
 
-  const workspaceEditorWidthRef = useRef(activeWorkspaceView.editorWidth);
-  const workspaceFileTreeWidthRef = useRef(activeWorkspaceView.treeWidth);
-  useEffect(() => {
-    workspaceEditorWidthRef.current = activeWorkspaceView.editorWidth;
-  }, [activeWorkspaceView.editorWidth]);
-  useEffect(() => {
-    workspaceFileTreeWidthRef.current = activeWorkspaceView.treeWidth;
-  }, [activeWorkspaceView.treeWidth]);
-
   useEffect(() => {
     if (activeWorkspaceKey.startsWith("temporary:")) return;
     try {
@@ -2516,30 +2685,7 @@ export default function App() {
     try { localStorage.setItem(STORAGE_AGENT_PANEL_WIDTH_KEY, String(agentPanelWidth)); } catch {}
   }, [agentPanelWidth]);
 
-  const [workspaceResizeMode, setWorkspaceResizeMode] = useState<"editor" | "tree" | "agent" | null>(null);
-  const workspaceResizeStartRef = useRef<
-    { x: number; editorWidth: number; treeWidth: number; agentWidth?: number; projectId: string; workspaceKey: string } | null
-  >(null);
-  const workspaceResizeDraftRef = useRef<{ editorWidth: number; treeWidth: number } | null>(null);
-
-  const updateSourceLabel = useMemo(() => {
-    const repo = parseGithubRepo(appInfo?.homepage);
-    if (repo) return `${repo.owner}/${repo.repo}`;
-    const homepage = appInfo?.homepage?.trim();
-    return homepage ? homepage : null;
-  }, [appInfo]);
-
-  const fallbackReleaseUrl = useMemo(() => {
-    const repo = parseGithubRepo(appInfo?.homepage);
-    if (!repo) return null;
-    return `https://github.com/${repo.owner}/${repo.repo}/releases/latest`;
-  }, [appInfo]);
-
-  const updateCheckUrl = useMemo(() => {
-    const repo = parseGithubRepo(appInfo?.homepage);
-    if (!repo) return null;
-    return `https://api.github.com/repos/${repo.owner}/${repo.repo}/releases/latest`;
-  }, [appInfo]);
+  const releases = useMemo(() => updateSource(appInfo?.homepage), [appInfo?.homepage]);
 
   const quickStarts = useMemo(() => {
     const presets: Array<{ id: string; title: string; command: string | null; iconSrc: string | null }> = [];
@@ -2590,7 +2736,6 @@ export default function App() {
   }, [agentShortcutIds]);
 
   const registry = useRef<TerminalRegistry>(new Map());
-  const pendingData = useRef<PendingDataBuffer>(new Map());
   const [terminalSearchSessions, setTerminalSearchSessions] = useState<Set<string>>(() => new Set());
   const terminalSearchSessionsRef = useRef(terminalSearchSessions);
   terminalSearchSessionsRef.current = terminalSearchSessions;
@@ -2598,24 +2743,37 @@ export default function App() {
   // When the page last handled ⌘W, so File › Close Tab doesn't repeat it.
   const closeTabTriggerAtRef = useRef(0);
   const codeEditorPanelRef = useRef<CodeEditorPanelHandle | null>(null);
-  const handleTerminalRegistryChanged = useCallback(() => {
-    setTerminalSearchSessions((prev) => (prev.size === 0 ? prev : new Set(prev)));
+  const canvasEditors = useRef(new Map<string, CodeEditorPanelHandle>());
+  const canvasDrafts = useRef(new Map<string, CodeEditorPersistedState>());
+  // Editors serialize during unmount. Release drafts of explicitly closed
+  // files, deleted layouts and removed projects after their cleanup runs.
+  useEffect(() => {
+    const drafts = canvasDrafts.current;
+    if (!drafts.size) return;
+    const stale = new Set(drafts.keys());
+    for (const project of projects) {
+      visitCanvasFiles(project.id, project.canvas, key => stale.delete(key));
+    }
+    for (const key of stale) drafts.delete(key);
+  }, [projects]);
+  const focusedEditor = useCallback((element: Element | null) => {
+    const id = element?.closest<HTMLElement>(".canvasWindow")?.dataset.itemId;
+    return id ? canvasEditors.current.get(id) : codeEditorPanelRef.current;
   }, []);
   const [outputQueue] = useState(() => new TerminalOutputQueue());
   const outputFlushRef = useRef<{ frame: number; timer: number } | null>(null);
-  const pendingSequencedOutputRef = useRef<Map<string, PendingPtySequenceBuffer>>(new Map());
-  const attachedPtyIdsRef = useRef<Set<string>>(new Set());
-  const lastPtySequenceRef = useRef<Map<string, number>>(new Map());
+  const [delivery] = useState(() => new TerminalDelivery(
+    (id, chunk) => deliverPtyOutputText(id, chunk),
+    id => id === activeIdRef.current || id === splitPaneRef.current?.secondaryId,
+  ));
   const rendererReplaySnapshotsRef = useRef<Map<string, SessionReplaySnapshot>>(new Map());
-  const replayTruncationNotifiedRef = useRef<Set<string>>(new Set());
-  const rendererHandshakePendingRef = useRef(true);
   const pendingExitCodes = useRef<Map<string, number | null>>(new Map());
+  const restoringProjects = useRef<RestoreProjects | null>(null);
   const closingSessions = useRef<Map<string, number>>(new Map());
   const exitedCleanupTimers = useRef<Map<string, number>>(new Map());
-  const sessionIdsRef = useRef<string[]>([]);
   const sessionsRef = useRef<Session[]>([]);
   const sessionByIdRef = useRef<Map<string, Session>>(new Map());
-  const pendingAgentWorkingRef = useRef<Set<string>>(new Set());
+
   const hydratedRef = useRef<boolean>(hydrated);
   const recentSessionsRef = useRef<Session[]>([]);
   const activeIdRef = useRef<string | null>(null);
@@ -2642,6 +2800,7 @@ export default function App() {
   const healthCheckInFlightRef = useRef(false);
   const lastHealthCheckAtRef = useRef(0);
   const lastActiveByProject = useRef<Map<string, string>>(new Map());
+  const selectionStart = useRef<TerminalSelection | null>(null);
   const newSessionModalRef = useRef<NewSessionModalHandle>(null);
   const projectModalRef = useRef<ProjectModalHandle>(null);
   const projectModalInitialRef = useRef({
@@ -2656,6 +2815,7 @@ export default function App() {
     sshRemotePath: "",
     defaultShell: null as ShellChoice | null,
     previewUrl: "",
+    vncConfig: null as VncSessionConfig | null,
     focus: "title" as ProjectModalFocus,
   });
   const pathPickerInitialPathRef = useRef<string | null>(null);
@@ -2678,10 +2838,11 @@ export default function App() {
   const pendingWorkspaceViewSaveRef = useRef<WorkspaceViewStorageV1 | null>(null);
   const [agentIdleTimers] = useState(() => new AgentIdleTimers());
   const commandActivityTimersRef = useRef<Map<string, number>>(new Map());
-  const agentWorkingMapRef = useRef<Map<string, boolean>>(new Map());
+  const workingSessionIds = useRef<Set<string>>(new Set());
   const keyHandlerStateRef = useRef({
     newOpen: false,
     sshManagerOpen: false,
+    vncManagerOpen: false,
     agentShortcutsOpen: false,
     projectOpen: false,
     pathPickerOpen: false,
@@ -2723,9 +2884,11 @@ export default function App() {
   const setSessionsSync = useCallback((updater: React.SetStateAction<Session[]>) => {
     setSessions((prev) => {
       const next = typeof updater === "function" ? updater(prev) : updater;
+      if (sessionsRef.current === next) return next;
       sessionsRef.current = next;
-      sessionIdsRef.current = next.map(s => s.id);
-      sessionByIdRef.current = new Map(next.map(s => [s.id, s]));
+      const byId = new Map<string, Session>();
+      for (const session of next) byId.set(session.id, session);
+      sessionByIdRef.current = byId;
       return next;
     });
   }, []);
@@ -2754,56 +2917,26 @@ export default function App() {
     }
   }, []);
 
-  // Maintenance-free update notifications: quietly check the GitHub latest
-  // release shortly after launch and every 6 hours, toast once per new
-  // version (the status-bar chip stays lit as the ambient reminder).
   useEffect(() => {
-    const NOTIFIED_KEY = "agents-ui-update-notified-version";
-    let disposed = false;
-    const run = async () => {
-      const result = await checkForUpdatesSilently();
-      if (disposed || result.status !== "updateAvailable") return;
-      let notified: string | null = null;
-      try {
-        notified = localStorage.getItem(NOTIFIED_KEY);
-      } catch {
-        // Best-effort: localStorage may be unavailable in some contexts.
-      }
-      if (notified === result.latestVersion) return;
-      try {
-        localStorage.setItem(NOTIFIED_KEY, result.latestVersion);
-      } catch {
-        // Best-effort.
-      }
-      showToast({
-        tone: "info",
-        title: "Update available",
-        message: `Agents UI ${result.latestVersion} has been released.`,
-        duration: 12000,
-        action: { label: "View", onClick: () => setUpdatesOpen(true) },
-      });
-    };
-    const initial = window.setTimeout(() => void run(), 10_000);
-    const interval = window.setInterval(() => void run(), 6 * 60 * 60 * 1000);
-    return () => {
-      disposed = true;
-      window.clearTimeout(initial);
-      window.clearInterval(interval);
-    };
-  }, []);
-
-  useEffect(() => {
-    let cancelled = false;
     void fetchAppInfo();
-
-    return () => {
-      cancelled = true;
-    };
   }, []);
 
-  const clearAgentIdleTimer = useCallback((id: string) => {
+  const watches = useRef(new Map<string, { revision: number; effect: string }>());
+  const watchAgent = useCallback((id: string, effect: string | null) => {
+    const revision = nextMonitorRevision();
+    const idleMs = effect ? getProcessEffectById(effect)?.idleAfterMs ?? 2000 : null;
+    if (effect && idleMs) watches.current.set(id, { revision, effect });
+    else watches.current.delete(id);
+    void invoke("monitor_session", { id, revision, idleMs }).catch(() => {
+      if (watches.current.get(id)?.revision === revision) watches.current.delete(id);
+    });
+  }, []);
+
+  const clearAgentIdleTimer = useCallback((id: string, stop = false) => {
+    const watch = watches.current.get(id);
+    if (watch) watchAgent(id, stop ? null : watch.effect);
     agentIdleTimers.delete(id);
-  }, [agentIdleTimers]);
+  }, [agentIdleTimers, watchAgent]);
 
   const clearCommandActivityTimer = useCallback((id: string) => {
     const existing = commandActivityTimersRef.current.get(id);
@@ -2814,22 +2947,9 @@ export default function App() {
   }, []);
 
   const syncAgentWorkingToState = useCallback(() => {
+    if (agentWorkingSyncTimerRef.current !== null) window.clearTimeout(agentWorkingSyncTimerRef.current);
     agentWorkingSyncTimerRef.current = null;
-    const map = agentWorkingMapRef.current;
-    const nextIds = new Set<string>();
-    for (const [id, working] of map) {
-      if (working) nextIds.add(id);
-    }
-    setAgentWorkingIds((prev) => {
-      if (prev.size === nextIds.size) {
-        let same = true;
-        for (const id of nextIds) {
-          if (!prev.has(id)) { same = false; break; }
-        }
-        if (same) return prev;
-      }
-      return nextIds;
-    });
+    publishWorkingSessions(new Set(workingSessionIds.current));
   }, []);
 
   const [worktreeModalProjectId, setWorktreeModalProjectId] = useState<string | null>(null);
@@ -2864,20 +2984,38 @@ export default function App() {
     agentWorkingSyncTimerRef.current = window.setTimeout(syncAgentWorkingToState, 120);
   }, [syncAgentWorkingToState]);
 
-  const onAgentIdle = useCallback((id: string) => {
-    agentWorkingMapRef.current.set(id, false);
-    scheduleAgentWorkingSync();
+  useEffect(() => {
+    if (!hydrated || !("__TAURI_INTERNALS__" in window) || !/Macintosh|Mac OS X/.test(navigator.userAgent)) return;
+    const live = new Set<string>();
+    for (const session of sessions) {
+      if (session.exited || session.closing || session.sessionKind === "vnc" ||
+          session.connectionState === "reconnecting" || session.connectionState === "disconnected") continue;
+      const effect = session.effectId ?? (session.launchCommand
+        ? detectProcessEffect({ command: session.launchCommand, name: session.name })?.id : null);
+      if (!effect) continue;
+      live.add(session.id);
+      if (watches.current.get(session.id)?.effect !== effect) watchAgent(session.id, effect);
+    }
+    for (const id of watches.current.keys()) {
+      if (live.has(id)) continue;
+      watchAgent(id, null);
+      if (workingSessionIds.current.delete(id)) scheduleAgentWorkingSync();
+      clearSessionAttention(id, ["working"]);
+    }
+  }, [hydrated, sessions, watchAgent, scheduleAgentWorkingSync]);
+
+  const onAgentIdle = useCallback((id: string, native?: AgentTransition) => {
+    if (workingSessionIds.current.delete(id)) scheduleAgentWorkingSync();
 
     // Tier-3 attention classification on working -> quiet transition after a
     // meaningful run (>= 3s) so quick echoes don't spam the queue.
-    const runMs = getWorkingDurationMs(id);
+    const runMs = native?.event.durationMs ?? getWorkingDurationMs(id);
     if (runMs >= 3_000) {
       const classify = () => {
-        if (agentWorkingMapRef.current.get(id)) return;
+        if (workingSessionIds.current.has(id)) return;
         const meta = attentionMetaForSession(id);
         if (!meta.session || meta.session.exited || meta.session.closing) return;
-        const tail = readTerminalTailLines(id, 25);
-        const classified = classifyTerminalNeedsInput(tail);
+        const classified = native?.reason ?? classifyTerminalNeedsInput(readTerminalTailLines(id, 25));
         setSessionAttention(id, classified.needsInput ? "needs_input" : "done", {
           reason: classified.snippet,
           source: "heuristic",
@@ -2890,9 +3028,10 @@ export default function App() {
       // The question may still be queued or unparsed, mostly in a background
       // tab or a hidden window. Read the screen once it is there.
       const term = registry.current.get(id)?.term;
-      if (term) {
-        writeTerminalText(term, outputQueue.take(id));
-        term.write("", classify);
+      if (term && !native?.reason) {
+        outputQueue.afterDrain(id, () => {
+          if (term === registry.current.get(id)?.term) term.write("", classify);
+        });
       } else {
         classify();
       }
@@ -2984,25 +3123,45 @@ export default function App() {
     };
   }, []);
 
+  // Batch history and persisted selection with the focus change. The
+  // effects below also cover restore and programmatic activation paths.
+  const rememberSelection = useCallback((session: Session) => {
+    if (hydratedRef.current) setRecentSessionKeys(prev => rememberSession(prev, session));
+    if (session.temporary) return;
+    lastActiveByProject.current.set(session.projectId, session.id);
+    setActiveSessionByProject(prev => prev[session.projectId] === session.persistId
+      ? prev : { ...prev, [session.projectId]: session.persistId });
+  }, []);
+
   // Change the workspace, project and terminal in a single render. Previews
   // never come through here, so keyboard cycling cannot change the file tree.
   const selectSessionById = useCallback((sessionId: string) => {
     const session = sessionByIdRef.current.get(sessionId);
     if (!session || session.closing || closingSessions.current.has(sessionId)) return;
+    selectionStart.current = sessionId !== activeIdRef.current && registry.current.has(sessionId)
+      ? { id: sessionId, started: performance.now(), project: session.projectId !== activeProjectIdRef.current }
+      : null;
     // The focus-change effect keeps the most recent entry as it is, including
     // a removed shortcut. Choosing the terminal always brings it back.
     setRecentSessionKeys((prev) => setRecentTabDismissed(prev, session, false));
+    rememberSelection(session);
     if (!session.temporary) {
       const workspaceId = projectWorkspaceRef.current[session.projectId];
       if (workspaceId) setActiveWorkspaceId(workspaceId);
       setActiveProjectId(session.projectId);
     }
     setActiveSplitViewId(null);
+    setCanvasSelection({ id: sessionId });
     setActiveId(sessionId);
+    // SessionTerminal handles activation, including a selection made while
+    // occluded. Re-clicking the already active row can still need focus.
+    if (document.hidden) return;
     requestAnimationFrame(() => {
-      if (activeIdRef.current === sessionId && !anyDialogOpen()) registry.current.get(sessionId)?.term.focus();
+      if (activeIdRef.current !== sessionId || document.hidden) return;
+      const term = registry.current.get(sessionId)?.term;
+      if (term && term.textarea !== document.activeElement && !anyDialogOpen()) term.focus();
     });
-  }, []);
+  }, [rememberSelection]);
 
   const jumpToAttentionSession = useCallback((sessionId: string) => {
     if (sessionId === AGENT_PANEL_ATTENTION_ID) {
@@ -3063,59 +3222,21 @@ export default function App() {
 
   const RESIZE_OUTPUT_SUPPRESS_MS = 900;
 
-  const coercePtyDataToString = (data: unknown): string | null => {
-    if (typeof data === "string") return data;
-    if (!data) return null;
-    try {
-      if (data instanceof Uint8Array) {
-        return new TextDecoder().decode(data);
-      }
-      if (data instanceof ArrayBuffer) {
-        return new TextDecoder().decode(new Uint8Array(data));
-      }
-      if (Array.isArray(data) && data.every((x) => typeof x === "number")) {
-        return new TextDecoder().decode(new Uint8Array(data as number[]));
-      }
-    } catch {
-      return null;
-    }
-    return null;
-  };
-
-  const pushPendingData = useCallback((id: string, text: string) => {
-    if (!pendingData.current.has(id) && pendingData.current.size >= MAX_PENDING_SESSIONS) {
-      // Evict the oldest buffer, but never the active session's — dropping the
-      // visible terminal's pre-mount output would be user-visible data loss.
-      let victim: string | undefined;
-      for (const key of pendingData.current.keys()) {
-        if (key !== activeIdRef.current) {
-          victim = key;
-          break;
-        }
-      }
-      if (victim !== undefined) pendingData.current.delete(victim);
-    }
-    const buffer = pendingData.current.get(id) || [];
-    buffer.push(text);
-    if (buffer.length > MAX_PENDING_CHUNKS_PER_SESSION) {
-      buffer.splice(0, buffer.length - MAX_PENDING_CHUNKS_PER_SESSION);
-    }
-    pendingData.current.delete(id);
-    pendingData.current.set(id, buffer);
-  }, []);
-
-  const flushQueuedOutput = useCallback(() => {
-    if (!outputQueue.size) return;
-    outputQueue.flush(activeIdRef.current, splitPaneRef.current?.secondaryId ?? null, (id, text) => {
-      if (closingSessions.current.has(id)) return;
-      const entry = registry.current.get(id);
-      if (entry) writeTerminalText(entry.term, text);
-      else pushPendingData(id, text);
-    }, (id) => {
-      const entry = registry.current.get(id);
-      return entry ? isTerminalBehind(entry.term) : false;
+  const writeOutput = useCallback((id: string, text: string, ops?: number[], through?: number) => {
+    const term = registry.current.get(id)?.term;
+    if (!term || closingSessions.current.has(id)) return;
+    writeTerminalText(term, text, ops, through === undefined ? undefined : () => {
+      if (registry.current.get(id)?.term === term) delivery.parsed(id, through);
     });
-  }, [outputQueue, pushPendingData]);
+  }, [delivery]);
+
+  const flushQueuedOutput = useCallback((betweenFrames = false) => {
+    if (!outputQueue.size) return;
+    outputQueue.flush(activeIdRef.current, splitPaneRef.current?.secondaryId ?? null, writeOutput, id => {
+      const entry = registry.current.get(id);
+      return !entry || isTerminalBehind(entry.term);
+    }, betweenFrames);
+  }, [outputQueue, writeOutput]);
 
   const cancelOutputFlush = useCallback(() => {
     const pending = outputFlushRef.current;
@@ -3125,22 +3246,25 @@ export default function App() {
     outputFlushRef.current = null;
   }, []);
 
-  const scheduleOutputFlush = useCallback(function schedule() {
+  const scheduleOutputFlush = useCallback(function schedule(afterSlice = false) {
     if (outputFlushRef.current !== null) return;
-    const flush = () => {
+    const flush = (betweenFrames: boolean) => {
       // A late pre-wake callback must not clear a newer flush's reservation.
       if (outputFlushRef.current !== pending) return;
       cancelOutputFlush();
-      flushQueuedOutput();
-      if (outputQueue.size) schedule();
+      flushQueuedOutput(betweenFrames);
+      if (outputQueue.hasWritable(registry.current, schedule)) schedule(betweenFrames);
     };
-    // WebKit stops animation frames while the window is hidden or covered.
-    // Keep parsing on a timer so agents can still ask for attention.
+    // Let a continuous backlog use one extra half-budget slice between
+    // display frames. Then yield to painting. The slower fallback still
+    // services the full queue when WebKit stops sending animation frames.
+    const extra = !afterSlice && !document.hidden;
     const pending = {
-      frame: window.requestAnimationFrame(flush),
-      timer: window.setTimeout(flush, OUTPUT_FRAME_TIMEOUT_MS),
+      frame: window.requestAnimationFrame(() => flush(false)),
+      timer: window.setTimeout(() => flush(extra), extra ? OUTPUT_FRAME_SLICE_MS : OUTPUT_FRAME_HIDDEN_MS),
     };
     outputFlushRef.current = pending;
+    if (document.hidden) outputQueue.postHiddenPass(() => flush(false));
   }, [cancelOutputFlush, flushQueuedOutput, outputQueue]);
 
   const resumeQueuedOutput = useCallback(() => {
@@ -3150,6 +3274,11 @@ export default function App() {
     flushQueuedOutput();
     if (outputQueue.size) scheduleOutputFlush();
   }, [cancelOutputFlush, flushQueuedOutput, outputQueue, scheduleOutputFlush]);
+
+  const handleTerminalRegistryChanged = useCallback(() => {
+    if (outputQueue.size) scheduleOutputFlush();
+    setTerminalSearchSessions((prev) => (prev.size === 0 ? prev : new Set(prev)));
+  }, [outputQueue, scheduleOutputFlush]);
 
   const skipEscapeSequence = (data: string, start: number): number => {
     const next = data[start];
@@ -3234,7 +3363,7 @@ export default function App() {
     return false;
   };
 
-  function markAgentWorkingFromOutput(id: string, data: string) {
+  function markAgentWorkingFromOutput(id: string, data: string, meaningful?: boolean) {
     if (!hydratedRef.current) return;
     const session = sessionByIdRef.current.get(id);
     if (!session) return;
@@ -3258,12 +3387,12 @@ export default function App() {
     // Persistent sessions (zellij) can emit background output even when "idle".
     // Avoid re-activating a background persistent session unless it's already marked working
     // (or it's the visible active tab).
-    const currentWorking = agentWorkingMapRef.current.get(id) ?? false;
+    const currentWorking = workingSessionIds.current.has(id);
     if (session.persistent && !currentWorking && activeIdRef.current !== id) return;
-    if (!hasMeaningfulOutput(data)) return;
+    if (!(meaningful ?? hasMeaningfulOutput(data))) return;
 
     if (!currentWorking) {
-      agentWorkingMapRef.current.set(id, true);
+      workingSessionIds.current.add(id);
       markSessionWorking(id, "heuristic");
       scheduleAgentWorkingSync();
     }
@@ -3279,23 +3408,49 @@ export default function App() {
   }, []);
 
   const clearSessionRuntimeBuffers = useCallback((id: string) => {
-    clearAgentIdleTimer(id);
+    clearAgentIdleTimer(id, true);
     clearCommandActivityTimer(id);
-    // delete (not set false) so the map doesn't accrue a permanent key per
-    // session ever opened — all readers use `?? false`, so this is identical.
-    agentWorkingMapRef.current.delete(id);
+    workingSessionIds.current.delete(id);
     lastResizeAtRef.current.delete(id);
-    pendingData.current.delete(id);
     outputQueue.delete(id);
-    pendingSequencedOutputRef.current.delete(id);
-    attachedPtyIdsRef.current.delete(id);
-    lastPtySequenceRef.current.delete(id);
+    delivery.delete(id);
     rendererReplaySnapshotsRef.current.delete(id);
-    replayTruncationNotifiedRef.current.delete(id);
     pendingExitCodes.current.delete(id);
     clearReconnectTimer(id);
     reconnectInFlightRef.current.delete(id);
-  }, [clearAgentIdleTimer, clearCommandActivityTimer, clearReconnectTimer]);
+  }, [clearAgentIdleTimer, clearCommandActivityTimer, clearReconnectTimer, delivery, outputQueue]);
+
+  function retireSessionRuntime(id: string) {
+    setTemporaryClose((prev) => prev?.id === id ? null : prev);
+    const exitTimer = exitedCleanupTimers.current.get(id);
+    if (exitTimer !== undefined) {
+      window.clearTimeout(exitTimer);
+      exitedCleanupTimers.current.delete(id);
+    }
+    clearSessionRuntimeBuffers(id);
+    removeSessionAttention(id);
+    commandLifecycleSessionsRef.current.delete(id);
+    setTerminalSearchSessions((prev) => {
+      if (!prev.has(id)) return prev;
+      const next = new Set(prev);
+      next.delete(id);
+      return next;
+    });
+    // Mark as closing so output/exit handlers ignore stale backend events.
+    const prevTimeout = closingSessions.current.get(id);
+    if (prevTimeout !== undefined) window.clearTimeout(prevTimeout);
+    const cleanupTimeout = window.setTimeout(() => {
+      closingSessions.current.delete(id);
+    }, 10_000);
+    closingSessions.current.set(id, cleanupTimeout);
+  }
+
+  function discardUnattachedTerminal(id: string) {
+    // An idempotent native create can return a PTY already attached elsewhere.
+    if (sessionByIdRef.current.has(id) || closingSessions.current.has(id)) return;
+    retireSessionRuntime(id);
+    void closeSession(id).catch(() => {});
+  }
 
   const markSessionAliveFromOutput = useCallback((id: string) => {
     const current = sessionByIdRef.current.get(id);
@@ -3331,153 +3486,64 @@ export default function App() {
     });
   }, []);
 
-  const deliverPtyOutputText = (id: string, rawData: unknown) => {
-    let text = coercePtyDataToString(rawData);
-    if (!text) return;
-    // Strip echoed Cursor Position Report responses (ESC[row;colR). Replay and
-    // live output intentionally share this exact path so adoption cannot alter
-    // the terminal byte stream relative to normal delivery.
-    if (CPR_RESPONSE_RE.test(text)) {
-      text = text.replace(CPR_RESPONSE_RE_GLOBAL, "");
-      if (!text) return;
-    }
+  const deliverPtyOutputText = (id: string, { data, sequence, meaningful, ops }: PtyChunk) => {
     if (closingSessions.current.has(id)) return;
-
-    markSessionAliveFromOutput(id);
-    markAgentWorkingFromOutput(id, text);
-    outputQueue.push(id, text);
+    // Keep the credit barrier even if the whole packet was an echoed CPR.
+    const text = CPR_RESPONSE_RE.test(data) ? data.replace(CPR_RESPONSE_RE_GLOBAL, "") : data;
+    // History and a late exit tail still go to the original grid. They
+    // cannot make a finished PTY writable or restart its activity monitor.
+    if (text && !sessionByIdRef.current.get(id)?.exited && !pendingExitCodes.current.has(id)) {
+      markSessionAliveFromOutput(id);
+      if (meaningful !== false) markAgentWorkingFromOutput(id, text, meaningful);
+    }
+    const actions = text === data ? ops : undefined;
+    // xterm already schedules a draw. Don't spend another display interval
+    // batching an interactive echo, or let it jump ahead of buffered output.
+    if (text.length <= FOREGROUND_PER_SLICE && (id === activeIdRef.current || id === splitPaneRef.current?.secondaryId)
+        && !outputQueue.has(id)) {
+      const term = registry.current.get(id)?.term;
+      if (term && !isTerminalBehind(term)) {
+        writeOutput(id, text, actions, sequence);
+        return;
+      }
+    }
+    outputQueue.push(id, text, actions, sequence);
     scheduleOutputFlush();
   };
 
-  const bufferSequencedPtyOutput = (event: PtyOutput) => {
-    const existing = pendingSequencedOutputRef.current.get(event.id) ?? {
-      events: [],
-      totalBytes: 0,
-      truncated: false,
-    };
-    existing.events.push(event);
-    existing.totalBytes += event.data.length;
-    while (
-      existing.totalBytes > MAX_PENDING_SEQUENCED_OUTPUT_BYTES_PER_SESSION
-      && existing.events.length > 0
-    ) {
-      const removed = existing.events.shift();
-      if (!removed) break;
-      existing.totalBytes = Math.max(0, existing.totalBytes - removed.data.length);
-      existing.truncated = true;
-    }
-    pendingSequencedOutputRef.current.set(event.id, existing);
-  };
+  function scheduleExitCleanup(id: string) {
+    if (exitedCleanupTimers.current.has(id)) return;
+    const timer = window.setTimeout(() => {
+      exitedCleanupTimers.current.delete(id);
+      // A split pane or canvas companion can be in use without
+      // keyboard focus. Also recheck early exits that predate mount.
+      const tab = sessionByIdRef.current.get(id);
+      if (!tab?.exited || tab.temporary || activeIdRef.current === id ||
+          registry.current.get(id)?.shown || !delivery.drained(id)) return;
+      removeSessionFromState(id);
+      void closeSession(id).catch(() => {});
+    }, 120_000);
+    exitedCleanupTimers.current.set(id, timer);
+  }
 
-  const acceptAttachedPtyOutput = (event: PtyOutput) => {
-    if (!Number.isSafeInteger(event.sequence) || event.sequence <= 0) return;
-    const previous = lastPtySequenceRef.current.get(event.id) ?? 0;
-    if (event.sequence <= previous) return;
-    lastPtySequenceRef.current.set(event.id, event.sequence);
-    deliverPtyOutputText(event.id, event.data);
-  };
+  useEffect(() => delivery.attachAfterMount(sessions, rendererReplaySnapshotsRef.current), [delivery, sessions]);
 
-  const reconcileAttachedPtyAfterRendererReady = (
-    id: string,
-    snapshot: SessionReplaySnapshot | null,
-  ) => {
-    const pending = pendingSequencedOutputRef.current.get(id) ?? null;
-    const events: PtyOutput[] = (snapshot?.replay ?? []).map((chunk) => ({
-      id,
-      persistId: snapshot?.persistId ?? null,
-      sequence: chunk.sequence,
-      data: chunk.data,
-    }));
-    if (pending) events.push(...pending.events);
-    events.sort((a, b) => a.sequence - b.sequence);
-
-    if (
-      (snapshot?.replayTruncated || pending?.truncated)
-      && !replayTruncationNotifiedRef.current.has(id)
-    ) {
-      replayTruncationNotifiedRef.current.add(id);
-      deliverPtyOutputText(id, PTY_REPLAY_TRUNCATED_NOTICE);
-    }
-    for (const event of events) acceptAttachedPtyOutput(event);
-    if (snapshot) {
-      const previous = lastPtySequenceRef.current.get(id) ?? 0;
-      lastPtySequenceRef.current.set(id, Math.max(previous, snapshot.replayThroughSequence));
-    }
-    pendingSequencedOutputRef.current.delete(id);
-  };
-
-  const finalizePtyAttachment = (session: Session) => {
-    if (attachedPtyIdsRef.current.has(session.id)) return;
-    const attachment = session.backendAttachment;
-    if (!attachment) return;
-
-    const readySnapshot = rendererReplaySnapshotsRef.current.get(session.id) ?? null;
-    const pending = pendingSequencedOutputRef.current.get(session.id) ?? null;
-    const events: PtyOutput[] = [];
-    const appendReplay = (chunks: PtyReplayChunk[]) => {
-      for (const chunk of chunks) {
-        events.push({
-          id: session.id,
-          persistId: session.persistId,
-          sequence: chunk.sequence,
-          data: chunk.data,
-        });
-      }
-    };
-    if (readySnapshot) appendReplay(readySnapshot.replay);
-    appendReplay(attachment.replay);
-    if (pending) events.push(...pending.events);
-    events.sort((a, b) => a.sequence - b.sequence);
-
-    const truncated = Boolean(
-      readySnapshot?.replayTruncated
-      || attachment.replayTruncated
-      || pending?.truncated,
-    );
-    if (truncated && !replayTruncationNotifiedRef.current.has(session.id)) {
-      replayTruncationNotifiedRef.current.add(session.id);
-      deliverPtyOutputText(session.id, PTY_REPLAY_TRUNCATED_NOTICE);
-    }
-
-    let lastSequence = lastPtySequenceRef.current.get(session.id) ?? 0;
-    for (const event of events) {
-      if (!Number.isSafeInteger(event.sequence) || event.sequence <= lastSequence) continue;
-      lastSequence = event.sequence;
-      lastPtySequenceRef.current.set(session.id, lastSequence);
-    // Release consumed replay buffers so up to 512 KiB per restored session
-    // does not stay pinned in React state for the lifetime of the session.
-    attachment.replay.length = 0;
-      deliverPtyOutputText(session.id, event.data);
-    }
-    lastSequence = Math.max(
-      lastSequence,
-      readySnapshot?.replayThroughSequence ?? 0,
-      attachment.replayThroughSequence,
-    );
-    lastPtySequenceRef.current.set(session.id, lastSequence);
-    // Release consumed replay buffers so up to 512 KiB per restored session
-    // does not stay pinned in React state for the lifetime of the session.
-    attachment.replay.length = 0;
-    pendingSequencedOutputRef.current.delete(session.id);
-    rendererReplaySnapshotsRef.current.delete(session.id);
-    attachedPtyIdsRef.current.add(session.id);
-  };
-
-  useEffect(() => {
-    for (const session of sessions) finalizePtyAttachment(session);
-  }, [sessions]);
-
-  const active = useMemo(
-    () => sessions.find((s) => s.id === activeId) ?? null,
-    [sessions, activeId],
-  );
+  const activeIsVnc = useMemo(() => {
+    return isVncSession(active);
+  }, [active]);
 
   const activeIsSsh = useMemo(() => {
+    if (isVncSession(active)) {
+      return Boolean(active?.vncConfig?.sshTarget?.trim());
+    }
     return isSshSession(active);
   }, [active]);
 
   const activeSshTarget = useMemo(() => {
     if (!active) return null;
+    if (isVncSession(active)) {
+      return active.vncConfig?.sshTarget?.trim() || null;
+    }
     const stored = active.sshTarget?.trim() ?? "";
     if (stored) return stored;
     return sshTargetFromCommandLine(active.launchCommand ?? active.restoreCommand ?? null);
@@ -3509,9 +3575,10 @@ export default function App() {
       return next;
     });
   }, [activeWorkspaceKey]);
-  // A reconnect is a natural retry point for a failed resolution.
+  // Retry on a reconnect or a return to the project. A failure during
+  // this connection must wait for one of those events or a manual retry.
   useEffect(() => {
-    if (activeRootConnectionState === "connected") retryActiveSshRoot();
+    if (activeRootConnectionState === "connected" && activeSshRootError) retryActiveSshRoot();
   }, [activeRootConnectionState, retryActiveSshRoot]);
   useEffect(() => {
     const curProject = projectByIdRef.current.get(activeProjectId) ?? null;
@@ -3630,145 +3697,63 @@ export default function App() {
     [active, activeIsSsh, activeProjectId, updateActiveWorkspaceView],
   );
 
-  const handleRenameWorkspacePath = useCallback(
-    (fromPath: string, toPath: string) => {
-      updateActiveWorkspaceView((prev) => ({
-        ...prev,
-        codeEditorFsEvent: { type: "rename", from: fromPath, to: toPath, nonce: Date.now() } satisfies CodeEditorFsEvent,
-      }));
-    },
-    [updateActiveWorkspaceView],
-  );
-
-  const handleDeleteWorkspacePath = useCallback(
-    (path: string) => {
-      updateActiveWorkspaceView((prev) => ({
-        ...prev,
-        codeEditorFsEvent: { type: "delete", path, nonce: Date.now() } satisfies CodeEditorFsEvent,
-      }));
-    },
-    [updateActiveWorkspaceView],
-  );
-
-  const workspaceEditorVisible = activeWorkspaceView.codeEditorOpen;
-  const workspaceTreeVisible = activeWorkspaceView.fileExplorerOpen;
-
-  const agentPanelWidthRef = useRef(agentPanelWidth);
-  useEffect(() => { agentPanelWidthRef.current = agentPanelWidth; }, [agentPanelWidth]);
+  const stopWorkspaceResize = useRef<(() => void) | null>(null);
+  useLayoutEffect(() => () => stopWorkspaceResize.current?.(), [
+    activeWorkspaceKey, agentPanelOpen, activeWorkspaceView.codeEditorOpen, activeWorkspaceView.fileExplorerOpen,
+  ]);
 
   const beginWorkspaceResize = useCallback(
-    (mode: "editor" | "tree" | "agent") => (e: React.MouseEvent) => {
-      if (e.button !== 0) return;
-      e.preventDefault();
-      setWorkspaceResizeMode(mode);
-      const editorWidth = workspaceEditorWidthRef.current;
-      const treeWidth = workspaceFileTreeWidthRef.current;
-      workspaceResizeStartRef.current = { x: e.clientX, editorWidth, treeWidth, agentWidth: agentPanelWidthRef.current, projectId: activeProjectId, workspaceKey: activeWorkspaceKey };
-      workspaceResizeDraftRef.current = { editorWidth, treeWidth };
-      document.body.style.cursor = "ew-resize";
-      document.body.style.userSelect = "none";
-    },
-    [activeProjectId, activeWorkspaceKey],
-  );
-
-  useEffect(() => {
-    if (!workspaceResizeMode) return;
-
-    const handleMouseMove = (e: MouseEvent) => {
-      const start = workspaceResizeStartRef.current;
-      const container = workspaceRowRef.current;
-      if (!start || !container) return;
-
-      const dx = e.clientX - start.x;
-      const rect = container.getBoundingClientRect();
-      const containerWidth = rect.width;
-
-      const currentDraft = workspaceResizeDraftRef.current ?? { editorWidth: start.editorWidth, treeWidth: start.treeWidth };
-
-      if (workspaceResizeMode === "editor" && workspaceEditorVisible) {
-        const treeWidth = workspaceTreeVisible ? currentDraft.treeWidth : 0;
-        const max = Math.max(
-          MIN_WORKSPACE_EDITOR_WIDTH,
-          containerWidth - treeWidth - MIN_WORKSPACE_TERMINAL_WIDTH,
-        );
-        const next = Math.min(max, Math.max(MIN_WORKSPACE_EDITOR_WIDTH, start.editorWidth - dx));
-        workspaceResizeDraftRef.current = { ...currentDraft, editorWidth: next };
-        container.style.setProperty("--workspaceEditorWidthPx", `${next}px`);
-        return;
-      }
-
-      if (workspaceResizeMode === "tree" && workspaceTreeVisible) {
-        const editorWidth = workspaceEditorVisible ? currentDraft.editorWidth : 0;
-        const max = Math.max(
-          MIN_WORKSPACE_FILE_TREE_WIDTH,
-          containerWidth - editorWidth - MIN_WORKSPACE_TERMINAL_WIDTH,
-        );
-        const next = Math.min(max, Math.max(MIN_WORKSPACE_FILE_TREE_WIDTH, start.treeWidth - dx));
-        workspaceResizeDraftRef.current = { ...currentDraft, treeWidth: next };
-        container.style.setProperty("--workspaceFileTreeWidthPx", `${next}px`);
-        return;
-      }
-
-      if (workspaceResizeMode === "agent" && start.agentWidth != null) {
-        const max = Math.max(MIN_AGENT_PANEL_WIDTH, containerWidth - MIN_WORKSPACE_TERMINAL_WIDTH);
-        const next = Math.min(MAX_AGENT_PANEL_WIDTH, Math.max(MIN_AGENT_PANEL_WIDTH, Math.min(max, start.agentWidth - dx)));
-        container.style.setProperty("--workspaceAgentWidthPx", `${next}px`);
-      }
-    };
-
-    const handleMouseUp = () => {
-      const draft = workspaceResizeDraftRef.current;
-      const start = workspaceResizeStartRef.current;
-
-      // Agent panel resize — just persist the width from the CSS variable
-      if (workspaceResizeMode === "agent" && start) {
-        const container = workspaceRowRef.current;
-        if (container) {
-          const raw = getComputedStyle(container).getPropertyValue("--workspaceAgentWidthPx");
-          const parsed = parseInt(raw, 10);
-          if (parsed && parsed >= MIN_AGENT_PANEL_WIDTH) {
-            setAgentPanelWidth(parsed);
-          }
+    (mode: "editor" | "tree" | "agent") => (event: React.PointerEvent<HTMLDivElement>) => {
+      if (event.button !== 0 || !event.isPrimary) return;
+      stopWorkspaceResize.current?.();
+      const row = workspaceRowRef.current;
+      const panel = event.currentTarget.nextElementSibling;
+      const terminal = row?.querySelector<HTMLElement>(".terminalPaneStack");
+      if (!row || !terminal || !(panel instanceof HTMLElement)) return;
+      // Use the rendered sizes, including any flex shrink on a small monitor.
+      // Moving a divider must not invalidate inherited styles in every other
+      // pane or force a layout read after each individual pointer move.
+      const start = panel.offsetWidth;
+      const terminalMin = parseFloat(getComputedStyle(terminal).minWidth) || MIN_WORKSPACE_TERMINAL_WIDTH;
+      const min = mode === "tree" ? MIN_WORKSPACE_FILE_TREE_WIDTH :
+        mode === "editor" ? MIN_WORKSPACE_EDITOR_WIDTH : MIN_AGENT_PANEL_WIDTH;
+      const max = Math.min(mode === "agent" ? MAX_AGENT_PANEL_WIDTH : Infinity,
+        start + Math.max(0, terminal.offsetWidth - terminalMin));
+      const saved = panel.style.flexBasis;
+      const releaseTranscript = mode === "agent" ? holdTranscript(panel, true) : undefined;
+      let width = start;
+      row.classList.add("workspaceResizing");
+      stopWorkspaceResize.current = trackDivider(event, "x", delta => {
+        const next = Math.max(min, Math.min(max, Math.round(start - delta)));
+        if (next === width) return;
+        width = next;
+        panel.style.flexBasis = width + "px";
+      }, commit => {
+        stopWorkspaceResize.current = null;
+        row.classList.remove("workspaceResizing");
+        releaseTranscript?.();
+        panel.style.flexBasis = saved;
+        if (!commit || width === start) return;
+        row.dispatchEvent(new Event("paneresizeend"));
+        if (mode === "agent") {
+          setAgentPanelWidth(width);
+          return;
         }
-      } else if (draft && start) {
-        const editorWidth = Math.max(MIN_WORKSPACE_EDITOR_WIDTH, Math.floor(draft.editorWidth));
-        const treeWidth = Math.max(MIN_WORKSPACE_FILE_TREE_WIDTH, Math.floor(draft.treeWidth));
-        setWorkspaceViewByKey((prev) => {
-          let changed = false;
-          const next: Record<string, WorkspaceView> = { ...prev };
-
+        const field = mode === "editor" ? "editorWidth" : "treeWidth";
+        setWorkspaceViewByKey(prev => {
+          const next = { ...prev };
           for (const [key, view] of Object.entries(prev)) {
-            if (view.projectId !== start.projectId) continue;
-            if (view.editorWidth === editorWidth && view.treeWidth === treeWidth) continue;
-            next[key] = { ...view, editorWidth, treeWidth };
-            changed = true;
+            if (view.projectId === activeProjectId && view[field] !== width) next[key] = { ...view, [field]: width };
           }
-
-          const current = prev[start.workspaceKey] ?? createInitialWorkspaceView(start.projectId);
-          if (!prev[start.workspaceKey] || current.editorWidth !== editorWidth || current.treeWidth !== treeWidth) {
-            next[start.workspaceKey] = { ...current, editorWidth, treeWidth };
-            changed = true;
+          if (!prev[activeWorkspaceKey]) {
+            next[activeWorkspaceKey] = { ...createInitialWorkspaceView(activeProjectId), [field]: width };
           }
-
-          return changed ? next : prev;
+          return next;
         });
-      }
-      workspaceResizeStartRef.current = null;
-      workspaceResizeDraftRef.current = null;
-      setWorkspaceResizeMode(null);
-      document.body.style.cursor = "";
-      document.body.style.userSelect = "";
-    };
-
-    document.addEventListener("mousemove", handleMouseMove);
-    document.addEventListener("mouseup", handleMouseUp);
-    return () => {
-      document.removeEventListener("mousemove", handleMouseMove);
-      document.removeEventListener("mouseup", handleMouseUp);
-      document.body.style.cursor = "";
-      document.body.style.userSelect = "";
-    };
-  }, [createInitialWorkspaceView, workspaceEditorVisible, workspaceResizeMode, workspaceTreeVisible]);
+      });
+    },
+    [activeProjectId, activeWorkspaceKey, createInitialWorkspaceView],
+  );
 
   const activeProject = useMemo(
     () => projects.find((p) => p.id === activeProjectId) ?? null,
@@ -3781,6 +3766,57 @@ export default function App() {
   const activeWorkspaceSshTarget = activeWorkspaceIsSsh
     ? activeSshTarget ?? activeProject?.sshTarget?.trim() ?? null
     : null;
+  const workspaceTargetRef = useRef(activeWorkspaceSshTarget);
+  useLayoutEffect(() => {
+    workspaceTargetRef.current = activeWorkspaceSshTarget;
+  }, [activeWorkspaceSshTarget]);
+  const fileEventSeq = useRef(0);
+  const applyWorkspaceFileEvent = useCallback((event: CodeEditorFsEvent) => {
+    updateActiveWorkspaceView(prev => {
+      const request = prev.openFileRequest;
+      const path = changedPath(request?.path, event);
+      return {
+        ...prev,
+        codeEditorFsEvent: event,
+        codeEditorRootDir: changedPath(prev.codeEditorRootDir, event) ?? null,
+        fileExplorerRootDir: changedPath(prev.fileExplorerRootDir, event) ?? null,
+        codeEditorActiveFilePath: changedPath(prev.codeEditorActiveFilePath, event) ?? null,
+        codeEditorPersistedState: updateEditorPaths(prev.codeEditorPersistedState, event),
+        openFileRequest: request && path ? { ...request, path } : null,
+      };
+    });
+    if (active?.temporary) return;
+    const host = activeWorkspaceSshTarget ?? undefined;
+    const drafts = canvasDrafts.current;
+    visitCanvasFiles(activeProjectId, projectByIdRef.current.get(activeProjectId)?.canvas, (key, _, target) => {
+      const draft = drafts.get(key);
+      if (!draft || target !== host) return;
+      const next = updateEditorPaths(draft, event);
+      if (next) drafts.set(key, next);
+      else drafts.delete(key);
+    });
+    updateProjectCanvas(activeProjectId, state => updateCanvasPaths(state, host, event));
+  }, [active?.temporary, activeProjectId, activeWorkspaceSshTarget, updateActiveWorkspaceView, updateProjectCanvas]);
+  const handleRenameWorkspacePath = useCallback((from: string, to: string) => {
+    applyWorkspaceFileEvent({ type: "rename", from, to, nonce: ++fileEventSeq.current });
+  }, [applyWorkspaceFileEvent]);
+  const handleDeleteWorkspacePath = useCallback((path: string) => {
+    applyWorkspaceFileEvent({ type: "delete", path, nonce: ++fileEventSeq.current });
+  }, [applyWorkspaceFileEvent]);
+  const hasUnsavedChanges = useCallback((path: string) => {
+    const affected = (tab: { dirty: boolean; path: string | null }) => tab.dirty && withinPath(tab.path, path);
+    const side = codeEditorPanelRef.current?.workspaceSnapshot() ?? workspaceViewsRef.current[activeWorkspaceKey]?.codeEditorPersistedState;
+    if (side?.tabs.some(affected)) return true;
+    if (active?.temporary) return false;
+    let dirty = false;
+    visitCanvasFiles(activeProjectId, projectByIdRef.current.get(activeProjectId)?.canvas, (key, id, host, current) => {
+      if (dirty || host !== (activeWorkspaceSshTarget ?? undefined)) return;
+      const editor = current ? canvasEditors.current.get(id) : null;
+      const state = editor?.workspaceSnapshot() ?? canvasDrafts.current.get(key);
+      dirty = Boolean(state?.tabs.some(affected));
+    });
+    return dirty;
+  }, [active?.temporary, activeProjectId, activeWorkspaceKey, activeWorkspaceSshTarget]);
   // Only an absolute, resolved remote path is usable as an SSH root; "~/x" and
   // relative project paths are expanded by the root-resolution effect first.
   const activeSshWorkspaceRoot = useMemo(() => {
@@ -3829,11 +3865,6 @@ export default function App() {
     });
   }, [active?.worktree?.path, activeWorkspaceFileRoot, activeWorkspaceIsSsh, retryActiveSshRoot, updateActiveWorkspaceView]);
 
-  const projectSessions = useMemo(
-    () => sortProjectSessionsForSidebar(sessions, activeProjectId),
-    [sessions, activeProjectId],
-  );
-
   // Projects belonging to the active workspace, in their existing order.
   // Unmapped projects fall back to the active workspace so nothing vanishes
   // before the self-heal effect runs.
@@ -3850,21 +3881,38 @@ export default function App() {
           sshTarget: p.sshTarget ?? null,
           sshRemotePath: p.sshRemotePath ?? null,
           branch: null,
+          canvas: p.canvas?.schemaVersion === canvasVersion ? p.canvas : undefined,
+          supportsCanvas: hydrated && (!p.canvas || p.canvas.schemaVersion === canvasVersion),
           previewUrl: p.previewUrl ?? null,
         })),
-    [projects, projectWorkspace, activeWorkspaceId],
+    [projects, projectWorkspace, activeWorkspaceId, hydrated],
   );
 
   const temporarySessions = useMemo(() => sessions.filter((s) => s.temporary && !s.closing), [sessions]);
 
+  const [canvasScreens, setCanvasScreens] = useState(new Map<string, number>());
+  const updateCanvasScreens = useCallback((sessionId: string, count?: number) => {
+    setCanvasScreens((prev) => {
+      if (prev.get(sessionId) === count) return prev;
+      const next = new Map(prev);
+      if (count) next.set(sessionId, count);
+      else next.delete(sessionId);
+      return next;
+    });
+  }, []);
+
   // Sorted sessions per project for the active workspace's tree.
   const sessionsByProject = useMemo(() => {
+    const groups = new Map<string, Session[]>();
+    for (const project of workspaceProjects) groups.set(project.id, []);
+    for (const session of sessions) groups.get(session.projectId)?.push(session);
     const map = new Map<string, SidebarSession[]>();
-    for (const p of workspaceProjects) {
-      map.set(p.id, sortProjectSessionsForSidebar(sessions, p.id));
+    for (const [id, group] of groups) {
+      map.set(id, group.sort(compareSessionsForSidebar).map(session =>
+        session.sessionKind === "vnc" ? { ...session, displayCount: canvasScreens.get(session.id) } : session));
     }
     return map;
-  }, [sessions, workspaceProjects]);
+  }, [sessions, workspaceProjects, canvasScreens]);
 
   const persistentSessionItems = useMemo<PersistentSessionsModalItem[]>(() => {
     if (!persistentSessions.length) return [];
@@ -3905,7 +3953,7 @@ export default function App() {
     const pending = pendingExitCodes.current.get(session.id);
     if (pending === undefined) return session;
     pendingExitCodes.current.delete(session.id);
-    agentWorkingMapRef.current.set(session.id, false);
+    workingSessionIds.current.delete(session.id);
     const reconnectable = isSshSession(session);
     return {
       ...session,
@@ -3918,26 +3966,131 @@ export default function App() {
     };
   }, []);
 
+  // A tab can be closed while its backend is starting or while the
+  // persistent shell is bootstrapping. Never resurrect it or leave a
+  // newly allocated PTY without a renderer to acknowledge its output.
+  function replacementWanted(previous: Session, id: string) {
+    const current = sessionByIdRef.current.get(previous.id);
+    if (current && !current.closing && !closingSessions.current.has(previous.id)
+        && current.persistId === previous.persistId) return true;
+    discardUnattachedTerminal(id);
+    return false;
+  }
+
+  function publishReplacement(current: Session, raw: Session, nextAttempt: number) {
+    const { id } = current;
+    if (!replacementWanted(current, raw.id)) {
+      return;
+    }
+
+    const created = applyPendingExit(raw);
+    if (created.id === id && created.backendAttachment?.adopted) {
+      // A transport error can race a live backend. The existing xterm
+      // already owns that PTY's parser cursor and any uncredited bytes.
+      // Replaying the same grid here would duplicate scrollback.
+      setSessionsSync(prev => prev.map(s =>
+        s.id !== id || s.closing || s.exited ? s : {
+          ...s,
+          exited: created.exited,
+          exitCode: created.exitCode,
+          connectionState: created.connectionState,
+          reconnectAttempt: 0,
+          nextReconnectAt: null,
+          disconnectReason: created.disconnectReason,
+          manualReconnectAvailable: created.manualReconnectAvailable,
+        },
+      ));
+      return;
+    }
+
+    clearSessionRuntimeBuffers(id);
+    commandLifecycleSessionsRef.current.delete(id);
+
+    setSessionsSync((prev) => {
+      const index = prev.findIndex((s) => s.id === id);
+      if (index < 0) return prev;
+      const previous = prev[index];
+      const next = prev.slice();
+      next[index] = {
+        ...previous,
+        ...created,
+        id: created.id,
+        name: previous.name,
+        projectId: previous.projectId,
+        persistId: previous.persistId,
+        persistent: previous.persistent,
+        createdAt: previous.createdAt,
+        pinned: previous.pinned,
+        sidebarOrder: previous.sidebarOrder,
+        launchCommand: previous.worktreeUnavailable ? null : previous.launchCommand ?? created.launchCommand,
+        restoreCommand: previous.worktreeUnavailable ? null : previous.restoreCommand ?? created.restoreCommand,
+        restoreUnavailable: false,
+        worktreeUnavailable: false,
+        sshTarget: previous.restoreUnavailable ? created.sshTarget : previous.sshTarget ?? created.sshTarget,
+        sshRootDir: previous.restoreUnavailable ? created.sshRootDir : previous.sshRootDir ?? created.sshRootDir,
+        sshReportedCwd: null,
+        lastRecordingId: previous.lastRecordingId ?? created.lastRecordingId,
+        symbol: previous.symbol,
+        color: previous.color,
+        shellChoice: previous.shellChoice,
+        // Keep an explicit agent classification (e.g. an SSH-wrapped
+        // claude/codex session whose effect can't be re-detected from the
+        // `ssh …` launch command).
+        effectId: previous.effectId ?? created.effectId,
+        processTag: previous.processTag ?? created.processTag,
+        recordingActive: false,
+        exited: created.exited,
+        closing: false,
+        exitCode: created.exitCode,
+        connectionState: created.connectionState,
+        reconnectAttempt: nextAttempt,
+        nextReconnectAt: null,
+        disconnectReason: created.disconnectReason,
+        manualReconnectAvailable: created.manualReconnectAvailable,
+      };
+      return next;
+    });
+
+    if (lastActiveByProject.current.get(current.projectId) === id) {
+      lastActiveByProject.current.set(current.projectId, created.id);
+    }
+    setSplitViews((prev) => {
+      let changed = false;
+      const next = prev.map((v) => {
+        if (v.aId !== id && v.bId !== id && v.lastFocusedId !== id) return v;
+        changed = true;
+        return {
+          ...v,
+          aId: v.aId === id ? created.id : v.aId,
+          bId: v.bId === id ? created.id : v.bId,
+          lastFocusedId: v.lastFocusedId === id ? created.id : v.lastFocusedId,
+        };
+      });
+      return changed ? next : prev;
+    });
+    setActiveId((prevActive) => (prevActive === id ? created.id : prevActive));
+  }
+
+  type ReconnectOptions = { immediate?: boolean; manual?: boolean; failedAttempt?: number };
   const reconnectSshSessionRef = useRef<
-    (id: string, reason: string, options?: { immediate?: boolean; manual?: boolean }) => void
+    (id: string, reason: string, options?: ReconnectOptions) => void
   >(() => {});
 
   const reconnectSshSession = useCallback(
-    (id: string, reason: string, options?: { immediate?: boolean; manual?: boolean }) => {
+    (id: string, reason: string, options?: ReconnectOptions) => {
       const manual = Boolean(options?.manual);
       const immediate = Boolean(options?.immediate);
       const base = sessionByIdRef.current.get(id) ?? null;
       if (!base) return;
-      if (base.closing || base.worktreeUnavailable) return;
+      if (base.closing || base.restoreUnavailable) return;
       if (!isSshSession(base)) return;
       if (base.manualReconnectAvailable && !manual) return;
       if (!manual && reconnectTimersRef.current.has(id)) return;
-      if (!manual && reconnectInFlightRef.current.has(id)) return;
+      if (reconnectInFlightRef.current.has(id) || closingSessions.current.has(id)) return;
 
       clearReconnectTimer(id);
-      if (manual) reconnectInFlightRef.current.delete(id);
 
-      const previousAttempt = manual ? 0 : Math.max(0, base.reconnectAttempt ?? 0);
+      const previousAttempt = manual ? 0 : options?.failedAttempt ?? base.reconnectAttempt ?? 0;
       const nextAttempt = previousAttempt + 1;
       if (nextAttempt > SSH_RECONNECT_MAX_ATTEMPTS) {
         setSessionsSync((prev) =>
@@ -3989,6 +4142,7 @@ export default function App() {
 
         reconnectInFlightRef.current.add(id);
         let replacementId: string | null = null;
+        let retry: string | null = null;
         try {
           const fallbackCommand =
             current.sshTarget && !current.launchCommand && !current.restoreCommand
@@ -4026,118 +4180,34 @@ export default function App() {
             persistId: current.persistId,
             createdAt: current.createdAt,
             respawn: true,
+            knownReplay: delivery.attached(id) ? [id, false] : undefined,
           });
+          if (!replacementWanted(current, createdRaw.id)) return;
           const created = applyPendingExit(createdRaw);
           replacementId = created.id;
 
           // An idempotent create can return the already-live persistent PTY
           // (for example when a health check races renderer recovery). Never
           // inject its bootstrap command a second time into that session.
-          if (current.persistent && !created.backendAttachment?.adopted) {
+          if (current.persistent && !created.exited && !created.backendAttachment?.adopted) {
             const bootstrap = (restoreCommand ?? launchCommand ?? "").trim();
             if (bootstrap) {
-              await invoke("write_to_session", {
-                id: created.id,
-                data: bootstrap,
-                source: "system",
+              await writeSessionInput(created.id, bootstrap, "system", {
+                canSubmit: () => replacementWanted(current, created.id),
               });
-              await sleep(30);
-              await invoke("write_to_session", { id: created.id, data: "\r", source: "system" });
             }
           }
 
-          if (!sessionByIdRef.current.has(id)) {
-            await closeSession(created.id).catch(() => {});
-            replacementId = null;
-            return;
-          }
-
-          clearSessionRuntimeBuffers(id);
-          commandLifecycleSessionsRef.current.delete(id);
-
-          setSessionsSync((prev) => {
-            const index = prev.findIndex((s) => s.id === id);
-            if (index < 0) return prev;
-            const previous = prev[index];
-            const next = prev.slice();
-            next[index] = {
-              ...previous,
-              ...created,
-              id: created.id,
-              name: previous.name,
-              projectId: previous.projectId,
-              persistId: previous.persistId,
-              persistent: previous.persistent,
-              createdAt: previous.createdAt,
-              launchCommand: previous.launchCommand ?? created.launchCommand,
-              restoreCommand: previous.restoreCommand ?? created.restoreCommand,
-              sshTarget: previous.sshTarget ?? created.sshTarget,
-              sshRootDir: previous.sshRootDir ?? created.sshRootDir,
-              sshReportedCwd: null,
-              lastRecordingId: previous.lastRecordingId ?? created.lastRecordingId,
-              symbol: previous.symbol,
-              // Keep an explicit agent classification (e.g. an SSH-wrapped
-              // claude/codex session whose effect can't be re-detected from the
-              // `ssh …` launch command).
-              effectId: previous.effectId ?? created.effectId,
-              recordingActive: false,
-              exited: false,
-              closing: false,
-              exitCode: null,
-              connectionState: "connected",
-              reconnectAttempt: nextAttempt,
-              nextReconnectAt: null,
-              disconnectReason: null,
-              manualReconnectAvailable: false,
-            };
-            return next;
-          });
-
-          if (!current.temporary) lastActiveByProject.current.set(current.projectId, created.id);
-          setSplitViews((prev) => {
-            let changed = false;
-            const next = prev.map((v) => {
-              if (v.aId !== id && v.bId !== id && v.lastFocusedId !== id) return v;
-              changed = true;
-              return {
-                ...v,
-                aId: v.aId === id ? created.id : v.aId,
-                bId: v.bId === id ? created.id : v.bId,
-                lastFocusedId: v.lastFocusedId === id ? created.id : v.lastFocusedId,
-              };
-            });
-            return changed ? next : prev;
-          });
-          setActiveId((prevActive) => (prevActive === id ? created.id : prevActive));
+          publishReplacement(current, created, nextAttempt);
         } catch (err) {
-          const message = formatError(err);
-          if (replacementId) {
-            await closeSession(replacementId).catch(() => {});
-          }
-          const latest = sessionByIdRef.current.get(id) ?? null;
-          if (!latest || latest.closing) return;
-          if ((latest.reconnectAttempt ?? nextAttempt) >= SSH_RECONNECT_MAX_ATTEMPTS) {
-            setSessionsSync((prev) =>
-              prev.map((s) =>
-                s.id === id
-                  ? {
-                      ...s,
-                      connectionState: "disconnected",
-                      disconnectReason: message || "SSH disconnected.",
-                      manualReconnectAvailable: true,
-                      nextReconnectAt: null,
-                    }
-                  : s,
-              ),
-            );
-            return;
-          }
-          reconnectSshSessionRef.current(id, message || "SSH reconnect failed.", {
-            immediate: false,
-          });
+          if (replacementId) discardUnattachedTerminal(replacementId);
+          retry = formatError(err) || "SSH reconnect failed.";
         } finally {
           reconnectInFlightRef.current.delete(id);
         }
+        // Release the in-flight guard before scheduling the next attempt.
+        // A fast rejection may arrive before React commits the attempt count.
+        if (retry) reconnectSshSessionRef.current(id, retry, { failedAttempt: nextAttempt });
       };
 
       if (delayMs === 0) {
@@ -4151,7 +4221,7 @@ export default function App() {
       }, delayMs);
       reconnectTimersRef.current.set(id, timeout);
     },
-    [applyPendingExit, clearReconnectTimer, clearSessionRuntimeBuffers],
+    [applyPendingExit, clearReconnectTimer, clearSessionRuntimeBuffers, delivery],
   );
 
   reconnectSshSessionRef.current = reconnectSshSession;
@@ -4171,16 +4241,17 @@ export default function App() {
 
       void (async () => {
         try {
-          const backend = await invoke<SessionInfo[]>("list_sessions");
-          const backendIds = new Set(backend.map((s) => s.id));
+          const missing = await missingTerminals(
+            () => sessionByIdRef.current,
+            checkWorkspaceSessions,
+            (id, through) => delivery.recover(id, through),
+          );
+          if (!missing.length) return;
           const missingSsh: string[] = [];
           const missingOther: string[] = [];
           const missingPersistent: string[] = [];
 
-          for (const session of sessionsRef.current) {
-            if (session.exited || session.closing) continue;
-            if ((session.connectionState ?? "connected") === "reconnecting") continue;
-            if (backendIds.has(session.id)) continue;
+          for (const session of missing) {
             if (session.persistent) missingPersistent.push(session.id);
             else if (isSshSession(session)) missingSsh.push(session.id);
             else missingOther.push(session.id);
@@ -4211,7 +4282,7 @@ export default function App() {
           // Re-attach persistent sessions that lost their backend PTY
           for (const id of missingPersistent) {
             const s = sessionByIdRef.current.get(id);
-            if (!s) continue;
+            if (!s || s.exited || s.closing || s.connectionState === "reconnecting") continue;
             try {
               const created = await createSession({
                 projectId: s.projectId,
@@ -4224,16 +4295,9 @@ export default function App() {
                 createdAt: s.createdAt,
                 pinned: s.pinned,
                 sidebarOrder: s.sidebarOrder,
+                knownReplay: delivery.attached(id) ? [id, false] : undefined,
               });
-              setSessionsSync(prev => prev.map(x =>
-                x.id === id
-                  ? {
-                      ...created,
-                      connectionState: created.exited ? created.connectionState : "connected" as const,
-                    }
-                  : x
-              ));
-              setActiveId(prev => prev === id ? created.id : prev);
+              publishReplacement(s, created, 0);
             } catch {
               setSessionsSync(prev => prev.map(x =>
                 x.id === id ? { ...x, exited: true, connectionState: "disconnected" as const, disconnectReason: `Session lost after sleep (${reason}).` } : x
@@ -4252,7 +4316,7 @@ export default function App() {
         }
       })();
     },
-    [clearSessionRuntimeBuffers],
+    [clearSessionRuntimeBuffers, delivery],
   );
 
   runSessionHealthCheckRef.current = runSessionHealthCheck;
@@ -4391,6 +4455,8 @@ export default function App() {
     };
 
     const onVisibility = () => {
+      // Move any existing reservation to the new visibility policy too.
+      resumeQueuedOutput();
       if (document.visibilityState !== "visible") {
         lastActiveAt = Date.now();
         return;
@@ -4423,9 +4489,12 @@ export default function App() {
       scheduleCanvasRecovery("document-resume", { force: true, healthCheck: true, bypassThrottle: true });
     };
     const onWindowResize = () => {
-      const elapsed = Date.now() - lastActiveAt;
-      if (elapsed > SLEEP_DETECTION_GAP_MS) {
-        lastActiveAt = Date.now();
+      // A focused window can go hours without a focus/visibility event.
+      // Only treat a resize as a wake if the watchdog also stopped ticking.
+      // If the watchdog ran first it already scheduled recovery for the gap.
+      const now = Date.now();
+      if (now - lastTimerTickAt > DISPLAY_WAKE_RENDER_GAP_MS && now - lastActiveAt > SLEEP_DETECTION_GAP_MS) {
+        lastActiveAt = now;
         scheduleCanvasRecovery("window-resize-after-idle", { force: true });
       }
     };
@@ -4715,15 +4784,23 @@ export default function App() {
     ],
   );
 
+  const committedSessionIds = useRef<Set<string>>(new Set());
   useEffect(() => {
-    // Dedup guard: if the sessions array has duplicates by id, fix it.
-    // Ref sync is handled by setSessionsSync — this only handles the rare dedup case.
+    // Bulk deletes, persistent-session kills and replacement PTYs can
+    // bypass the individual close button. Compare committed session lists
+    // only. A different project, a hidden window or a pending attachment
+    // must never retire a live parser.
     const seenIds = new Set<string>();
-    let hasDupes = false;
-    for (const s of sessions) {
-      if (seenIds.has(s.id)) { hasDupes = true; break; }
-      seenIds.add(s.id);
+    for (const s of sessions) seenIds.add(s.id);
+    let removed = false;
+    for (const id of committedSessionIds.current) {
+      if (seenIds.has(id) || closingSessions.current.has(id)) continue;
+      retireSessionRuntime(id);
+      removed = true;
     }
+    if (removed) syncAgentWorkingToState();
+    committedSessionIds.current = seenIds;
+    const hasDupes = seenIds.size !== sessions.length;
     if (hasDupes) {
       if (import.meta.env.DEV) {
         console.warn(`[sessions sync] Detected duplicate session IDs — deduplicating`);
@@ -4769,12 +4846,13 @@ export default function App() {
   useLayoutEffect(() => {
     activeIdRef.current = activeId;
     resumeQueuedOutput();
-    // Cancel exited-session auto-cleanup if user switches back to it
-    if (activeId) {
-      const cleanupTimer = exitedCleanupTimers.current.get(activeId);
+    // Both sides of a newly opened split are in use.
+    for (const id of [activeId, splitPane?.secondaryId]) {
+      if (!id) continue;
+      const cleanupTimer = exitedCleanupTimers.current.get(id);
       if (cleanupTimer !== undefined) {
         window.clearTimeout(cleanupTimer);
-        exitedCleanupTimers.current.delete(activeId);
+        exitedCleanupTimers.current.delete(id);
       }
     }
   }, [activeId, splitPane?.secondaryId, resumeQueuedOutput]);
@@ -4952,6 +5030,8 @@ export default function App() {
       return value === "auto" ||
         value === "text" ||
         value === "image" ||
+        value === "model" ||
+        value === "media" ||
         value === "bytes" ||
         value === "markdown" ||
         value === "json" ||
@@ -5036,9 +5116,30 @@ export default function App() {
       return tab;
     }
 
+    function previewEditors(p: Record<string, unknown>) {
+      const editors = new Set([focusedEditor(document.activeElement), codeEditorPanelRef.current]);
+      if (p.path || p.tabId) canvasEditors.current.forEach(editor => editors.add(editor));
+      return Array.from(editors).filter((editor): editor is CodeEditorPanelHandle => !!editor);
+    }
+
+    // Let agents inspect the same preview the user has focused on the canvas.
+    // Normal file, browser and tab management requests keep their own routing.
+    function editorForCapture(p: Record<string, unknown>) {
+      if (p.target !== "browser") {
+        const id = p.tabId ?? p.path;
+        const target = activeWorkspaceProvider() === "ssh" ? workspaceTargetRef.current ?? "" : null;
+        const match = previewEditors(p).find(editor => {
+          const view = editor.modelViewer() ?? editor.mediaViewer();
+          return view && view.target === target && (id == null || view.path === id);
+        });
+        if (match) return match;
+      }
+      return requireWorkspaceEditor();
+    }
+
     function captureScreenshot(p: Record<string, unknown>) {
       try {
-        return requireWorkspaceEditor().captureScreenshot({
+        return editorForCapture(p).captureScreenshot({
           target: p.target === "browser" || p.target === "file_viewer" ? p.target : null,
           tabId: typeof p.tabId === "string" ? p.tabId : null,
           path: typeof p.path === "string" ? p.path : null,
@@ -5092,6 +5193,12 @@ export default function App() {
         const id = p.id as string;
         const session = sessionByIdRef.current.get(id);
         if (session?.temporary && hasTemporaryEdits(session)) throw new Error("Save or discard file changes first.");
+        if (session?.restoreUnavailable || isVncSession(session)) {
+          // Neither has a PTY that could emit a close event for this id.
+          onClose(id);
+          notifyStateChange("sessions.closed", { sessionId: id });
+          return null;
+        }
         await closeSession(id);
         if (session?.temporary) removeSessionFromState(id);
         notifyStateChange("sessions.closed", { sessionId: id });
@@ -5100,8 +5207,11 @@ export default function App() {
       "sessions.rename": (p) => {
         const id = p.id as string;
         const name = p.name as string;
+        const existing = sessionByIdRef.current.get(id);
         setSessionsSync((prev) => prev.map((s) => s.id === id ? { ...s, name } : s));
-        invoke("rename_session", { id, name }).catch(() => {});
+        if (!existing?.restoreUnavailable && !isVncSession(existing)) {
+          invoke("rename_session", { id, name }).catch(() => {});
+        }
         flushPendingSave();
         const s = sessionsRef.current.find((s) => s.id === id);
         notifyStateChange("sessions.renamed", { sessionId: id, name });
@@ -5264,6 +5374,7 @@ export default function App() {
       },
       "projects.delete": async (p) => {
         const id = p.id as string;
+        restoringProjects.current?.remove(id);
         const idsToClose = sessionsRef.current.filter((s) => s.projectId === id).map((s) => s.id);
         for (const sid of idsToClose) {
           await closeSession(sid).catch(() => {});
@@ -5398,15 +5509,11 @@ export default function App() {
           throw new Error("promptId or content is required");
         }
         if (mode === "paste") {
-          await invoke("write_to_session", { id: sessionId, data: prompt.content, source: "user" });
+          await writeSessionInput(sessionId, prompt.content, "user");
         } else {
           const text = prompt.content.replace(/[\r\n]+$/, "");
-          if (text) {
-            await invoke("write_to_session", { id: sessionId, data: text, source: "user" });
-            await sleep(30);
-          }
-          await invoke("write_to_session", { id: sessionId, data: "\r", source: "user" });
-          if (text) onCommandChange(sessionId, text, "input");
+          await writeSessionInput(sessionId, text, "user", { enters: 1 });
+          if (text) onCommandChange(sessionId, text);
         }
         notifyStateChange("prompts.sent", { sessionId, promptId: prompt.id, mode });
         return { sessionId, promptId: prompt.id, mode };
@@ -5632,9 +5739,136 @@ export default function App() {
           path: typeof p.path === "string" ? p.path : null,
         };
         if (typeof p.maxContentLength === "number") input.maxContentLength = p.maxContentLength;
-        return requireWorkspaceEditor().fileViewerSnapshot(input);
+        return editorForCapture(p).fileViewerSnapshot(input);
       },
       "capture.screenshot": captureScreenshot,
+      "model.render_sheet": async (p) => {
+        const root = activeWorkspaceRoot();
+        const target = activeWorkspaceProvider() === "ssh" ? workspaceTargetRef.current ?? "" : null;
+        const editors = previewEditors(p);
+        const { renderModelSheet } = await import("./fileViewer/model/bridge");
+        return renderModelSheet(p, root, target, editors);
+      },
+      // ── vnc ──
+      "vnc.connect": (p) => {
+        const rawHost = typeof p.host === "string" ? p.host : "";
+        const rawPort = typeof p.port === "number" || typeof p.port === "string" ? p.port : 5900;
+        const parsed = parseVncEndpoint(rawHost, rawPort, p.tls === true);
+        if ("error" in parsed) throw new Error(parsed.error);
+        const projectId =
+          typeof p.projectId === "string" && projectsRef.current.some((pr) => pr.id === p.projectId)
+            ? p.projectId
+            : activeProjectIdRef.current;
+        const scaleMode: VncScaleMode =
+          p.scaleMode === "actual" || p.scaleMode === "remote-resize" ? p.scaleMode : "fit";
+        const cfg: VncSessionConfig = {
+          host: parsed.host,
+          port: parsed.port,
+          sshTarget: typeof p.sshTarget === "string" && p.sshTarget.trim() ? p.sshTarget.trim() : null,
+          tls: parsed.tls,
+          username: typeof p.username === "string" && p.username.trim() ? p.username.trim() : null,
+          viewOnly: p.viewOnly === true,
+          scaleMode,
+          shared: true,
+        };
+        const created = createVncSessionObject({
+          projectId,
+          name: typeof p.name === "string" ? p.name : undefined,
+          vncConfig: cfg,
+          initialPassword: typeof p.password === "string" ? p.password : null,
+        });
+        addSessionWithProjectSafeActivation(created);
+        return created;
+      },
+      "vnc.disconnect": (p) => {
+        const sid = typeof p.sessionId === "string" ? p.sessionId : activeIdRef.current;
+        if (!sid) throw new Error("sessionId is required");
+        const entry = vncRegistry.current.get(sid);
+        if (!entry) throw new Error("VNC session not found");
+        entry.disconnect();
+        return { sessionId: sid, status: "disconnected" };
+      },
+      "vnc.status": (p) => {
+        const sid = typeof p.sessionId === "string" ? p.sessionId : activeIdRef.current;
+        if (!sid) throw new Error("no active VNC session");
+        const entry = vncRegistry.current.get(sid);
+        if (!entry) throw new Error("VNC session not found");
+        return { sessionId: sid, ...entry.getStatus() };
+      },
+      "vnc.screenshot": (p) => {
+        const sid = typeof p.sessionId === "string" ? p.sessionId : activeIdRef.current;
+        if (!sid) throw new Error("no active VNC session");
+        const entry = vncRegistry.current.get(sid);
+        if (!entry) throw new Error("VNC session not found");
+        const maxWidth = typeof p.maxWidth === "number" ? p.maxWidth : 1440;
+        const shot = entry.captureScreenshot(maxWidth);
+        if (!shot) throw new Error("VNC framebuffer is not ready for screenshot");
+        return { sessionId: sid, target: "vnc", ...shot };
+      },
+      "vnc.click": (p) => {
+        const sid = typeof p.sessionId === "string" ? p.sessionId : activeIdRef.current;
+        if (!sid) throw new Error("no active VNC session");
+        const entry = vncRegistry.current.get(sid);
+        if (!entry) throw new Error("VNC session not found");
+        const x = Number(p.x);
+        const y = Number(p.y);
+        if (!Number.isFinite(x) || !Number.isFinite(y)) throw new Error("x and y coordinates are required");
+        const button = p.button === "right" || p.button === "middle" ? p.button : "left";
+        const ok = entry.click(x, y, button, p.doubleClick === true);
+        if (!ok) throw new Error("VNC session is not connected");
+        return { ok: true, sessionId: sid, x, y, button };
+      },
+      "vnc.move": (p) => {
+        const sid = typeof p.sessionId === "string" ? p.sessionId : activeIdRef.current;
+        if (!sid) throw new Error("no active VNC session");
+        const entry = vncRegistry.current.get(sid);
+        if (!entry) throw new Error("VNC session not found");
+        const x = Number(p.x);
+        const y = Number(p.y);
+        if (!Number.isFinite(x) || !Number.isFinite(y)) throw new Error("x and y coordinates are required");
+        const ok = entry.move(x, y);
+        if (!ok) throw new Error("VNC session is not connected");
+        return { ok: true, sessionId: sid, x, y };
+      },
+      "vnc.scroll": (p) => {
+        const sid = typeof p.sessionId === "string" ? p.sessionId : activeIdRef.current;
+        if (!sid) throw new Error("no active VNC session");
+        const entry = vncRegistry.current.get(sid);
+        if (!entry) throw new Error("VNC session not found");
+        const x = Number(p.x);
+        const y = Number(p.y);
+        const deltaX = typeof p.deltaX === "number" ? p.deltaX : 0;
+        const deltaY = typeof p.deltaY === "number" ? p.deltaY : 0;
+        if (!Number.isFinite(x) || !Number.isFinite(y)) throw new Error("x and y coordinates are required");
+        const ok = entry.scroll(x, y, deltaX, deltaY);
+        if (!ok) throw new Error("VNC session is not connected");
+        return { ok: true, sessionId: sid, x, y, deltaX, deltaY };
+      },
+      "vnc.type": (p) => {
+        const sid = typeof p.sessionId === "string" ? p.sessionId : activeIdRef.current;
+        if (!sid) throw new Error("no active VNC session");
+        const entry = vncRegistry.current.get(sid);
+        if (!entry) throw new Error("VNC session not found");
+        const text = typeof p.text === "string" ? p.text : "";
+        const ok = entry.typeText(text);
+        if (!ok) throw new Error("VNC session is not connected");
+        return { ok: true, sessionId: sid, length: text.length };
+      },
+      "vnc.key": (p) => {
+        const sid = typeof p.sessionId === "string" ? p.sessionId : activeIdRef.current;
+        if (!sid) throw new Error("no active VNC session");
+        const entry = vncRegistry.current.get(sid);
+        if (!entry) throw new Error("VNC session not found");
+        const key = typeof p.key === "string" ? p.key : "";
+        if (!key) throw new Error("key is required");
+        const action = p.action === "down" || p.action === "up" ? p.action : "press";
+        const modifiers = Array.isArray(p.modifiers)
+          ? p.modifiers.filter((m): m is string => typeof m === "string")
+          : [];
+        const ok = entry.sendKey(key, action, modifiers);
+        if (!ok) throw new Error("VNC session is not connected or key is unrecognized");
+        return { ok: true, sessionId: sid, key, action, modifiers };
+      },
       // ── ui ──
       "ui.state": () => ({
         activeProjectId: activeProjectIdRef.current,
@@ -5893,15 +6127,23 @@ export default function App() {
   }, [hydrated, beginSessionRecording, endSessionRecording]);
 
   useEffect(() => {
+    const previous = projectsRef.current;
     projectsRef.current = projects;
-    projectByIdRef.current = new Map(projects.map((p) => [p.id, p]));
+    const valid = new Map(projects.map(p => [p.id, p]));
+    projectByIdRef.current = valid;
+    if (previous.some(project => !valid.has(project.id))) {
+      // A late panel unmount must not leave the discarded project's
+      // unsaved editor buffers alive until quit.
+      setWorkspaceViewByKey(views => Object.fromEntries(Object.entries(views)
+        .filter(([, view]) => !view.projectId || valid.has(view.projectId))));
+    }
   }, [projects]);
 
   useEffect(() => {
     environmentsRef.current = environments;
   }, [environments]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     activeProjectIdRef.current = activeProjectId;
   }, [activeProjectId]);
 
@@ -5958,6 +6200,7 @@ export default function App() {
     const s = keyHandlerStateRef.current;
     s.newOpen = newOpen;
     s.sshManagerOpen = sshManagerOpen;
+    s.vncManagerOpen = vncManagerOpen;
     s.agentShortcutsOpen = agentShortcutsOpen;
     s.projectOpen = projectOpen;
     s.pathPickerOpen = pathPickerOpen;
@@ -5994,6 +6237,7 @@ export default function App() {
     if (!s) return;
     if (s.temporary) return;
     lastActiveByProject.current.set(s.projectId, s.id);
+    if (activeSessionByProject[s.projectId] === s.persistId) return;
     setActiveSessionByProject((prev) => {
       if (prev[s.projectId] === s.persistId) return prev;
       return { ...prev, [s.projectId]: s.persistId };
@@ -6052,8 +6296,12 @@ export default function App() {
   const terminalPaneSessionsRef = useRef<TerminalPaneSession[]>([]);
   const terminalPaneSessions = useMemo<TerminalPaneSession[]>(() => {
     const next = sessions
-      .map((s) => ({
+      .map((s): TerminalPaneSession => ({
         id: s.id,
+        persistId: s.persistId,
+        temporary: Boolean(s.temporary),
+        manualReconnectAvailable: Boolean(s.manualReconnectAvailable),
+        restoreError: s.restoreUnavailable ? s.disconnectReason : null,
         projectId: s.projectId,
         persistent: s.persistent,
         name: s.name,
@@ -6062,28 +6310,44 @@ export default function App() {
         exited: Boolean(s.exited),
         closing: Boolean(s.closing),
         connectionState: s.connectionState ?? "connected",
+        sessionKind: s.sessionKind,
+        vncConfig: s.vncConfig ?? null,
+        vncLazyConnect: s.vncLazyConnect,
       }));
     const prev = terminalPaneSessionsRef.current;
-    if (
-      prev.length === next.length &&
-      prev.every(
-        (p, i) =>
-          p.id === next[i].id &&
-          p.projectId === next[i].projectId &&
-          p.persistent === next[i].persistent &&
-          p.name === next[i].name &&
-          p.cwd === next[i].cwd &&
-          p.color === next[i].color &&
-          p.exited === next[i].exited &&
-          p.closing === next[i].closing &&
-          p.connectionState === next[i].connectionState,
-      )
-    ) {
-      return prev;
+    let changed = prev.length !== next.length;
+    for (let i = 0; i < next.length; i++) {
+      const session = next[i];
+      const prior = prev[i];
+      if (prior && (Object.keys(session) as (keyof typeof session)[]).every(key => session[key] === prior[key])) {
+        next[i] = prior;
+      } else {
+        changed = true;
+      }
     }
+    if (!changed) return prev;
     terminalPaneSessionsRef.current = next;
     return next;
   }, [sessions]);
+
+  // Mirror only layout metadata at gesture boundaries, before the debounced
+  // disk writer runs. No connection options, terminal output or credentials.
+  const cachedCanvases = useRef(new Map<string, ProjectCanvas>());
+  useLayoutEffect(() => {
+    if (!hydrated || persistenceDisabledReason) return;
+    const cached = cachedCanvases.current;
+    const live = new Set(projects.map((p) => p.id));
+    for (const id of cached.keys()) {
+      if (live.has(id)) continue;
+      dropCanvasCache(id);
+      cached.delete(id);
+    }
+    for (const { id, canvas } of projects) {
+      if (canvas?.schemaVersion !== canvasVersion || cached.get(id) === canvas) continue;
+      cacheCanvas(id, canvas, notifyLocalStorageQuotaExceeded);
+      cached.set(id, canvas);
+    }
+  }, [projects, hydrated, persistenceDisabledReason]);
 
   useEffect(() => {
     // During progressive restore a snapshot would omit the tabs still waiting to launch.
@@ -6102,6 +6366,7 @@ export default function App() {
       prompts,
       environments,
       assets,
+      vncCredentials,
       assetSettings,
       agentShortcutIds,
     };
@@ -6113,7 +6378,7 @@ export default function App() {
       const state = pendingSaveRef.current;
       if (!state || persistencePausedRef.current) return;
       pendingSaveRef.current = null;
-      void savePersistedState(state).catch((err) => {
+      void savePersistedState(state, saveDelayMs > 0).catch((err) => {
         const msg = formatError(err);
         const lower = msg.toLowerCase();
         if (
@@ -6126,28 +6391,68 @@ export default function App() {
         reportError("Failed to save state", err);
       });
     }, saveDelayMs);
-  }, [projects, activeProjectId, activeSessionByProject, persistedSessions, prompts, environments, assets, assetSettings, agentShortcutIds, secureStorageMode, hydrated, persistenceDisabledReason, secureStorageSettingsBusy, sessionRestoreProgress, pausePersistence]);
+  }, [projects, activeProjectId, activeSessionByProject, persistedSessions, prompts, environments, assets, vncCredentials, assetSettings, agentShortcutIds, secureStorageMode, hydrated, persistenceDisabledReason, secureStorageSettingsBusy, sessionRestoreProgress, pausePersistence]);
+
+  const flushWorkspaceViews = useCallback(() => {
+    if (workspaceViewSaveTimerRef.current !== null) {
+      window.clearTimeout(workspaceViewSaveTimerRef.current);
+      workspaceViewSaveTimerRef.current = null;
+    }
+    const state = pendingWorkspaceViewSaveRef.current;
+    if (!state) return true;
+    if (!safeStorageSetItem(STORAGE_WORKSPACE_VIEW_BY_KEY, JSON.stringify(state), notifyLocalStorageQuotaExceeded)) return false;
+    pendingWorkspaceViewSaveRef.current = null;
+    return true;
+  }, []);
 
   useEffect(() => {
     if (!hydrated || persistenceDisabledReason) return;
-    if (workspaceViewSaveTimerRef.current !== null) {
-      window.clearTimeout(workspaceViewSaveTimerRef.current);
-    }
-
+    if (workspaceViewSaveTimerRef.current !== null) window.clearTimeout(workspaceViewSaveTimerRef.current);
     const validProjectIds = new Set(projects.map((p) => p.id));
     pendingWorkspaceViewSaveRef.current = buildWorkspaceViewStorageV1(workspaceViewByKey, validProjectIds);
+    workspaceViewSaveTimerRef.current = window.setTimeout(flushWorkspaceViews, 500);
+  }, [persistenceDisabledReason, hydrated, projects, workspaceViewByKey, flushWorkspaceViews]);
 
-    workspaceViewSaveTimerRef.current = window.setTimeout(() => {
-      workspaceViewSaveTimerRef.current = null;
-      const state = pendingWorkspaceViewSaveRef.current;
-      if (!state) return;
-      safeStorageSetItem(
-        STORAGE_WORKSPACE_VIEW_BY_KEY,
-        JSON.stringify(state),
-        notifyLocalStorageQuotaExceeded,
-      );
-    }, 500);
-  }, [persistenceDisabledReason, hydrated, projects, workspaceViewByKey]);
+  const quitReady = useRef(false);
+  useLayoutEffect(() => {
+    quitReady.current = hydrated && !sessionRestoreProgress && !secureStorageSettingsBusy && !persistenceDisabledReason;
+  }, [hydrated, sessionRestoreProgress, secureStorageSettingsBusy, persistenceDisabledReason]);
+
+  useEffect(() => {
+    let disposed = false;
+    const stop = listen<number>("prepare-quit", async ({ payload: request }) => {
+      if (disposed) return;
+      let saveFailed = !quitReady.current || persistencePausedRef.current;
+      let unsaved = false;
+      try {
+        if (!saveFailed) {
+          flushPendingSave();
+          saveFailed = !flushWorkspaceViews();
+          await savePersistedState.settled();
+        }
+      } catch {
+        saveFailed = true;
+      }
+      try {
+        const projectId = activeProjectIdRef.current;
+        const canvas = projectByIdRef.current.get(projectId)?.canvas;
+        unsaved = hasUnsavedEditors(workspaceViewsRef.current, activeWorkspaceKeyRef.current,
+          codeEditorPanelRef.current, canvasDrafts.current, canvasEditors.current,
+          canvas ? canvasViewKey(projectId, canvas.activeCanvasId) : "");
+      } catch {
+        saveFailed = true;
+      }
+      // Only status flags leave the editor. The native confirmation also
+      // covers a stalled renderer and ignores late replies after Cancel.
+      if (!disposed) await invoke("finish_quit_check", {
+        request, unsaved, saveFailed: saveFailed || !quitReady.current || Boolean(pendingSaveRef.current),
+      }).catch(() => {});
+    }).catch(() => null);
+    return () => {
+      disposed = true;
+      void stop.then(unlisten => unlisten?.());
+    };
+  }, [flushPendingSave, flushWorkspaceViews]);
 
   useEffect(() => {
     if (!hydrated || persistenceDisabledReason) return;
@@ -6156,18 +6461,29 @@ export default function App() {
         STORAGE_PROJECTS_KEY,
         JSON.stringify(projects.map((p) => ({ id: p.id, title: p.title, symbol: p.symbol ?? null, color: p.color ?? null, sshTarget: p.sshTarget ?? null, sshRemotePath: p.sshRemotePath ?? null, previewUrl: p.previewUrl ?? null }))),
       );
+    } catch {
+      // Best-effort: localStorage may be unavailable in some contexts.
+    }
+  }, [persistenceDisabledReason, hydrated, projects]);
+
+  useEffect(() => {
+    if (!hydrated || persistenceDisabledReason) return;
+    try {
       localStorage.setItem(STORAGE_ACTIVE_PROJECT_KEY, activeProjectId);
     } catch {
       // Best-effort: localStorage may be unavailable in some contexts.
     }
-  }, [persistenceDisabledReason, activeProjectId, hydrated, projects]);
+  }, [persistenceDisabledReason, activeProjectId, hydrated]);
 
   // Keep the live history usable even when saving is paused. Only regular
   // sessions go to local storage and the native tray.
   useEffect(() => {
     if (!hydrated || !activeId) return;
     const session = sessionByIdRef.current.get(activeId);
-    if (session && !session.closing) setRecentSessionKeys((prev) => rememberSession(prev, session));
+    if (session && !session.closing && (recentSessionKeys[0]?.projectId !== session.projectId ||
+        recentSessionKeys[0]?.persistId !== session.persistId)) {
+      setRecentSessionKeys(prev => rememberSession(prev, session));
+    }
   }, [hydrated, activeId]);
 
   useEffect(() => {
@@ -6202,7 +6518,8 @@ export default function App() {
   }, []);
   useLayoutEffect(() => { recentSessionsRef.current = recentSessions; }, [recentSessions]);
 
-  const trayStatus = useMemo(() => {
+  const getTrayStatus = useCallback(() => {
+    const agentWorkingIds = workingSessions();
     let runningCount = 0;
     let sessionsOpen = 0;
     let recordingCount = 0;
@@ -6226,29 +6543,36 @@ export default function App() {
       activeProject: active?.temporary ? "Temporary" : activeProject?.title ?? null,
       activeSession: active?.name ?? null,
     };
-  }, [active?.name, activeProject?.title, sessions, agentWorkingIds]);
+  }, [active?.name, active?.temporary, activeProject?.title, sessions]);
 
   const lastTrayStatusRef = useRef<string | null>(null);
   const trayStatusTimerRef = useRef<number | null>(null);
   useEffect(() => {
     if (!hydrated) return;
-    const key = JSON.stringify(trayStatus);
-    if (lastTrayStatusRef.current === key) return;
-    lastTrayStatusRef.current = key;
-    if (trayStatusTimerRef.current !== null) {
-      window.clearTimeout(trayStatusTimerRef.current);
-    }
-    trayStatusTimerRef.current = window.setTimeout(() => {
-      trayStatusTimerRef.current = null;
-      void invoke("set_tray_status", {
-        workingCount: trayStatus.runningCount,
-        sessionsOpen: trayStatus.sessionsOpen,
-        activeProject: trayStatus.activeProject,
-        activeSession: trayStatus.activeSession,
-        recordingCount: trayStatus.recordingCount,
-      }).catch(() => {});
-    }, 250);
-  }, [trayStatus, hydrated]);
+    const sync = () => {
+      const trayStatus = getTrayStatus();
+      const key = JSON.stringify(trayStatus);
+      if (lastTrayStatusRef.current === key) return;
+      lastTrayStatusRef.current = key;
+      if (trayStatusTimerRef.current !== null) {
+        window.clearTimeout(trayStatusTimerRef.current);
+      }
+      trayStatusTimerRef.current = window.setTimeout(() => {
+        trayStatusTimerRef.current = null;
+        void invoke("set_tray_status", {
+          workingCount: trayStatus.runningCount,
+          sessionsOpen: trayStatus.sessionsOpen,
+          activeProject: trayStatus.activeProject,
+          activeSession: trayStatus.activeSession,
+          recordingCount: trayStatus.recordingCount,
+        }).catch(() => {
+          if (lastTrayStatusRef.current === key) lastTrayStatusRef.current = null;
+        });
+      }, 250);
+    };
+    sync();
+    return subscribeWorkingSessions(sync);
+  }, [getTrayStatus, hydrated]);
 
   const trayRecentSessions = useMemo<TrayRecentSession[]>(() => {
     const titles = new Map(projects.map((p) => [p.id, p.title]));
@@ -6265,7 +6589,9 @@ export default function App() {
     const key = JSON.stringify(trayRecentSessions);
     if (lastTrayRecentsRef.current === key) return;
     lastTrayRecentsRef.current = key;
-    void invoke("set_tray_recent_sessions", { sessions: trayRecentSessions }).catch(() => {});
+    void invoke("set_tray_recent_sessions", { sessions: trayRecentSessions }).catch(() => {
+      if (lastTrayRecentsRef.current === key) lastTrayRecentsRef.current = null;
+    });
   }, [trayRecentSessions, hydrated]);
 
   useEffect(() => {
@@ -6315,9 +6641,9 @@ export default function App() {
   }, [hydrated, pendingTrayAction, quickStart, selectSessionById, jumpToNextAttention]);
 
   useEffect(() => {
-    if (!sshManagerOpen) return;
+    if (!sshManagerOpen && !vncManagerOpen) return;
     void refreshSshHosts();
-  }, [sshManagerOpen]);
+  }, [sshManagerOpen, vncManagerOpen]);
 
   useEffect(() => {
     if (!hydrated) return;
@@ -6341,6 +6667,7 @@ export default function App() {
       anyDialogOpen() ||
       ks.newOpen ||
       ks.sshManagerOpen ||
+      ks.vncManagerOpen ||
       ks.agentShortcutsOpen ||
       ks.projectOpen ||
       ks.pathPickerOpen ||
@@ -6376,10 +6703,17 @@ export default function App() {
         return;
       }
       if (target?.closest(".codeEditorPanel")) {
-        codeEditorPanelRef.current?.closeActiveTab();
+        focusedEditor(target)?.closeActiveTab();
         return;
       }
       if (isTextEditingTarget(target)) return;
+      // A companion owns its own close action. Never close the last active
+      // shell just because a note, file tree or preview is in front.
+      const closeWidget = document.querySelector<HTMLButtonElement>(".canvasWindow[data-front] .canvasCloseWidget");
+      if (closeWidget) {
+        closeWidget.click();
+        return;
+      }
       const activeId = activeIdRef.current;
       if (activeId) handleCloseSession(activeId);
     },
@@ -6395,7 +6729,7 @@ export default function App() {
 
       const ks = keyHandlerStateRef.current;
       const {
-        newOpen, sshManagerOpen, agentShortcutsOpen, projectOpen,
+        newOpen, sshManagerOpen, vncManagerOpen, agentShortcutsOpen, projectOpen,
         pathPickerOpen, confirmDeleteProjectOpen, confirmDeleteRecordingId,
         confirmDeletePromptId, confirmDeleteEnvironmentId, confirmDeleteAssetId,
         applyAssetRequest, replayOpen, recordPromptOpen, recordingsOpen,
@@ -6473,6 +6807,12 @@ export default function App() {
       // Match the declarative keymap once; dispatch on the binding id below.
       const binding = matchBinding(e, isMac);
       const shortcutTarget = eventTargetElement(e);
+      // When a VNC canvas has explicit keyboard capture enabled, forward all
+      // shortcuts to the remote desktop (⌃⌥Esc is handled by SessionVnc to release).
+      if (shortcutTarget?.closest('.vncRoot[data-vnc-captured="true"]')) {
+        return;
+      }
+      const isVncTarget = Boolean(shortcutTarget?.closest(".vncRoot"));
       const isEditingText = isTextEditingTarget(shortcutTarget);
       const isCodeEditorTarget = Boolean(shortcutTarget?.closest(".codeEditorPanel"));
       // Finder's Go to Folder shortcut applies while the tree has focus.
@@ -6532,12 +6872,13 @@ export default function App() {
         }
 
       if (binding === "terminal.search") {
+        if (isVncTarget) return;
         const activeEl = document.activeElement;
         const inCodeEditor = isMac && activeEl instanceof Element && Boolean(activeEl.closest(".codeEditorPanel"));
         if (inCodeEditor) {
           const now = Date.now();
           if (now - terminalSearchTriggerAtRef.current < 180) return;
-          const ran = codeEditorPanelRef.current?.openFind() ?? false;
+          const ran = focusedEditor(activeEl)?.openFind() ?? false;
           if (ran) {
             terminalSearchTriggerAtRef.current = now;
             e.preventDefault();
@@ -6656,7 +6997,7 @@ export default function App() {
             return;
           }
           if (confirmDeleteProjectOpen) {
-            setConfirmDeleteProjectOpen(false);
+            setDeleteProjectId(null);
             return;
           }
           if (projectOpen) {
@@ -6665,6 +7006,10 @@ export default function App() {
           }
           if (sshManagerOpen) {
             setSshManagerOpen(false);
+            return;
+          }
+          if (vncManagerOpen) {
+            setVncManagerOpen(false);
             return;
           }
           if (worktreeModalOpen) {
@@ -6874,6 +7219,18 @@ export default function App() {
     showToast({ message, duration: timeoutMs });
   }, []);
 
+  useEffect(() => {
+    if (!hydrated || !persistenceDisabledReason) return;
+    const id = showToast({
+      tone: "warning", title: "Saving paused", message: persistenceDisabledReason,
+      action: { label: "Open Activity", onClick: () => {
+        setActivityCenterAutoOpenSource(null);
+        setActivityCenterOpen(true);
+      } },
+    });
+    return () => dismissToast(id);
+  }, [hydrated, persistenceDisabledReason]);
+
   // The backend emits this when a session's requested shell couldn't be launched
   // and it fell back to the default — surface it as a non-fatal toast.
   useEffect(() => {
@@ -6912,82 +7269,6 @@ export default function App() {
       if (unlisten) unlisten();
     };
   }, [jumpToAttentionSession, jumpToNextAttention]);
-
-  const runBackgroundAgentPrompt = useCallback(
-    async (
-      prompt: string,
-      settings: AgentLaunchSettings,
-      options?: {
-        onOutputLine?: (line: string) => void;
-      },
-    ) => {
-      const runId = `bg-agent-${makeId()}`;
-      const stderrLines: string[] = [];
-      let resolveDone: (() => void) | null = null;
-      let rejectDone: ((error: Error) => void) | null = null;
-      let unlistenOutput: (() => void) | null = null;
-      let unlistenDone: (() => void) | null = null;
-      let unlistenStderr: (() => void) | null = null;
-
-      const completion = new Promise<void>((resolve, reject) => {
-        resolveDone = resolve;
-        rejectDone = (error: Error) => reject(error);
-      });
-
-      const cleanup = () => {
-        if (unlistenOutput) {
-          unlistenOutput();
-          unlistenOutput = null;
-        }
-        if (unlistenDone) {
-          unlistenDone();
-          unlistenDone = null;
-        }
-        if (unlistenStderr) {
-          unlistenStderr();
-          unlistenStderr = null;
-        }
-      };
-
-      try {
-        const handleOutput = options?.onOutputLine;
-        unlistenOutput = await listen<AgentOutputPayload>("agent-output", (event) => {
-          if (event.payload.runId !== runId) return;
-          handleOutput?.(event.payload.data);
-        });
-
-        unlistenStderr = await listen<AgentStderrPayload>("agent-stderr", (event) => {
-          if (event.payload.runId !== runId) return;
-          stderrLines.push(event.payload.data);
-        });
-
-        unlistenDone = await listen<AgentDonePayload>("agent-done", (event) => {
-          if (event.payload.runId !== runId) return;
-          cleanup();
-          if (event.payload.exitCode === 0) {
-            resolveDone?.();
-            return;
-          }
-          const stderr = stderrLines.join("\n").trim();
-          const exitCode =
-            event.payload.exitCode == null ? "unknown" : String(event.payload.exitCode);
-          rejectDone?.(new Error(stderr || `Agent exited with code ${exitCode}`));
-        });
-
-        await invoke<string>("start_agent_prompt", {
-          prompt,
-          settings,
-          runId,
-        });
-
-        await completion;
-      } catch (err) {
-        cleanup();
-        throw err;
-      }
-    },
-    [],
-  );
 
   function openSecureStorageSettings() {
     setSecureStorageSettingsError(null);
@@ -7030,6 +7311,7 @@ export default function App() {
       prompts,
       environments,
       assets,
+      vncCredentials,
       assetSettings,
       agentShortcutIds,
     };
@@ -7047,8 +7329,8 @@ export default function App() {
       setSecureStorageMode(nextMode);
       setSecureStorageSettingsOpen(false);
       showNotice(nextMode === "keychain"
-        ? "Keychain encryption enabled for environments, assets and new recording inputs."
-        : "Environments, assets and new recording inputs will be stored unencrypted.", 10000);
+        ? "Keychain encryption enabled for environments, assets, saved VNC passwords and new recording inputs."
+        : "Environments, assets, saved VNC passwords and new recording inputs will be stored unencrypted.", 10000);
     } catch (err) {
       setSecureStorageSettingsError(formatError(err));
     } finally {
@@ -7060,10 +7342,10 @@ export default function App() {
     if (loadFailedRef.current || secureStorageRetryingRef.current) return;
     secureStorageRetryingRef.current = true;
     setSecureStorageRetrying(true);
-    showNotice(
-      "Allow Keychain access to unlock your saved environments and asset templates.",
-      20000,
-    );
+    const notice = showToast({
+      message: "Allow Keychain access to unlock your environments, asset templates and VNC passwords.",
+      duration: 20000,
+    });
     await new Promise<void>((resolve) => window.requestAnimationFrame(() => resolve()));
     try {
       await invoke("reset_secure_storage");
@@ -7071,13 +7353,18 @@ export default function App() {
       if (lockedItemsRef.current) {
         const refreshed = await invoke<PersistedStateV1 | null>("load_persisted_state", { unlock: true });
         if (!refreshed || refreshed.schemaVersion !== 1 || hasLockedItems(refreshed)) {
-          throw new Error("Unable to unlock all saved environments and assets.");
+          throw new Error("Unable to unlock all saved environments, assets and VNC passwords.");
         }
-        // Validate both collections before committing either one.
+        // Validate every collection before committing any changes.
         const unlockedAssets = unlockContent(assets, refreshed.assets ?? []);
         const unlockedEnvironments = unlockContent(environments, refreshed.environments ?? []);
+        const unlockedVncCreds = unlockContent(
+          vncCredentials.map((c) => ({ ...c, content: c.password })),
+          (refreshed.vncCredentials ?? []).map((c) => ({ ...c, content: c.password })),
+        ).map(({ content, ...rest }) => ({ ...rest, password: content }));
         setAssets(unlockedAssets);
         setEnvironments(unlockedEnvironments);
+        setVncCredentials(unlockedVncCreds);
         setSecureStorageMode("keychain");
         lockedItemsRef.current = false;
       }
@@ -7088,10 +7375,11 @@ export default function App() {
     } catch (err) {
       pausePersistence(`Secure storage is locked (changes won't be saved): ${formatError(err)}`);
     } finally {
+      dismissToast(notice);
       secureStorageRetryingRef.current = false;
       setSecureStorageRetrying(false);
     }
-  }, [assets, environments, pausePersistence, showNotice]);
+  }, [assets, environments, vncCredentials, pausePersistence, showNotice]);
 
   const handleCopySshCommand = useCallback(async (text: string) => {
     const ok = await copyToClipboard(text);
@@ -7423,14 +7711,7 @@ export default function App() {
 
   const getTerminalText = useCallback((sessionId: string): string => {
     const entry = registry.current.get(sessionId);
-    if (!entry) return "";
-    const buf = entry.term.buffer.active;
-    const lines: string[] = [];
-    for (let i = 0; i < buf.length; i++) {
-      const line = buf.getLine(i);
-      if (line) lines.push(line.translateToString(true));
-    }
-    return lines.join("\n");
+    return entry ? visibleHistory(entry.term.buffer.active) : "";
   }, []);
 
   function requestDeleteRecording(recordingId: string) {
@@ -7554,7 +7835,7 @@ export default function App() {
     if (mode === "paste") {
       try {
         registry.current.get(sessionId)?.term.focus();
-        await invoke("write_to_session", { id: sessionId, data: prompt.content, source: "user" });
+        await writeSessionInput(sessionId, prompt.content, "user");
       } catch (err) {
         reportError("Failed to send prompt", err);
       }
@@ -7564,21 +7845,11 @@ export default function App() {
     const text = prompt.content.replace(/[\r\n]+$/, "");
     try {
       registry.current.get(sessionId)?.term.focus();
-      if (text) {
-        // Check if the terminal app has enabled bracketed paste mode.
-        // If so, wrap text in paste markers so the app treats it as an
-        // atomic paste rather than character-by-character raw input.
-        const entry = registry.current.get(sessionId);
-        const useBracketedPaste = entry?.term.modes.bracketedPasteMode ?? false;
-        const payload = useBracketedPaste
-          ? `\x1b[200~${text}\x1b[201~`
-          : text;
-        await invoke("write_to_session", { id: sessionId, data: payload, source: "user" });
-      }
-      if (text) await sleep(50);
-      await invoke("write_to_session", { id: sessionId, data: "\r", source: "user" });
+      const bracketed = registry.current.get(sessionId)?.term.modes.bracketedPasteMode;
+      const payload = text && bracketed ? `\x1b[200~${text}\x1b[201~` : text;
+      await writeSessionInput(sessionId, payload, "user", { delayMs: 50 });
       clearSessionAttention(sessionId, ["needs_input", "error", "done"]);
-      if (text) onCommandChange(sessionId, text, "input");
+      if (text) onCommandChange(sessionId, text);
     } catch (err) {
       reportError("Failed to send prompt", err);
     }
@@ -7940,18 +8211,7 @@ export default function App() {
       const trailing = newlineMatch?.[0] ?? "";
       const body = trailing ? chunk.slice(0, -trailing.length) : chunk;
 
-      if (body) {
-        await invoke("write_to_session", { id: targetId, data: body, source: "system" });
-      }
-
-      if (trailing) {
-        if (body) await sleep(30);
-        const enterCount = trailing.replace(/[^\r\n]/g, "").length;
-        for (let i = 0; i < enterCount; i++) {
-          await invoke("write_to_session", { id: targetId, data: "\r", source: "system" });
-          if (i < enterCount - 1) await sleep(10);
-        }
-      }
+      await writeSessionInput(targetId, body, "system", { enters: trailing.length });
 
       setReplayIndex((i) => i + 1);
     } catch (err) {
@@ -8033,184 +8293,128 @@ export default function App() {
       }
 
       if (isSshSession(session)) {
-        reconnectSshSessionRef.current(
-          id,
-          `${operation} failed${errorMessage ? `: ${errorMessage}` : ""}`,
-          { immediate: true },
-        );
+        if (session.connectionState === "reconnecting") return;
+        const reconnect = () => {
+          const current = sessionByIdRef.current.get(id);
+          if (!current || current.exited || current.closing || current.connectionState === "reconnecting") return;
+          reconnectSshSessionRef.current(
+            id,
+            `${operation} failed${errorMessage ? `: ${errorMessage}` : ""}`,
+            { immediate: true },
+          );
+        };
+        // A write can race EOF while the final read is still in flight.
+        // Let the ordered exit callback reconnect after the parser catches up.
+        void checkWorkspaceSessions([id]).then(([failure]) => {
+          if (failure?.[1] != null) delivery.recover(id, failure[1]);
+          else reconnect();
+        }, reconnect);
         return;
       }
 
       runSessionHealthCheckRef.current("transport-error", true);
     },
-    [],
+    [delivery],
   );
 
-  const onCwdChange = useCallback((id: string, cwd: string) => {
-    if (cwd.length === 0) return;
-
+  const onShellStatus = useCallback((id: string, status: ShellStatus) => {
+    const { cwd, command } = status;
+    if (closingSessions.current.has(id)) return;
     const existing = sessionByIdRef.current.get(id);
-    const isDirectAgentLaunch = Boolean(
-      existing?.launchCommand && existing?.effectId && getProcessEffectById(existing.effectId),
-    );
-    const hasExplicitCommandLifecycle = commandLifecycleSessionsRef.current.has(id);
-    if (!hasExplicitCommandLifecycle && !isDirectAgentLaunch) {
-      // Fallback for terminals that only expose cwd updates: treat this as prompt-ready.
+    if (status.lifecycle) commandLifecycleSessionsRef.current.add(id);
+    // CWD is a prompt signal only for shells without explicit lifecycle
+    // events. A command in the same write can supersede that signal.
+    const atPrompt = status.prompt || (status.cwdAfterCommand &&
+      !commandLifecycleSessionsRef.current.has(id) &&
+      !(existing?.launchCommand && existing.effectId && getProcessEffectById(existing.effectId)));
+
+    if (command || atPrompt) {
       clearAgentIdleTimer(id);
       clearCommandActivityTimer(id);
-      agentWorkingMapRef.current.set(id, false);
-      scheduleAgentWorkingSync();
+      if (workingSessionIds.current.delete(id)) scheduleAgentWorkingSync();
     }
 
+    const processTag = command && !atPrompt ? commandTagFromCommandLine(command.text) : null;
+    const effect = command ? detectProcessEffect({ command: command.text }) : null;
     updateSessionById(id, (s) => {
-      if (isSshSession(s)) {
-        const reported = isAbsoluteSshPath(cwd) ? cwd : null;
-        if (s.sshReportedCwd !== reported) s = { ...s, sshReportedCwd: reported };
-      }
-      const nextCwd = s.cwd !== cwd ? cwd : s.cwd;
-      if (hasExplicitCommandLifecycle || (s.launchCommand && s.effectId && getProcessEffectById(s.effectId))) {
-        return nextCwd === s.cwd ? s : { ...s, cwd: nextCwd };
-      }
-      if (nextCwd === s.cwd && !s.effectId && !(s.runningCommand ?? "").trim() && !s.processTag) return s;
-      return { ...s, cwd: nextCwd, effectId: null, processTag: null, runningCommand: null };
-    });
-  }, [clearAgentIdleTimer, clearCommandActivityTimer, scheduleAgentWorkingSync, updateSessionById]);
-
-  const onCommandChange = useCallback((id: string, commandLine: string, source: "osc" | "osc133" | "input" = "input") => {
-    const trimmed = commandLine.trim();
-
-    if (source === "osc" || source === "osc133") {
-      if (source === "osc133") {
-        commandLifecycleSessionsRef.current.add(id);
-      }
-
-      // Shell integration sends an empty command when the prompt is shown again.
-      // Treat this as "no foreground command running" (back at prompt).
-      if (!trimmed) {
-        clearAgentIdleTimer(id);
-        clearCommandActivityTimer(id);
-        agentWorkingMapRef.current.set(id, false);
-        scheduleAgentWorkingSync();
-        updateSessionById(id, (s) => {
-          if (!s.effectId && !(s.runningCommand ?? "").trim()) return s;
-          return { ...s, effectId: null, processTag: null, runningCommand: null };
-        });
-        return;
-      }
-
-      const effect = detectProcessEffect({ command: trimmed, name: null });
-      const nextEffectId = effect?.id ?? null;
-      clearAgentIdleTimer(id);
-      clearCommandActivityTimer(id);
-      agentWorkingMapRef.current.set(id, false);
-      scheduleAgentWorkingSync();
-      // A multi-line command read from the screen includes continuation prompts.
-      // Never run an inexact copy of it at the next launch.
-      const exact = source === "osc" || !trimmed.includes("\n");
-      updateSessionById(id, (s) => {
-        const nextRestoreCommand = effect && exact && !s.persistent && !s.temporary ? trimmed : null;
-        const nextProcessTag = commandTagFromCommandLine(trimmed);
-        if (
-          s.effectId === nextEffectId &&
-          (s.restoreCommand ?? null) === nextRestoreCommand &&
-          (s.runningCommand ?? null) === trimmed &&
-          (s.processTag ?? null) === nextProcessTag
-        ) {
-          return s;
-        }
-        return {
-          ...s,
-          effectId: nextEffectId,
-          restoreCommand: nextRestoreCommand,
-          processTag: nextProcessTag,
-          runningCommand: trimmed,
-        };
-      });
-      scheduleRunningCommandActivityTimeout(id);
-      return;
-    }
-
-    if (!trimmed) return;
-
-    // If the session already has an agent effect, the user is sending a prompt
-    // to the agent, not starting a new shell command.  Preserve the existing
-    // effectId / restoreCommand / runningCommand so agent-activity tracking
-    // keeps working.
-    const existing = sessionByIdRef.current.get(id);
-    if (existing?.effectId && getProcessEffectById(existing.effectId)) {
-      return;
-    }
-
-    const effect = detectProcessEffect({ command: trimmed, name: null });
-    const nextEffectId = effect?.id ?? null;
-    clearAgentIdleTimer(id);
-    clearCommandActivityTimer(id);
-    agentWorkingMapRef.current.set(id, false);
-    scheduleAgentWorkingSync();
-    updateSessionById(id, (s) => {
-      const nextRestoreCommand = effect && !s.persistent && !s.temporary ? trimmed : null;
-      const nextProcessTag = commandTagFromCommandLine(trimmed);
-      if (
-        s.effectId === nextEffectId &&
-        (s.restoreCommand ?? null) === nextRestoreCommand &&
-        (s.runningCommand ?? null) === trimmed &&
-        (s.processTag ?? null) === nextProcessTag
-      )
-        return s;
-      return {
-        ...s,
-        effectId: nextEffectId,
-        restoreCommand: nextRestoreCommand,
-        processTag: nextProcessTag,
-        runningCommand: trimmed,
+      const sshReportedCwd = cwd && isSshSession(s)
+        ? isAbsoluteSshPath(cwd) ? cwd : null
+        : s.sshReportedCwd;
+      const next = {
+        cwd: cwd ?? s.cwd,
+        sshReportedCwd,
+        restoreCommand: command
+          ? effect && command.exact && !s.persistent && !s.temporary ? command.text : null
+          : s.restoreCommand,
+        runningCommand: atPrompt ? null : command?.text ?? s.runningCommand,
+        processTag: atPrompt ? null : command ? processTag : s.processTag,
+        effectId: atPrompt ? null : command ? effect?.id ?? null : s.effectId,
       };
+      if (s.cwd === next.cwd && s.sshReportedCwd === sshReportedCwd &&
+          (s.restoreCommand ?? null) === (next.restoreCommand ?? null) &&
+          (s.runningCommand ?? null) === (next.runningCommand ?? null) &&
+          (s.processTag ?? null) === (next.processTag ?? null) &&
+          (s.effectId ?? null) === (next.effectId ?? null)) return s;
+      return { ...s, ...next };
     });
-    scheduleRunningCommandActivityTimeout(id);
+    if (command && !atPrompt) scheduleRunningCommandActivityTimeout(id);
   }, [clearAgentIdleTimer, clearCommandActivityTimer, scheduleAgentWorkingSync, scheduleRunningCommandActivityTimeout, updateSessionById]);
 
-  function pickActiveSessionIdFromList(projectId: string, sessions: Session[]): string | null {
-    const orderedProjectSessions = sortProjectSessionsForSidebar(sessions, projectId);
+  const onCommandChange = useCallback((id: string, commandLine: string) => {
+    const text = commandLine.trim();
+    if (!text) return;
+    // Input to an existing agent is a prompt, not a new shell command.
+    const existing = sessionByIdRef.current.get(id);
+    if (existing?.effectId && getProcessEffectById(existing.effectId)) return;
+    onShellStatus(id, { command: { text, exact: true } });
+  }, [onShellStatus]);
+
+  const resumeSavedCommand = useCallback((session: Session) => {
+    const command = restoreInput(session);
+    if (!command) return;
+    void writeSessionInput(session.id, command, "system", { enters: 1 })
+      .then(() => onCommandChange(session.id, command))
+      .catch(() => { /* Keep the shell usable when the command fails. */ });
+  }, [onCommandChange]);
+
+  function pickActiveSessionId(projectId: string, list = sessionsRef.current): string | null {
     const last = lastActiveByProject.current.get(projectId);
     if (last) {
-      const lastSession = orderedProjectSessions.find(
-        (s) =>
-          s.id === last &&
-          !s.closing &&
-          s.connectionState !== "reconnecting" &&
-          s.connectionState !== "disconnected",
-      );
-      if (lastSession) return lastSession.id;
+      // Only the current snapshot owns this index. Close and restore can
+      // supply a different list before React commits it.
+      const tab = list === sessionsRef.current
+        ? sessionByIdRef.current.get(last)
+        : list.find(s => s.id === last);
+      // A deliberately selected exited tab keeps its readable scrollback.
+      if (tab?.projectId === projectId && !tab.closing &&
+          tab.connectionState !== "reconnecting" && tab.connectionState !== "disconnected") return last;
     }
-    // Prefer live (non-exited, non-closing) sessions
-    const firstLive = orderedProjectSessions.find(
-      (s) =>
-        !s.exited &&
-        !s.closing &&
-        s.connectionState !== "reconnecting" &&
-        s.connectionState !== "disconnected",
-    );
-    if (firstLive) return firstLive.id;
-    // Fall back to non-closing (includes exited)
-    const firstOpen = orderedProjectSessions.find((s) => !s.closing);
-    if (firstOpen) return firstOpen.id;
-    // Last resort: any session in this project
-    const firstAny = orderedProjectSessions[0] ?? null;
-    return firstAny ? firstAny.id : null;
-  }
 
-  function pickActiveSessionId(projectId: string): string | null {
-    return pickActiveSessionIdFromList(projectId, sessionsRef.current);
-  }
-
-  function pickActiveSessionIdFrom(projectId: string, sessions: Session[]): string | null {
-    return pickActiveSessionIdFromList(projectId, sessions);
+    // Same priority as the sidebar, without sorting the project on a click.
+    let best: Session | undefined;
+    let rank = Infinity;
+    for (const tab of list) {
+      if (tab.projectId !== projectId) continue;
+      const priority = canSwitchTo(tab) ? 0 : tab.closing ? 2 : 1;
+      if (!best || priority < rank || (priority === rank && compareSessionsForSidebar(tab, best) < 0)) {
+        best = tab;
+        rank = priority;
+      }
+    }
+    return best?.id ?? null;
   }
 
   const selectProject = useCallback((projectId: string) => {
+    const started = performance.now();
     setActiveProjectId(projectId);
-    setActiveId(pickActiveSessionId(projectId));
+    const id = pickActiveSessionId(projectId);
+    selectionStart.current = id && id !== activeIdRef.current && registry.current.has(id)
+      ? { id, started, project: projectId !== activeProjectIdRef.current } : null;
+    const session = id ? sessionByIdRef.current.get(id) : undefined;
+    if (session && !session.closing) rememberSelection(session);
+    setActiveId(id);
     setActiveSplitViewId(null);
-  }, []);
+  }, [rememberSelection]);
 
   const moveProject = useCallback((projectId: string, targetProjectId: string, position: "before" | "after") => {
     setProjects((prev) => {
@@ -8245,6 +8449,7 @@ export default function App() {
       sshRemotePath: "",
       defaultShell: null,
       previewUrl: "",
+      vncConfig: null,
       focus: "title",
     };
     setProjectOpen(true);
@@ -8267,13 +8472,14 @@ export default function App() {
       sshRemotePath: project.sshRemotePath ?? "",
       defaultShell: project.defaultShell ?? null,
       previewUrl: project.previewUrl ?? "",
+      vncConfig: project.vncConfig ?? null,
       focus,
     };
     setProjectOpen(true);
     void refreshSshHosts();
   }, []);
 
-  async function createSshSessionForProject(project: Project, allProjects?: Project[]) {
+  async function createSshSessionForProject(project: Project, allProjects?: Project[], point?: Placement) {
     const target = project.sshTarget!.trim();
     const remoteDir = project.sshRemotePath || "";
     const launchCommand = remoteDir
@@ -8291,6 +8497,7 @@ export default function App() {
       envVars: envVarsForProjectId(project.id, allProjects ?? projects, environments),
     });
     const s = applyPendingExit(createdRaw);
+    placeCanvasSession(s, "terminal", point);
     addSessionWithProjectSafeActivation(s);
   }
 
@@ -8319,23 +8526,103 @@ export default function App() {
     addSessionWithProjectSafeActivation({ ...s, effectId: effect.id });
   }
 
+  function createVncSessionObject(input: {
+    projectId: string;
+    name?: string | null;
+    vncConfig: VncSessionConfig;
+    persistId?: string;
+    createdAt?: number;
+    pinned?: boolean;
+    sidebarOrder?: number | null;
+    symbol?: string | null;
+    color?: string | null;
+    lazyConnect?: boolean;
+    initialPassword?: string | null;
+    rememberWith?: SecureStorageMode | null;
+  }): Session {
+    const persistId = input.persistId ?? makeId();
+    const createdAt = input.createdAt ?? Date.now();
+    const sessionName = (input.name ?? "").trim() || defaultVncSessionName(input.vncConfig);
+    if (input.initialPassword) pendingVncPasswords.set(input.vncConfig, {
+      password: input.initialPassword, rememberWith: input.rememberWith,
+    });
+    return {
+      id: `vnc-${persistId}`,
+      persistId,
+      projectId: input.projectId,
+      name: sessionName,
+      command: `vnc ${formatVncTargetLabel(input.vncConfig)}`,
+      cwd: null,
+      persistent: false,
+      createdAt,
+      pinned: Boolean(input.pinned),
+      sidebarOrder:
+        typeof input.sidebarOrder === "number" && Number.isFinite(input.sidebarOrder)
+          ? input.sidebarOrder
+          : createdAt,
+      launchCommand: null,
+      restoreCommand: null,
+      sshTarget: input.vncConfig.sshTarget ?? null,
+      sshRootDir: null,
+      symbol: input.symbol ?? null,
+      color: input.color ?? null,
+      exited: false,
+      exitCode: null,
+      connectionState: input.lazyConnect ? "disconnected" : "reconnecting",
+      manualReconnectAvailable: true,
+      sessionKind: "vnc",
+      vncConfig: input.vncConfig,
+      vncLazyConnect: Boolean(input.lazyConnect),
+      vncResolution: null,
+    };
+  }
+
+  function createVncSessionForProject(
+    project: Project,
+    options?: VncLogin,
+  ): Session | null {
+    if (!project.vncConfig) return null;
+    const s = createVncSessionObject({
+      projectId: project.id,
+      name: project.title ? `${project.title} Desktop` : undefined,
+      vncConfig: { ...project.vncConfig },
+      initialPassword: options?.password ?? null,
+      rememberWith: options?.rememberWith,
+    });
+    addSessionWithProjectSafeActivation(s);
+    return s;
+  }
+
   async function onProjectSubmit(data: ProjectSubmitData) {
     const title = data.title.trim();
     if (!title) return;
 
-    const isSshProject = Boolean(data.sshTarget?.trim());
+    const isVncProject = Boolean(data.vncConfig?.host?.trim());
+    const isSshProject = !isVncProject && Boolean(data.sshTarget?.trim());
     // Settings can be opened for any project from the sidebar, so edits go to
     // the project the modal was opened for, not the active one.
     const isEdit = projectModalInitialRef.current.mode === "rename";
     const editingProjectId = isEdit ? projectModalInitialRef.current.projectId : null;
     const editingProject = editingProjectId ? projectByIdRef.current.get(editingProjectId) ?? null : null;
 
+    let finalVncConfig: VncSessionConfig | null = isVncProject && data.vncConfig ? { ...data.vncConfig } : null;
+    // Editing an existing project explicitly saves its settings without
+    // connecting. New projects wait for the bridge to accept the login.
+    if (isEdit && finalVncConfig && data.vncPassword && data.vncRememberPassword) {
+      const credId = finalVncConfig.credentialId || makeId();
+      finalVncConfig = { ...finalVncConfig, credentialId: credId };
+      setVncCredentials((prev) => {
+        const filtered = prev.filter((c) => c.id !== credId);
+        return [...filtered, { id: credId, password: data.vncPassword!, createdAt: Date.now() }];
+      });
+    }
+
     const desiredBasePath =
       data.basePath || (isEdit ? editingProject : activeProject)?.basePath || homeDirRef.current || "";
-    const validatedBasePath = isSshProject
+    const validatedBasePath = isSshProject || isVncProject
       ? (await invoke<string | null>("validate_directory", { path: desiredBasePath }).catch(() => null) ?? homeDirRef.current ?? "")
       : await invoke<string | null>("validate_directory", { path: desiredBasePath }).catch(() => null);
-    if (!isSshProject && !validatedBasePath) {
+    if (!isSshProject && !isVncProject && !validatedBasePath) {
       setError("Project base path must be an existing directory.");
       return;
     }
@@ -8354,10 +8641,11 @@ export default function App() {
                 basePath: validatedBasePath || p.basePath,
                 environmentId,
                 assetsEnabled: data.assetsEnabled,
-                sshTarget: isSshProject ? data.sshTarget.trim() : null,
+                sshTarget: isSshProject ? data.sshTarget.trim() : (finalVncConfig?.sshTarget ?? null),
                 sshRemotePath: isSshProject ? data.sshRemotePath || null : null,
-                defaultShell: isSshProject ? null : data.defaultShell,
+                defaultShell: isSshProject || isVncProject ? null : data.defaultShell,
                 previewUrl: data.previewUrl,
+                vncConfig: finalVncConfig,
               }
             : p,
         ),
@@ -8373,10 +8661,11 @@ export default function App() {
       basePath: validatedBasePath || null,
       environmentId,
       assetsEnabled: data.assetsEnabled,
-      sshTarget: isSshProject ? data.sshTarget.trim() : null,
+      sshTarget: isSshProject ? data.sshTarget.trim() : (finalVncConfig?.sshTarget ?? null),
       sshRemotePath: isSshProject ? data.sshRemotePath || null : null,
-      defaultShell: isSshProject ? null : data.defaultShell,
+      defaultShell: isSshProject || isVncProject ? null : data.defaultShell,
       previewUrl: data.previewUrl,
+      vncConfig: finalVncConfig,
     };
     setProjects((prev) => [...prev, project]);
     setProjectOpen(false);
@@ -8384,7 +8673,11 @@ export default function App() {
     setActiveId(null); // No sessions yet; prevents flash of previous project's terminal
 
     try {
-      if (isSshProject) {
+      if (isVncProject) {
+        createVncSessionForProject(project, data.vncPassword ? {
+          password: data.vncPassword, rememberWith: data.vncRememberPassword ? secureStorageMode : null,
+        } : undefined);
+      } else if (isSshProject) {
         await createSshSessionForProject(project, [...projects, project]);
       } else {
         await ensureAutoAssets(validatedBasePath!, id, data.assetsEnabled);
@@ -8403,27 +8696,28 @@ export default function App() {
     }
   }
 
-  async function deleteActiveProject() {
-    const project = projectByIdRef.current.get(activeProjectId);
+  async function deleteProjectById(projectId: string) {
+    const project = projectByIdRef.current.get(projectId);
     if (!project) return;
+    restoringProjects.current?.remove(projectId);
 
     const idsToClose = sessionsRef.current
-      .filter((s) => s.projectId === activeProjectId)
+      .filter((s) => s.projectId === projectId)
       .map((s) => s.id);
 
     for (const id of idsToClose) {
       removeSessionFromState(id);
     }
-    lastActiveByProject.current.delete(activeProjectId);
+    lastActiveByProject.current.delete(projectId);
     setActiveSessionByProject((prev) => {
-      if (!(activeProjectId in prev)) return prev;
+      if (!(projectId in prev)) return prev;
       const next = { ...prev };
-      delete next[activeProjectId];
+      delete next[projectId];
       return next;
     });
     void Promise.all(idsToClose.map((id) => closeSession(id).catch(() => {})));
 
-    const remaining = projects.filter((p) => p.id !== activeProjectId);
+    const remaining = projects.filter((p) => p.id !== projectId);
     if (remaining.length === 0) {
       const fallback: Project = {
         id: makeId(),
@@ -8440,24 +8734,27 @@ export default function App() {
           cwd: fallback.basePath ?? null,
           envVars: envVarsForProjectId(fallback.id, [fallback], environments),
         });
-        const s = applyPendingExit(createdRaw);
-        setSessionsSync([s]);
-        setActiveId(s.id);
+        if (!projectByIdRef.current.has(fallback.id)) {
+          discardUnattachedTerminal(createdRaw.id);
+          return;
+        }
+        // Another project or session may have opened during PTY creation.
+        addSessionWithProjectSafeActivation(applyPendingExit(createdRaw));
       } catch (err) {
         reportError("Failed to create session", err);
-        setActiveId(null);
       }
       return;
     }
 
     setProjects(remaining);
+    if (activeProjectIdRef.current !== projectId) return;
     const nextProjectId = remaining[0].id;
     setActiveProjectId(nextProjectId);
     setActiveId(pickActiveSessionId(nextProjectId));
   }
 
   useEffect(() => {
-    const activeSession = activeId ? sessions.find((s) => s.id === activeId) ?? null : null;
+    const activeSession = active;
     if (activeSession && (activeSession.temporary || activeSession.projectId === activeProjectId) && !activeSession.closing) return;
     if (import.meta.env.DEV && activeSession && activeSession.projectId !== activeProjectId) {
       console.warn(
@@ -8466,15 +8763,15 @@ export default function App() {
         `session: ${activeSession.name}`,
       );
     }
-    const next = pickActiveSessionIdFrom(activeProjectId, sessions);
+    const next = pickActiveSessionId(activeProjectId, sessions);
     if (next !== activeId) setActiveId(next);
-  }, [activeId, activeProjectId, sessions]);
+  }, [active, activeId, activeProjectId, sessions]);
 
   useEffect(() => {
     let cancelled = false;
     const unlisteners: Array<() => void> = [];
     const rendererId = makeId();
-    rendererHandshakePendingRef.current = true;
+    const unclaimed = new Set<string>();
 
 	    const setup = async () => {
       // Await a native generation ticket before listeners are installed. If
@@ -8500,20 +8797,39 @@ export default function App() {
           || !Number.isSafeInteger(payload.sequence)
           || payload.sequence <= 0
         ) return;
-        if (
-          rendererHandshakePendingRef.current
-          || !attachedPtyIdsRef.current.has(payload.id)
-        ) {
-          bufferSequencedPtyOutput(payload);
-          return;
-        }
-        acceptAttachedPtyOutput(payload);
+        if (!closingSessions.current.has(payload.id)) delivery.accept(payload.id, payload);
       });
       if (cancelled) {
         unlistenOutput();
         return;
       }
       unlisteners.push(unlistenOutput);
+
+      const unlistenReady = await listen<string>("pty-output-ready", ({ payload: id }) => {
+        if (!cancelled && typeof id === "string" && !closingSessions.current.has(id)) delivery.ready(id);
+      });
+      if (cancelled) {
+        unlistenReady();
+        return;
+      }
+      unlisteners.push(unlistenReady);
+
+      const unlistenActivity = await listen<AgentTransition>("pty-activity", ({ payload }) => {
+        if (cancelled || watches.current.get(payload.id)?.revision !== payload.event.revision) return;
+        const { id, event } = payload;
+        const session = sessionByIdRef.current.get(id);
+        if (!session || session.closing || session.exited || closingSessions.current.has(id)) return;
+        agentIdleTimers.delete(id);
+        if (event.working) {
+          workingSessionIds.current.add(id);
+          markSessionWorking(id, "heuristic");
+          scheduleAgentWorkingSync();
+        } else {
+          onAgentIdle(id, payload);
+        }
+      });
+      if (cancelled) { unlistenActivity(); return; }
+      unlisteners.push(unlistenActivity);
 
       const unlistenRecording = await listen<{ id: string; recordingId: string; message: string }>(
         "recording-interrupted",
@@ -8535,13 +8851,12 @@ export default function App() {
       }
       unlisteners.push(unlistenRecording);
 
-      const unlistenExit = await listen<PtyExit>("pty-exit", (event) => {
+      const applyExit = ({ id, exit_code, renderer_recovery }: PtyExit) => {
         if (cancelled) return;
-        const { id, exit_code, renderer_recovery } = event.payload;
 
-        clearAgentIdleTimer(id);
+        clearAgentIdleTimer(id, true);
         clearCommandActivityTimer(id);
-        agentWorkingMapRef.current.set(id, false);
+        if (workingSessionIds.current.delete(id)) scheduleAgentWorkingSync();
         lastResizeAtRef.current.delete(id);
 
         const timeout = closingSessions.current.get(id);
@@ -8552,6 +8867,9 @@ export default function App() {
         }
 
         const exitedSession = sessionByIdRef.current.get(id) ?? null;
+        // A newly spawned PTY can exit in the same IPC turn as the create
+        // response. Record that fact before React runs any queued updaters.
+        if (!exitedSession) pendingExitCodes.current.set(id, exit_code ?? null);
         if (exitedSession?.temporary && exit_code === 0 && !hasTemporaryEdits(exitedSession)) {
           onClose(id);
           return;
@@ -8591,23 +8909,19 @@ export default function App() {
                   : s.disconnectReason ?? null,
             };
           });
-          if (!found) pendingExitCodes.current.set(id, exit_code ?? null);
+          if (!found) return prev;
+          pendingExitCodes.current.delete(id);
           return next;
         });
 
-        // Auto-cleanup exited sessions after 120s if user is not viewing them
-        if (!exitedSession?.temporary && !exitedCleanupTimers.current.has(id)) {
-          const timer = window.setTimeout(() => {
-            exitedCleanupTimers.current.delete(id);
-            if (activeIdRef.current !== id) {
-              removeSessionFromState(id);
-              // The exited tab is no longer restorable, so its bounded native
-              // pending-exit record can now be discarded as well.
-              void closeSession(id).catch(() => {});
-            }
-          }, 120_000);
-          exitedCleanupTimers.current.set(id, timer);
-        }
+        if (!exitedSession?.temporary) scheduleExitCleanup(id);
+      };
+
+      const unlistenExit = await listen<PtyExit>("pty-exit", ({ payload }) => {
+        if (cancelled) return;
+        const { id, through_sequence } = payload;
+        if (!through_sequence || closingSessions.current.has(id)) return applyExit(payload);
+        delivery.end(id, through_sequence, () => applyExit(payload));
       });
       if (cancelled) {
         unlistenExit();
@@ -8623,11 +8937,13 @@ export default function App() {
       const rendererReady = await invoke<RendererListenerReady>("renderer_listener_ready", {
         rendererId,
         contentGeneration: rendererTicket.contentGeneration,
+        outputVersion: OUTPUT_VERSION,
       });
       if (cancelled) {
         void invoke("renderer_listener_unavailable", { rendererId }).catch(() => {});
         return;
       }
+      configureSessionInput(rendererReady);
       // A replacement renderer can reattach to live temporary PTYs. They
       // deliberately have no corresponding startup record on disk.
       const recoveredTemporary = (rendererReady.temporarySessions ?? [])
@@ -8641,10 +8957,14 @@ export default function App() {
           backendAttachment: { adopted: true, replay: [], replayThroughSequence: 0, replayTruncated: false },
         }))
         .sort((a, b) => a.createdAt - b.createdAt);
-      const readyById = new Map(rendererReady.sessions.map((snapshot) => [snapshot.id, snapshot]));
+      const knownReplays = new Map<string, [string, boolean]>();
       for (const snapshot of rendererReady.sessions) {
-        if (attachedPtyIdsRef.current.has(snapshot.id)) {
-          reconcileAttachedPtyAfterRendererReady(snapshot.id, snapshot);
+        if (rendererReady.outputVersion === OUTPUT_VERSION) unclaimed.add(snapshot.id);
+        if (snapshot.persistId && rendererReady.outputVersion === OUTPUT_VERSION) {
+          knownReplays.set(snapshot.persistId, [snapshot.id, false]);
+        }
+        if (delivery.attached(snapshot.id)) {
+          delivery.attach(snapshot.id, snapshot);
         } else {
           rendererReplaySnapshotsRef.current.set(snapshot.id, snapshot);
         }
@@ -8652,10 +8972,13 @@ export default function App() {
       const recoveredExitIds = new Set<string>();
       const recoveredExits = rendererReady.exits ?? [];
       for (const exit of recoveredExits) {
-        readyById.set(exit.id, exit);
+        if (rendererReady.outputVersion === OUTPUT_VERSION) unclaimed.add(exit.id);
+        if (exit.persistId && rendererReady.outputVersion === OUTPUT_VERSION) {
+          knownReplays.set(exit.persistId, [exit.id, true]);
+        }
         recoveredExitIds.add(exit.id);
-        if (attachedPtyIdsRef.current.has(exit.id)) {
-          reconcileAttachedPtyAfterRendererReady(exit.id, exit);
+        if (delivery.attached(exit.id)) {
+          delivery.attach(exit.id, exit);
         } else {
           rendererReplaySnapshotsRef.current.set(exit.id, exit);
         }
@@ -8684,10 +9007,9 @@ export default function App() {
           }),
         );
       }
-      for (const id of attachedPtyIdsRef.current) {
-        if (!readyById.has(id)) reconcileAttachedPtyAfterRendererReady(id, null);
-      }
-      rendererHandshakePendingRef.current = false;
+      delivery.start(rendererReady.outputVersion === OUTPUT_VERSION
+        ? cursors => invoke<ArrayBuffer | number[]>("read_pty_output", { rendererId, cursors })
+        : undefined);
 
       const unlistenMenu = await listen<AppMenuEventPayload>("app-menu", (event) => {
         if (cancelled) return;
@@ -8700,7 +9022,7 @@ export default function App() {
           const activeEl = document.activeElement;
           const activeElement = activeEl instanceof Element ? activeEl : null;
           const inCodeEditor = activeElement ? Boolean(activeElement.closest(".codeEditorPanel")) : false;
-          if (inCodeEditor && codeEditorPanelRef.current?.selectAll()) return;
+          if (inCodeEditor && focusedEditor(activeElement)?.selectAll()) return;
 
           const terminalElement = activeElement?.closest(".xterm") ?? null;
           const terminalId = terminalElement?.closest<HTMLElement>("[data-session-id]")?.dataset.sessionId ?? null;
@@ -8733,7 +9055,7 @@ export default function App() {
           const activeEl = document.activeElement;
           const inCodeEditor = activeEl instanceof Element && Boolean(activeEl.closest(".codeEditorPanel"));
           if (inCodeEditor) {
-            const ran = codeEditorPanelRef.current?.openFind() ?? false;
+            const ran = focusedEditor(activeEl)?.openFind() ?? false;
             if (ran) terminalSearchTriggerAtRef.current = now;
             return;
           }
@@ -8804,27 +9126,13 @@ export default function App() {
         invoke<PersistedStateMetaV1 | null>("load_persisted_state_meta").catch(() => null),
       ]);
       homeDirRef.current = resolvedHome;
+      if (startupFlags?.clearError) throw new Error("Failed to clear saved data. " + startupFlags.clearError);
       if (startupFlags?.clearData) {
-        setRecentSessionKeys([]);
-        clearAllAgentsUiLocalStorage([
-          STORAGE_PROJECTS_KEY,
-          STORAGE_ACTIVE_PROJECT_KEY,
-          STORAGE_SESSIONS_KEY,
-          STORAGE_ACTIVE_SESSION_BY_PROJECT_KEY,
-          STORAGE_WORKSPACE_VIEW_BY_KEY,
-          STORAGE_WORKSPACE_EDITOR_WIDTH_KEY,
-          STORAGE_WORKSPACE_FILE_TREE_WIDTH_KEY,
-          STORAGE_RECENT_SESSIONS_KEY,
-          STORAGE_SSH_HISTORY_KEY,
-          STORAGE_SPLIT_VIEWS_KEY,
-          STORAGE_AGENT_PANEL_WIDTH_KEY,
-          STORAGE_UI_THEME_KEY,
-          STORAGE_AUTO_CAFFEINATE_KEY,
-          STORAGE_WORKSPACES_KEY,
-          STORAGE_SIDEBAR_COLLAPSED_KEY,
-          STORAGE_MIGRATED_AGY_SHORTCUT_KEY,
-        ]);
-        showNotice("Cleared saved app data for a fresh start.", 8000);
+        if (!clearAllAgentsUiLocalStorage()) throw new Error("Failed to clear the local workspace cache.");
+        // The shell, histories, workspace and theme stores may already have
+        // read old values. Reinitialize once, before starting any sessions.
+        window.location.reload();
+        return;
       }
 
       const metaMode = stateMeta?.secureStorageMode ?? null;
@@ -8832,13 +9140,14 @@ export default function App() {
         stateMeta &&
           stateMeta.schemaVersion === 1 &&
           metaMode === "keychain" &&
-          (stateMeta.encryptedEnvironmentCount > 0 || (stateMeta.encryptedAssetCount ?? 0) > 0),
+          (stateMeta.encryptedEnvironmentCount > 0 || (stateMeta.encryptedAssetCount ?? 0) > 0 ||
+            (stateMeta.encryptedVncCredentialCount ?? 0) > 0),
       );
       if (needsSecureStorage) {
-        showNotice(
-          "Allow Keychain access to unlock your environments and asset templates. macOS may prompt you twice.",
-          60000,
-        );
+        const notice = showToast({
+          message: "Allow Keychain access to unlock your environments, asset templates and VNC passwords. macOS may prompt you twice.",
+          duration: 60000,
+        });
         await new Promise<void>((resolve) => window.requestAnimationFrame(() => resolve()));
         try {
           await invoke("prepare_secure_storage");
@@ -8846,6 +9155,8 @@ export default function App() {
           if (!cancelled) {
             pausePersistence(`Secure storage is locked (changes won’t be saved): ${formatError(err)}`);
           }
+        } finally {
+          dismissToast(notice);
         }
       }
 
@@ -8898,6 +9209,7 @@ export default function App() {
 
       state.projects = state.projects.map((p) => ({
         ...p,
+        canvas: p.canvas && p.canvas.schemaVersion > canvasVersion ? p.canvas : loadCanvas(p.id, p.canvas),
         basePath: p.basePath ?? null,
         environmentId: (p as { environmentId?: string | null }).environmentId ?? null,
         assetsEnabled: (p as { assetsEnabled?: boolean }).assetsEnabled ?? true,
@@ -8974,9 +9286,10 @@ export default function App() {
       setSecureStorageMode(loadedSecureStorageMode ?? null);
       setPrompts(state.prompts ?? []);
       setEnvironments(state.environments ?? []);
+      setVncCredentials(state.vncCredentials ?? []);
       lockedItemsRef.current = hasLockedItems(state);
       if (lockedItemsRef.current && !loadFailedRef.current) {
-        pausePersistence("Keychain access is required to unlock saved environments and assets. Changes won’t be saved.");
+        pausePersistence("Keychain access is required to unlock environments, assets and VNC passwords. Changes won’t be saved.");
       }
       setAssetSettings(state.assetSettings ?? { autoApplyEnabled: true });
       {
@@ -9054,15 +9367,15 @@ export default function App() {
           })),
       );
 
-      const syncLastActiveByProject = (items: Session[]) => {
-        for (const p of state.projects) {
-          const desired = activeSessionByProject[p.id];
-          const session =
-            (desired ? items.find((s) => s.projectId === p.id && s.persistId === desired) : null) ??
-            items.find((s) => s.projectId === p.id) ??
-            null;
-          if (session) lastActiveByProject.current.set(p.id, session.id);
-          else lastActiveByProject.current.delete(p.id);
+      const restoreProjects = new RestoreProjects(persisted, knownReplays, unclaimed, discardUnattachedTerminal);
+      restoringProjects.current = restoreProjects;
+      const seedSelection = (items: Session[]) => {
+        for (const item of items) {
+          const desired = activeSessionByProject[item.projectId];
+          // A selection made during restore takes precedence over startup.
+          if ((!desired || item.persistId === desired) && !lastActiveByProject.current.has(item.projectId)) {
+            lastActiveByProject.current.set(item.projectId, item.id);
+          }
         }
       };
 
@@ -9077,28 +9390,17 @@ export default function App() {
         );
       };
 
-      const restorePersistedSession = async (s: PersistedSession): Promise<Session | null> => {
-        try {
-          const restoredSshTarget = migrateLegacySshTarget(
-            s.sshTarget,
-            s.launchCommand ?? s.restoreCommand ?? null,
-          );
-          const createdRaw = await createSession({
+      const restorePersistedSession = async (s: PersistedSession, recovered?: SessionAttachResult): Promise<Session | null> => {
+        if (s.sessionKind === "vnc" && s.vncConfig?.host) {
+          const isInitiallyVisible =
+            s.projectId === activeProjectId &&
+            (activeSessionByProject[activeProjectId]
+              ? s.persistId === activeSessionByProject[activeProjectId]
+              : true);
+          return createVncSessionObject({
             projectId: s.projectId,
             name: s.name,
-            launchCommand: s.launchCommand,
-            restoreCommand: s.restoreCommand ?? null,
-            sshTarget:
-              restoredSshTarget.target ??
-              sshTargetFromCommandLine(s.launchCommand ?? s.restoreCommand ?? null) ??
-              sshTargetFromSessionName(s.name),
-            // A root resolved against a mis-derived target belongs to another host.
-            sshRootDir: restoredSshTarget.migrated ? null : s.sshRootDir ?? null,
-            worktree: s.worktree ?? null,
-            lastRecordingId: s.lastRecordingId ?? null,
-            cwd: s.cwd ?? projectById.get(s.projectId)?.basePath ?? resolvedHome ?? null,
-            envVars: envVarsForProject(s.projectId),
-            persistent: s.persistent ?? false,
+            vncConfig: s.vncConfig,
             persistId: s.persistId,
             createdAt: s.createdAt,
             pinned: Boolean(s.pinned),
@@ -9106,63 +9408,36 @@ export default function App() {
               typeof s.sidebarOrder === "number" && Number.isFinite(s.sidebarOrder)
                 ? s.sidebarOrder
                 : s.createdAt,
-            restoreExisting: true,
+            symbol: s.symbol ?? null,
+            color: s.color ?? null,
+            lazyConnect: !isInitiallyVisible,
           });
+        }
+        try {
+          const createdRaw = await createSession({
+            ...savedTerminalOptions(s),
+            cwd: s.cwd ?? projectById.get(s.projectId)?.basePath ?? resolvedHome ?? null,
+            envVars: recovered ? undefined : envVarsForProject(s.projectId),
+            knownReplay: knownReplays.get(s.persistId),
+            recovered,
+          });
+          if (!restoreProjects.accept(s, createdRaw.id)) return null;
+          unclaimed.delete(createdRaw.id);
           const created = applyPendingExit(createdRaw);
           if (s.symbol) created.symbol = s.symbol;
           if (s.color) created.color = s.color;
-          const restoreCmd =
-            (s.persistent
-              ? null
-              : (s.launchCommand ? null : (s.restoreCommand ?? null))?.trim()) ?? null;
-          if (restoreCmd && !created.exited && !created.backendAttachment?.adopted) {
-            const singleLine = restoreCmd.replace(/\r?\n/g, " ");
-            void (async () => {
-              try {
-                if (singleLine) {
-                  await invoke("write_to_session", {
-                    id: created.id,
-                    data: singleLine,
-                    source: "system",
-                  });
-                  await sleep(30);
-                }
-                await invoke("write_to_session", {
-                  id: created.id,
-                  data: "\r",
-                  source: "system",
-                });
-                if (singleLine) onCommandChange(created.id, singleLine, "input");
-              } catch {
-                // Best-effort restore: if this fails, the tab still opens as a shell.
-              }
-            })();
-          }
+          resumeSavedCommand(created);
           return created;
         } catch (err) {
-          if (s.worktree) {
-            // Retain unavailable tabs in the next snapshot. Never run the
-            // saved command in a fallback directory, even on manual retry.
-            return {
-              ...s,
-              id: makeId(),
-              command: "",
-              persistent: s.persistent ?? false,
-              sshTarget: s.sshTarget ?? null,
-              sshRootDir: s.sshRootDir ?? null,
-              connectionState: "disconnected",
-              disconnectReason: formatError(err),
-              manualReconnectAvailable: !isSshSession(s),
-              worktreeUnavailable: true,
-              exited: true,
-            };
-          }
-          if (!cancelled) reportError("Failed to restore session", err);
-          return null;
+          if (cancelled || !restoreProjects.includes(s)) return null;
+          return failedRestore(s, makeId(), formatError(err), isSshSession(s));
         }
       };
 
       const desiredActivePersistId = activeSessionByProject[activeProjectId];
+      // Temporary sessions are always restored, even if opening the
+      // first saved tab or the replacement shell fails.
+      for (const session of recoveredTemporary) unclaimed.delete(session.id);
       const prioritizedFirst =
         (desiredActivePersistId
           ? persisted.find(
@@ -9175,17 +9450,18 @@ export default function App() {
         ? [prioritizedFirst, ...persisted.filter((s) => s !== prioritizedFirst)]
         : persisted;
       const totalToRestore = orderedPersisted.length;
-      if (totalToRestore > 0) {
-        setSessionRestoreProgress({ remaining: totalToRestore, total: totalToRestore });
-        showNotice(
-          `Restoring ${totalToRestore} saved terminal${totalToRestore === 1 ? "" : "s"}…`,
-          20_000,
-        );
-      } else {
-        setSessionRestoreProgress(null);
-      }
+      setSessionRestoreProgress(totalToRestore ? { remaining: totalToRestore, total: totalToRestore } : null);
 
       let restored: Session[] = [];
+      const finishRestore = () => {
+        setSessionRestoreProgress(null);
+        const total = persisted.filter(s => restoreProjects.includes(s)).length;
+        const count = restored.filter(s => !s.restoreUnavailable && restoreProjects.includes(s)).length;
+        // A transient overlay covering a full-width terminal forces it
+        // back to WebKit. Keep routine progress in the fixed status bar.
+        if (count === total) setRestoredCount(count);
+        else showNotice(`Restored ${count}/${total} saved terminal${total === 1 ? "" : "s"}.`, 7000);
+      };
       let firstRestoreIndex = -1;
       for (let i = 0; i < orderedPersisted.length; i += 1) {
         if (cancelled) break;
@@ -9229,7 +9505,7 @@ export default function App() {
           }
           return;
         }
-        syncLastActiveByProject([first]);
+        seedSelection([first]);
         setSessionRestoreProgress(null);
         setSessionsSync([first, ...recoveredTemporary.map(applyPendingExit)]);
         setActiveId(first.id);
@@ -9243,7 +9519,7 @@ export default function App() {
         return;
       }
 
-      syncLastActiveByProject(restored);
+      seedSelection(restored);
       const initialActive = pickActiveFromProject(restored);
       // Never pass a mutable working array reference into React state.
       // If we later mutate that same array during the restore loop, React can
@@ -9254,81 +9530,86 @@ export default function App() {
       const remainingAfterInitial = Math.max(0, totalToRestore - attemptedCount);
       if (remainingAfterInitial > 0) {
         setSessionRestoreProgress({ remaining: remainingAfterInitial, total: totalToRestore });
-      } else {
-        setSessionRestoreProgress(null);
       }
       setHydrated(true);
 
       if (remainingAfterInitial === 0) {
-        if (totalToRestore > 0) {
-          showNotice(
-            `Restored ${restored.filter((s) => !s.worktreeUnavailable).length}/${totalToRestore} saved terminal${totalToRestore === 1 ? "" : "s"}.`,
-            7000,
-          );
-        }
+        finishRestore();
         return;
       }
 
-      let attempted = attemptedCount;
-      const remainingCandidates = orderedPersisted.slice(firstRestoreIndex + 1);
-      for (const s of remainingCandidates) {
-        if (cancelled) break;
-        const created = await restorePersistedSession(s);
-        attempted += 1;
-        if (created) {
-          restored = [...restored, created].sort((a, b) => a.createdAt - b.createdAt);
-          syncLastActiveByProject(restored);
-          setSessionsSync((prev) => {
-            if (prev.some((s) => s.id === created.id)) return prev; // dedup guard
-            return [...prev, created].sort((a, b) => a.createdAt - b.createdAt);
-          });
-          // A late background restore must not steal a selection made while
-          // startup was still running, even in the same project.
-          if (created.projectId === activeProjectIdRef.current && !activeIdRef.current) {
-            const nextActive = pickActiveFromProject(restored);
-            if (nextActive) setActiveId((current) => current ?? nextActive.id);
+      await restoreBackgroundTabs(
+        orderedPersisted.slice(firstRestoreIndex + 1),
+        knownReplays,
+        rendererReady.batchAdoption
+          ? claims => invoke<(SessionAttachResult | null)[]>("adopt_pty_sessions", { rendererId, claims })
+          : undefined,
+        restorePersistedSession,
+        (batch, remaining) => {
+          if (batch.length) {
+            // A PTY can exit after the command resolved but before this group
+            // was published. Apply that last event before enabling input.
+            const ready = batch.filter(s => restoreProjects.accept(s, s.id)).map(applyPendingExit);
+            restored.push(...ready);
+            seedSelection(ready);
+            setSessionsSync((prev) => {
+              const ids = new Set(prev.map(s => s.id));
+              const additions = ready.filter(s => !ids.has(s.id));
+              return additions.length ? [...prev, ...additions].sort((a, b) => a.createdAt - b.createdAt) : prev;
+            });
+            // The user may already be waiting in a different project.
+            const project = activeProjectIdRef.current;
+            if (!activeIdRef.current && ready.some(s => s.projectId === project)) {
+              const id = pickActiveSessionId(project, ready);
+              if (id) setActiveId(current => current ?? id);
+            }
           }
-        }
-        if (!cancelled) {
-          const remaining = Math.max(0, totalToRestore - attempted);
           if (remaining > 0) setSessionRestoreProgress({ remaining, total: totalToRestore });
-          else setSessionRestoreProgress(null);
-        }
-      }
+        },
+        () => cancelled,
+        tab => restoreProjects.includes(tab),
+      );
 
-      if (!cancelled) {
-        setSessionRestoreProgress(null);
-        if (totalToRestore > 0) {
-          showNotice(
-            `Restored ${restored.filter((s) => !s.worktreeUnavailable).length}/${totalToRestore} saved terminal${totalToRestore === 1 ? "" : "s"}.`,
-            7000,
-          );
-        }
-      }
+      if (!cancelled) finishRestore();
     };
 		
-	    void setup().catch((err) => {
-	      if (cancelled) return;
-	      pausePersistence("Startup failed. Saving is paused until restart.", true);
-	      reportError("Startup failed", err);
-	      setSessionRestoreProgress(null);
-	      setHydrated(true);
-	    });
+    void setup().catch((err) => {
+      if (cancelled) return;
+      pausePersistence("Startup failed. Saving is paused until restart.", true);
+      reportError("Startup failed", err);
+      setSessionRestoreProgress(null);
+      setHydrated(true);
+    }).finally(() => {
+      if (cancelled) return;
+      restoringProjects.current = null;
+      // Scope cleanup to the initial handshake. Tabs opened during startup,
+      // offscreen tabs and hidden canvas windows keep their complete streams.
+      const ids = [...unclaimed].filter(id => !delivery.attached(id));
+      if (!ids.length) return;
+      for (const id of ids) {
+        rendererReplaySnapshotsRef.current.delete(id);
+        delivery.delete(id);
+      }
+      void invoke("release_unclaimed_pty_output", { rendererId, ids }).catch(err => {
+        if (!cancelled) console.warn("Could not release unattached terminal streams", err);
+      });
+    });
 
 	    return () => {
 	      cancelled = true;
-	      rendererHandshakePendingRef.current = true;
+	      restoringProjects.current = null;
+	      delivery.stop();
 	      void invoke("renderer_listener_unavailable", { rendererId }).catch(() => {});
 	      unlisteners.forEach(fn => fn());
         cancelOutputFlush();
         outputQueue.clear();
-        pendingAgentWorkingRef.current.clear();
         if (agentWorkingSyncTimerRef.current !== null) {
           window.clearTimeout(agentWorkingSyncTimerRef.current);
           agentWorkingSyncTimerRef.current = null;
         }
-        agentWorkingMapRef.current.clear();
-        setAgentWorkingIds(EMPTY_STRING_SET);
+        watches.current.clear();
+        workingSessionIds.current.clear();
+        publishWorkingSessions(EMPTY_STRING_SET);
 	      if (saveTimerRef.current !== null) {
 	        window.clearTimeout(saveTimerRef.current);
 	        saveTimerRef.current = null;
@@ -9350,6 +9631,8 @@ export default function App() {
 	        window.clearTimeout(timeout);
 	      }
 	      closingSessions.current.clear();
+        for (const timeout of exitedCleanupTimers.current.values()) window.clearTimeout(timeout);
+        exitedCleanupTimers.current.clear();
         for (const timeout of reconnectTimersRef.current.values()) {
           window.clearTimeout(timeout);
         }
@@ -9361,9 +9644,8 @@ export default function App() {
           window.clearTimeout(timeout);
         }
         commandActivityTimersRef.current.clear();
-	      for (const id of sessionIdsRef.current) {
-        const s = sessionsRef.current.find((x) => x.id === id) ?? null;
-        if (s?.persistent && !s.exited) void detachSession(id).catch(() => {});
+      for (const [id, session] of sessionByIdRef.current) {
+        if (session.persistent && !session.exited) void detachSession(id).catch(() => {});
         else void closeSession(id).catch(() => {});
       }
     };
@@ -9394,6 +9676,7 @@ export default function App() {
         shellChoice: shellChoiceForProject(activeProject),
       });
       const s = applyPendingExit(createdRaw);
+      placeCanvasSession(s, "terminal", terminalPlacement);
       addSessionWithProjectSafeActivation(s);
       setNewOpen(false);
     } catch (err) {
@@ -9457,10 +9740,8 @@ export default function App() {
     if (data.persistent) {
       void (async () => {
         try {
-          await invoke("write_to_session", { id: s.id, data: data.command, source: "system" });
-          await sleep(30);
-          await invoke("write_to_session", { id: s.id, data: "\r", source: "system" });
-          onCommandChange(s.id, data.command, "input");
+          await writeSessionInput(s.id, data.command, "system", { enters: 1 });
+          onCommandChange(s.id, data.command);
         } catch (err) {
           reportError("Failed to start SSH inside persistent session", err);
         }
@@ -9470,7 +9751,7 @@ export default function App() {
 
   function pushSshHistory(entry: SshHistoryEntry) {
     setSshHistory((prev) => {
-      const next = [entry, ...prev.filter((e) => e.command !== entry.command)].slice(0, MAX_SSH_HISTORY);
+      const next = [entry, ...prev.filter((e) => e.command !== entry.command)].slice(0, connectionHistoryLimit);
       safeStorageSetItem(STORAGE_SSH_HISTORY_KEY, JSON.stringify(next), notifyLocalStorageQuotaExceeded);
       return next;
     });
@@ -9495,6 +9776,192 @@ export default function App() {
     });
   }
 
+  function pushVncHistory(entry: VncHistoryEntry) {
+    const key = formatVncTargetLabel({
+      host: entry.host,
+      port: entry.port,
+      sshTarget: entry.sshTarget,
+      tls: entry.tls,
+    });
+    setVncHistory((prev) => {
+      const next = [
+        entry,
+        ...prev.filter(
+          (e) =>
+            formatVncTargetLabel({
+              host: e.host,
+              port: e.port,
+              sshTarget: e.sshTarget,
+              tls: e.tls,
+            }) !== key,
+        ),
+      ].slice(0, connectionHistoryLimit);
+      safeStorageSetItem(STORAGE_VNC_HISTORY_KEY, JSON.stringify(next), notifyLocalStorageQuotaExceeded);
+      return next;
+    });
+  }
+
+  function removeVncHistoryEntry(index: number) {
+    setVncHistory((prev) => {
+      const next = prev.filter((_, i) => i !== index);
+      safeStorageSetItem(STORAGE_VNC_HISTORY_KEY, JSON.stringify(next), notifyLocalStorageQuotaExceeded);
+      return next;
+    });
+  }
+
+  async function onVncConnect(data: VncConnectData) {
+    const config: VncSessionConfig = { ...data.config };
+    const s = createVncSessionObject({
+      projectId: activeProjectId,
+      name: data.name || undefined,
+      vncConfig: config,
+      initialPassword: data.password ?? null,
+      rememberWith: data.rememberPassword ? secureStorageMode : null,
+    });
+    placeCanvasSession(s, "vnc-display", vncPlacement);
+    addSessionWithProjectSafeActivation(s);
+    setVncManagerOpen(false);
+    pushVncHistory({
+      host: config.host,
+      port: config.port,
+      sshTarget: config.sshTarget ?? null,
+      tls: Boolean(config.tls),
+      username: config.username ?? null,
+      credentialId: config.credentialId ?? null,
+      trustedCertFingerprint: config.trustedCertFingerprint ?? null,
+      connectedAt: Date.now(),
+    });
+  }
+
+  function onVncHistoryConnect(entry: VncHistoryEntry) {
+    void onVncConnect({
+      name: "",
+      config: {
+        host: entry.host,
+        port: entry.port,
+        sshTarget: entry.sshTarget ?? null,
+        tls: Boolean(entry.tls),
+        username: entry.username ?? null,
+        credentialId: entry.credentialId ?? null,
+        trustedCertFingerprint: entry.trustedCertFingerprint ?? null,
+        scaleMode: "fit",
+        shared: true,
+      },
+      password: null,
+      rememberPassword: false,
+    });
+  }
+
+  const takeVncPassword = useCallback((target: VncSessionConfig): VncLogin | null => {
+    const initial = pendingVncPasswords.take(target);
+    if (initial) return initial;
+    const credentialId = target.credentialId;
+    if (!credentialId) return null;
+    const found = vncCredentialsRef.current.find((c) => c.id === credentialId);
+    if (!found || hasLockedContent({ content: found.password })) return null;
+    return { password: found.password };
+  }, [pendingVncPasswords]);
+
+  const handleUpdateVncConfig = useCallback((sessionId: string, patch: Partial<VncSessionConfig>) => {
+    setSessionsSync((prev) =>
+      prev.map((item) => {
+        if (item.id !== sessionId || !item.vncConfig) return item;
+        return {
+          ...item,
+          vncConfig: { ...item.vncConfig, ...patch },
+        };
+      }),
+    );
+  }, [setSessionsSync]);
+
+  const handleSaveVncCredential = useCallback(
+    (sessionId: string, username: string | null, password: string, mode: SecureStorageMode) => {
+      const existing = sessionByIdRef.current.get(sessionId);
+      if (!existing?.vncConfig || existing.closing || persistencePausedRef.current || mode !== secureStorageModeRef.current) return;
+      const previous = existing.vncConfig;
+      const credId = username !== null && username !== (previous.username ?? "") ? makeId() : previous.credentialId || makeId();
+      setVncCredentials((prev) => {
+        const filtered = prev.filter((c) => c.id !== credId);
+        return [...filtered, { id: credId, password, createdAt: Date.now() }];
+      });
+      handleUpdateVncConfig(sessionId, {
+        credentialId: credId,
+        ...(username !== null ? { username: username || null } : {}),
+      });
+      // Only associate the login with an unchanged account. The user may
+      // have edited a project or removed this recent connection mid-login.
+      const target = { ...previous, username: username ?? previous.username };
+      setProjects(projects => {
+        const project = projects.find(p => p.id === existing.projectId);
+        const config = project?.vncConfig;
+        if (!config || config.credentialId || !sameVncAccount(config, target)) return projects;
+        return projects.map(p => p === project ? { ...p, vncConfig: { ...config, credentialId: credId } } : p);
+      });
+      setVncHistory(history => {
+        const match = history.find(entry => !entry.credentialId && sameVncAccount(entry, target));
+        if (!match) return history;
+        const next = history.map(entry => entry === match ? { ...entry, credentialId: credId } : entry);
+        safeStorageSetItem(STORAGE_VNC_HISTORY_KEY, JSON.stringify(next), notifyLocalStorageQuotaExceeded);
+        return next;
+      });
+    },
+    [handleUpdateVncConfig],
+  );
+
+  const handleVncStatusChange = useCallback((
+    sessionId: string, status: VncRuntimeStatus, previous: VncRuntimeStatus["state"],
+  ) => {
+    // Both UI and API connections finish asynchronously. A new tab (or a
+    // geometry change) is not evidence that RFB accepted the connection.
+    if (previous !== status.state) {
+      if (status.state === "connected") {
+        notifyStateChange("vnc.connected", { sessionId, projectId: sessionByIdRef.current.get(sessionId)?.projectId });
+      } else if (status.state === "disconnected") {
+        notifyStateChange("vnc.disconnected", { sessionId });
+      }
+    }
+    const connState: "connected" | "reconnecting" | "disconnected" =
+      status.state === "connected"
+        ? "connected"
+        : status.state === "connecting" || status.state === "reconnecting"
+          ? "reconnecting"
+          : "disconnected";
+    const resolution = status.width && status.height ? `${status.width}×${status.height}` : null;
+    setSessionsSync((prev) => {
+      const index = prev.findIndex(item => item.id === sessionId);
+      const item = prev[index];
+      if (!item || (item.connectionState === connState &&
+          (item.disconnectReason ?? null) === (status.error ?? null) &&
+          (item.vncResolution ?? null) === resolution)) return prev;
+      const next = prev.slice();
+      next[index] = {
+        ...item,
+        connectionState: connState,
+        disconnectReason: status.error ?? null,
+        manualReconnectAvailable: connState === "disconnected",
+        vncResolution: resolution,
+      };
+      return next;
+    });
+  }, [setSessionsSync]);
+
+  const handleOpenSshTerminalFromVnc = useCallback(
+    (sshTarget: string) => {
+      const target = sshTarget.trim();
+      if (!target) return;
+      const command = ensureSshKeepAliveOptions(`ssh ${target}`) ?? `ssh ${target}`;
+      void onSshConnect({
+        host: target,
+        persistent: false,
+        forwardOnly: false,
+        exitOnForwardFailure: true,
+        forwards: [],
+        command,
+      });
+    },
+    [],
+  );
+
   function hasTemporaryEdits(session: Session) {
     if (!session.temporary) return false;
     const key = `temporary:${session.persistId}`;
@@ -9505,44 +9972,22 @@ export default function App() {
   }
 
   function removeSessionFromState(id: string) {
-    setTemporaryClose((prev) => prev?.id === id ? null : prev);
-    const exitTimer = exitedCleanupTimers.current.get(id);
-    if (exitTimer !== undefined) {
-      window.clearTimeout(exitTimer);
-      exitedCleanupTimers.current.delete(id);
-    }
-    clearSessionRuntimeBuffers(id);
-    removeSessionAttention(id);
-    commandLifecycleSessionsRef.current.delete(id);
-    pendingAgentWorkingRef.current.delete(id);
-    setAgentWorkingIds((prev) => {
-      if (!prev.has(id)) return prev;
-      const next = new Set(prev);
-      next.delete(id);
-      return next;
+    retireSessionRuntime(id);
+    syncAgentWorkingToState();
+    setSplitViews((prev) => prev.filter((v) => v.aId !== id && v.bId !== id));
+    setActiveSplitViewId((prev) => {
+      if (!prev) return prev;
+      const view = splitViewsRef.current.find((v) => v.id === prev) ?? null;
+      if (view && (view.aId === id || view.bId === id)) return null;
+      return prev;
     });
-    setTerminalSearchSessions((prev) => {
-      if (!prev.has(id)) return prev;
-      const next = new Set(prev);
-      next.delete(id);
-      return next;
-    });
-    // Mark as closing so output/exit handlers ignore stale backend events.
-    const prevTimeout = closingSessions.current.get(id);
-    if (prevTimeout !== undefined) window.clearTimeout(prevTimeout);
-    const cleanupTimeout = window.setTimeout(() => {
-      closingSessions.current.delete(id);
-	    }, 10_000);
-	    closingSessions.current.set(id, cleanupTimeout);
-	    setSplitViews((prev) => prev.filter((v) => v.aId !== id && v.bId !== id));
-      setActiveSplitViewId((prev) => {
-        if (!prev) return prev;
-        const view = splitViewsRef.current.find((v) => v.id === prev) ?? null;
-        if (view && (view.aId === id || view.bId === id)) return null;
-        return prev;
-      });
     const removedBefore = sessionsRef.current.find((s) => s.id === id) ?? null;
     if (removedBefore) {
+      if (!removedBefore.temporary) {
+        updateProjectCanvas(removedBefore.projectId, (state) =>
+          state.canvases.some((view) => view.items.some((i) => i.targetId === removedBefore.persistId))
+            ? removeTarget(state, removedBefore.persistId) : state);
+      }
       setRecentSessionKeys((prev) => prev.filter((item) =>
         item.persistId !== removedBefore.persistId || item.projectId !== removedBefore.projectId,
       ));
@@ -9574,10 +10019,10 @@ export default function App() {
       if (removedBefore?.temporary) {
         const eligible = new Set(remaining.filter((s) => s.temporary || s.projectId === activeProjectIdRef.current).map((s) => s.id));
         return recentSessionsRef.current.find((session) => eligible.has(session.id))?.id
-          ?? pickActiveSessionIdFromList(activeProjectIdRef.current, remaining);
+          ?? pickActiveSessionId(activeProjectIdRef.current, remaining);
       }
       const projectId = removedBefore?.projectId ?? activeProjectIdRef.current;
-      return pickActiveSessionIdFromList(projectId, remaining);
+      return pickActiveSessionId(projectId, remaining);
     });
   }
 
@@ -9588,8 +10033,11 @@ export default function App() {
 
     // Step 1: Remove from UI state immediately. No "closing" intermediate state.
     if (!session?.temporary) urgentPersistenceRef.current = true;
+    if (isVncSession(session)) {
+      vncRegistry.current.get(id)?.disconnect();
+    }
     removeSessionFromState(id);
-    if (session?.worktreeUnavailable) return;
+    if (session?.restoreUnavailable || isVncSession(session)) return;
 
     // Step 2: Fire-and-forget backend + persistent session cleanup.
     void (async () => {
@@ -9681,7 +10129,7 @@ export default function App() {
         setActiveId((prevActive) => {
           if (!prevActive) return prevActive;
           if (next.some((s) => s.id === prevActive)) return prevActive;
-          return pickActiveSessionIdFromList(activeProjectIdRef.current, next);
+          return pickActiveSessionId(activeProjectIdRef.current, next);
         });
         return next;
       });
@@ -9755,8 +10203,8 @@ export default function App() {
 
       const commandLine = (preset.command ?? "").trim();
       if (commandLine) {
-        void invoke("write_to_session", { id: next.id, data: `${commandLine}\r`, source: "ui" })
-          .then(() => onCommandChange(next.id, commandLine, "input"))
+        void writeSessionInput(next.id, `${commandLine}\r`, "ui")
+          .then(() => onCommandChange(next.id, commandLine))
           .catch((err) => reportError(`Failed to start ${preset.title}`, err));
       }
     } catch (err) {
@@ -9796,7 +10244,7 @@ export default function App() {
       const block = entry?.shellInt?.pendingBlock;
       const busy = !current.exited && (
         foreground || (block?.outputMarker && !block.endMarker) ||
-        entry?.term.buffer.active.type === "alternate" || agentWorkingMapRef.current.get(id) ||
+        entry?.term.buffer.active.type === "alternate" || workingSessionIds.current.has(id) ||
         (foreground == null && current.runningCommand)
       );
       const dirty = hasTemporaryEdits(current);
@@ -9878,9 +10326,9 @@ export default function App() {
         }
         if (launchTarget.command) {
           const cmd = launchTarget.command.trim();
-          await invoke("write_to_session", { id: created.id, data: cmd + "\r", source: "ui" });
+          await writeSessionInput(created.id, cmd + "\r", "ui");
           updateSessionById(created.id, (item) => ({ ...item, restoreCommand: cmd }));
-          onCommandChange(created.id, cmd, "input");
+          onCommandChange(created.id, cmd);
         }
         showToast({ tone: "success", message: `Worktree ready on branch ${worktree.branch}` });
         if (warnings.length > 0) {
@@ -9901,28 +10349,28 @@ export default function App() {
 
   const handleReconnectSession = useCallback((id: string) => {
     const saved = sessionByIdRef.current.get(id);
-    if (saved?.worktreeUnavailable && saved.worktree) {
-      if (isSshSession(saved) || reconnectInFlightRef.current.has(id)) return;
+    if (isVncSession(saved)) {
+      vncRegistry.current.get(id)?.reconnect();
+      return;
+    }
+    if (saved?.restoreUnavailable) {
+      if (!saved.manualReconnectAvailable || saved.closing || reconnectInFlightRef.current.has(id)) return;
       reconnectInFlightRef.current.add(id);
-      // A retry opens a shell after validation. The user can restart the agent.
+      // Reuse the saved identity. The backend adopts a live PTY if the
+      // first response was lost. For a missing worktree retry only a
+      // validated shell, never run an old command in a fallback directory.
+      const options = savedTerminalOptions(saved);
       void createSession({
-        ...toPersistedSession(saved),
-        launchCommand: null,
-        restoreCommand: null,
-        cwd: saved.worktree.path,
+        ...options,
+        ...(saved.worktree ? { launchCommand: null, restoreCommand: null, respawn: true } : {}),
+        cwd: saved.worktree?.path ?? saved.cwd ?? projectByIdRef.current.get(saved.projectId)?.basePath ?? homeDirRef.current,
         envVars: envVarsForProjectId(saved.projectId, projectsRef.current, environmentsRef.current),
-        respawn: true,
       }).then((session) => {
-        if (!sessionByIdRef.current.has(id)) {
-          void closeSession(session.id).catch(() => {});
-          return;
-        }
+        if (!replacementWanted(saved, session.id)) return;
         const next = applyPendingExit(session);
-        setSessionsSync((prev) => prev.map((item) => item.id === id
-          ? { ...next, color: item.color, symbol: item.symbol }
-          : item));
-        setActiveId((activeId) => activeId === id ? next.id : activeId);
-      }).catch((err) => reportError("Cannot reopen worktree", err))
+        publishReplacement(saved, next, 0);
+        resumeSavedCommand(next);
+      }).catch((err) => reportError(saved.worktree ? "Cannot reopen worktree" : "Cannot reopen terminal", err))
         .finally(() => reconnectInFlightRef.current.delete(id));
       return;
     }
@@ -9930,7 +10378,7 @@ export default function App() {
       immediate: true,
       manual: true,
     });
-  }, [applyPendingExit, reportError, setSessionsSync]);
+  }, [applyPendingExit, reportError, resumeSavedCommand, setSessionsSync]);
 
   const handleToggleSessionPin = useCallback((sessionId: string) => {
     setSessionsSync((prev) => {
@@ -10053,24 +10501,30 @@ export default function App() {
 
     try {
       const parser = new AgentStreamParser();
-      await runBackgroundAgentPrompt(prompt, launchSettings, {
-        onOutputLine: (line) => {
-          const update = parser.parseLine(line);
-          if (!update) return;
-          const nextEntries = summarizeAutoRenameUpdate(update, sessionsRef.current);
-          if (nextEntries.length === 0) return;
-          setAutoRenameActivity((prev) => {
-            if (!prev || prev.projectId !== projectId) return prev;
-            return {
-              ...prev,
-              entries: [
-                ...prev.entries,
-                ...nextEntries.map((entry) => ({ id: makeId(), ...entry })),
-              ].slice(-AUTO_RENAME_LOG_ENTRY_LIMIT),
-            };
-          });
-        },
-      });
+      const stderr: string[] = [];
+      const exit = await runAgentPrompt({
+        runId: "bg-agent-" + makeId(),
+        prompt,
+        settings: launchSettings,
+      }, line => {
+        const update = parser.parseLine(line);
+        if (!update) return;
+        const nextEntries = summarizeAutoRenameUpdate(update, sessionsRef.current);
+        if (nextEntries.length === 0) return;
+        setAutoRenameActivity((prev) => {
+          if (!prev || prev.projectId !== projectId) return prev;
+          return {
+            ...prev,
+            entries: [
+              ...prev.entries,
+              ...nextEntries.map((entry) => ({ id: makeId(), ...entry })),
+            ].slice(-AUTO_RENAME_LOG_ENTRY_LIMIT),
+          };
+        });
+      }, line => { stderr.push(line); });
+      if (exit !== 0) {
+        throw new Error(stderr.join("\n").trim() || "Agent exited with code " + (exit ?? "unknown"));
+      }
       setAutoRenameActivity((prev) =>
         prev?.projectId === projectId ? null : prev,
       );
@@ -10096,7 +10550,6 @@ export default function App() {
     activityCenterOpen,
     autoRenamingSessions,
     reportError,
-    runBackgroundAgentPrompt,
   ]);
 
   const handleRenameSession = useCallback((sessionId: string, newName: string) => {
@@ -10356,14 +10809,16 @@ export default function App() {
 
   const handleOpenAgentShortcuts = useCallback(() => setAgentShortcutsOpen(true), []);
 
-  const handleDeleteProject = useCallback(() => setConfirmDeleteProjectOpen(true), []);
-
   // --- Project-targeted session creation (per-project "+" popover) ---
 
   const handleNewTerminalForProject = useCallback(
     (projectId: string) => {
       selectProject(projectId);
       const project = projectByIdRef.current.get(projectId);
+      if (isProjectVnc(project)) {
+        createVncSessionForProject(project!);
+        return;
+      }
       if (isProjectSsh(project)) {
         void createSshSessionForProject(project!);
         return;
@@ -10406,6 +10861,19 @@ export default function App() {
     [selectProject],
   );
 
+  const handleNewVncForProject = useCallback(
+    (projectId: string) => {
+      selectProject(projectId);
+      const project = projectByIdRef.current.get(projectId);
+      setProjectOpen(false);
+      setNewOpen(false);
+      setSshManagerOpen(false);
+      setVncManagerInitialSshTarget(project?.sshTarget?.trim() || project?.vncConfig?.sshTarget?.trim() || null);
+      setVncManagerOpen(true);
+    },
+    [selectProject],
+  );
+
   const handleQuickStartForProject = useCallback(
     (projectId: string, effect: ProcessEffect) => {
       selectProject(projectId);
@@ -10431,7 +10899,7 @@ export default function App() {
   const handleRequestDeleteProject = useCallback(
     (projectId: string) => {
       selectProject(projectId);
-      setConfirmDeleteProjectOpen(true);
+      setDeleteProjectId(projectId);
     },
     [selectProject],
   );
@@ -10511,6 +10979,7 @@ export default function App() {
 
       if (options.mode === "remove" && wsProjectIds.length > 0) {
         // Delete the projects entirely: drop their sessions + close the PTYs.
+        for (const pid of wsProjectIds) restoringProjects.current?.remove(pid);
         const sessionIdsToClose = sessionsRef.current
           .filter((s) => wsProjectIdSet.has(s.projectId))
           .map((s) => s.id);
@@ -10605,7 +11074,7 @@ export default function App() {
     openDialog("settings");
   }, [closeActivityCenter]);
 
-  const activityItems = useMemo<ActivityCenterItem[]>(() => {
+  const getActivityItems = useCallback((agentWorkingIds: ReadonlySet<string>): ActivityCenterItem[] => {
     const items: ActivityCenterItem[] = [];
     const projectTitleById = new Map(
       projects.map((project) => [project.id, project.title?.trim?.() || project.title || "—"] as const),
@@ -10732,7 +11201,6 @@ export default function App() {
     error,
     screenCapturePermissionIssue,
     openScreenRecordingSettings,
-    agentWorkingIds,
     handleReconnectSession,
     persistenceDisabledReason,
     projects,
@@ -10742,28 +11210,104 @@ export default function App() {
     sessionRestoreProgress,
     sessions,
   ]);
-  const hasRunningActivityItems = useMemo(
-    () => activityItems.some((item) => item.running),
-    [activityItems],
-  );
-  // The running signal is inherently bursty: an agent session counts as
-  // "working" while output flows and drops out after ~2s of silence, so it
-  // toggles every few seconds during a normal agent run. Rendering the ⌘K
-  // hint straight off it made the hint blink in and out of the topbar.
-  // Hysteresis instead: hide as soon as activity starts, but only bring the
-  // hint back once things have stayed quiet for a sustained stretch.
-  const [showShortcutHint, setShowShortcutHint] = useState(true);
-  useEffect(() => {
-    if (hasRunningActivityItems) {
-      setShowShortcutHint(false);
+  const backgroundActivity = Boolean(sessionRestoreProgress || autoRenameActivity?.status === "running");
+
+  const projectCanvas = !active?.temporary && activeProject?.canvas?.schemaVersion === canvasVersion
+    ? activeProject.canvas : undefined;
+  const canvasEnabled = Boolean(projectCanvas?.enabled && !splitPane);
+  const openProjectCanvas = useCallback((projectId: string) => {
+    // All sidebar rows share this action. Resolve the committed selection
+    // at click time so changing projects leaves other rows untouched.
+    const current = sessionByIdRef.current.get(activeIdRef.current ?? "");
+    if (projectId !== activeProjectIdRef.current || current?.temporary) selectProject(projectId);
+    else setActiveSplitViewId(null);
+    updateProjectCanvas(projectId, (state) => state.enabled ? state : { ...state, enabled: true });
+  }, [selectProject, updateProjectCanvas]);
+
+  const handleCanvasAction = useCallback<SidebarAction>((projectId, itemId, action) => {
+    if (action === "open") {
+      openProjectCanvas(projectId);
+      setCanvasSelection({ itemId });
       return;
     }
-    const timer = window.setTimeout(
-      () => setShowShortcutHint(true),
-      SHORTCUT_HINT_REAPPEAR_DELAY_MS,
-    );
-    return () => window.clearTimeout(timer);
-  }, [hasRunningActivityItems]);
+    updateProjectCanvas(projectId, (state) =>
+      editView(state, state.activeCanvasId, (view) => setVisibility(view, itemId, action)));
+  }, [openProjectCanvas, updateProjectCanvas]);
+
+  const openCanvasPanel = useCallback((type: PanelType, settings: WidgetSettings, point?: Point) => {
+    const canvas = projectByIdRef.current.get(activeProjectId)?.canvas;
+    if (canvas && canvas.schemaVersion !== canvasVersion) {
+      showNotice("Open this project's canvas in a newer version of Agents UI.");
+      return;
+    }
+    const view = canvas?.canvases.find((v) => v.id === canvas.activeCanvasId);
+    const existing = type === "file" && findCanvasFile(view, settings);
+    const targetId = existing ? existing.targetId : makeWidgetId();
+    setCanvasSelection({ itemId: targetKey({ type, targetId }) });
+    setActiveSplitViewId(null);
+    updateProjectCanvas(activeProjectId, (state) => editView({ ...state, enabled: true }, state.activeCanvasId,
+      (current) => openPanel(current, targetId, type, settings, point)));
+  }, [activeProjectId, showNotice, updateProjectCanvas]);
+  const [canvasFilePoint, setCanvasFilePoint] = useState<Point>();
+  const pickCanvasFile = useCallback((point?: Point) => {
+    setCanvasFilePoint(point);
+    setWorkspaceFileSearchOpen(true);
+  }, []);
+  const openCanvasFile = useCallback((rootPath: string, filePath: string, fileMode: WidgetSettings["fileMode"] = "auto", point?: Point) => {
+    openCanvasPanel("file", { rootPath, filePath, fileMode, sshTarget: activeWorkspaceSshTarget ?? undefined }, point);
+  }, [openCanvasPanel, activeWorkspaceSshTarget]);
+  const pinCanvasFolder = useCallback((rootPath: string, filePath?: string) => {
+    if (filePath) openCanvasFile(rootPath, filePath);
+    else openCanvasPanel("file-tree", { rootPath, sshTarget: activeWorkspaceSshTarget ?? undefined });
+  }, [openCanvasFile, openCanvasPanel, activeWorkspaceSshTarget]);
+  const explorerFile = useMemo(() => canvasEnabled && projectCanvas
+    ? activeCanvasFile(projectCanvas, activeWorkspaceSshTarget ?? undefined)
+    : activeWorkspaceView.codeEditorActiveFilePath,
+  [canvasEnabled, projectCanvas, activeWorkspaceSshTarget, activeWorkspaceView.codeEditorActiveFilePath]);
+  const canvasFiles = useMemo(() => ({
+    root: active?.worktreeUnavailable || (activeWorkspaceIsSsh && !activeWorkspaceSshTarget) ? ""
+      : activeWorkspaceIsSsh ? activeWorkspaceFileRoot : active?.worktree?.path ?? activeProject?.basePath ?? activeWorkspaceFileRoot,
+    sshTarget: activeWorkspaceSshTarget ?? undefined,
+    activeFile: explorerFile,
+    fsEvent: activeWorkspaceView.codeEditorFsEvent,
+    hasUnsavedChanges,
+    connection: activeWorkspaceIsSsh ? active?.connectionState : undefined,
+    theme: EDITOR_THEME_BY_UI_THEME[uiTheme],
+    editors: canvasEditors.current,
+    drafts: canvasDrafts.current,
+    open: openCanvasFile,
+    pick: pickCanvasFile,
+    rename: handleRenameWorkspacePath,
+    remove: handleDeleteWorkspacePath,
+    pin: pinCanvasFolder,
+  }), [activeWorkspaceFileRoot, activeWorkspaceIsSsh, activeWorkspaceSshTarget, explorerFile,
+    activeWorkspaceView.codeEditorFsEvent, hasUnsavedChanges,
+    active?.worktreeUnavailable, active?.worktree?.path, active?.connectionState, activeProject?.basePath, uiTheme,
+    openCanvasFile, pickCanvasFile, handleRenameWorkspacePath, handleDeleteWorkspacePath, pinCanvasFolder]);
+
+  // Resolve the workspace root after switching projects so a sidebar action
+  // can never open the previous project's folder or use its SSH target.
+  const [newPanel, setNewPanel] = useState<{ projectId: string; type: PanelType } | null>(null);
+  const handleNewPanel = useCallback((projectId: string, type: PanelType) => {
+    if (projectId !== activeProjectId || active?.temporary) selectProject(projectId);
+    setActiveSplitViewId(null);
+    setNewPanel({ projectId, type });
+  }, [activeProjectId, active?.temporary, selectProject]);
+  useLayoutEffect(() => {
+    if (!newPanel || newPanel.projectId !== activeProjectId || active?.temporary) return;
+    setNewPanel(null);
+    const { type } = newPanel;
+    if ((type === "file-tree" || type === "file") && !canvasFiles.root) {
+      showNotice("Select a connected workspace folder first.", 2500);
+      return;
+    }
+    if (type === "file") {
+      updateProjectCanvas(activeProjectId, (state) => ({ ...state, enabled: true }));
+      pickCanvasFile();
+    } else if (type === "file-tree") pinCanvasFolder(canvasFiles.root);
+    else openCanvasPanel(type, {});
+  }, [newPanel, activeProjectId, active?.temporary, canvasFiles.root, openCanvasPanel, pinCanvasFolder,
+    pickCanvasFile, showNotice, updateProjectCanvas]);
 
   const sidebarJsx = useMemo(() => (
     <div className={`sidebar${sidebarCollapsed ? " sidebarCollapsed" : ""}`}>
@@ -10781,9 +11325,11 @@ export default function App() {
         activeProjectId={active?.temporary ? "" : activeProjectId}
         activeSessionId={activeId}
         sessionsByProject={sessionsByProject}
-        workingSessionIds={agentWorkingIds}
         agentShortcuts={agentShortcuts}
         onSelectProject={selectProject}
+        onOpenProjectCanvas={openProjectCanvas}
+        onCanvasAction={handleCanvasAction}
+        onNewPanel={handleNewPanel}
         onNewProject={openNewProject}
         onOpenProjectSettings={openProjectSettings}
         onRequestDeleteProject={handleRequestDeleteProject}
@@ -10802,6 +11348,7 @@ export default function App() {
         onNewTerminalForProject={handleNewTerminalForProject}
         onNewTerminalWithShellForProject={handleNewTerminalWithShellForProject}
         onNewSshForProject={handleNewSshForProject}
+        onNewVncForProject={handleNewVncForProject}
         onQuickStartForProject={handleQuickStartForProject}
         onNewWorktreeForProject={handleNewWorktreeForProject}
         onOpenPersistentSessions={handleOpenPersistentSessions}
@@ -10834,15 +11381,15 @@ export default function App() {
     </div>
   ), [
     sidebarCollapsed, workspaces, activeWorkspaceId, workspaceProjects, sessionsByProject, temporarySessions, active?.temporary,
-    activeProjectId, activeId, agentWorkingIds, agentShortcuts,
+    activeProjectId, activeId, agentShortcuts,
     prompts, stableProjectSplitViews, splitPane, activeSplitViewId,
     autoRenamingSessions, autoRenameActivity,
     handleSelectWorkspace, handleCreateWorkspace, handleRenameWorkspace, handleSetWorkspaceImage, handleDeleteWorkspace,
-    selectProject, openNewProject, openProjectSettings, handleRequestDeleteProject,
+    selectProject, openProjectCanvas, handleCanvasAction, handleNewPanel, openNewProject, openProjectSettings, handleRequestDeleteProject,
     handleRenameProjectInline, moveProject, handleSetProjectSymbol, handleSetProjectColor,
     handleSelectSessionFromTree, handleCloseSession, handleReconnectSession, handleReorderSession,
     handleToggleSessionPin, handleRenameSession, handleSetSessionSymbol, handleSetSessionColor,
-    handleNewTerminalForProject, handleNewTerminalWithShellForProject, handleNewSshForProject, handleQuickStartForProject,
+    handleNewTerminalForProject, handleNewTerminalWithShellForProject, handleNewSshForProject, handleNewVncForProject, handleQuickStartForProject,
     handleOpenPersistentSessions, handleOpenAgentShortcuts, handleOpenSshManager,
     handleAgentInstruction, handleActivateSplitView, handleRemoveSplitView, handleUnsplit,
     handleSplitSession, handleToggleSidebarCollapsed,
@@ -10856,6 +11403,13 @@ export default function App() {
         title: "Open Settings",
         subtitle: "Theme, default shell, power, keyboard, storage",
         run: handleOpenSettings,
+      },
+      {
+        id: "workspace-performance",
+        title: "Workspace Performance",
+        subtitle: "Terminal throughput, memory, frame times and GPU activity",
+        icon: "activity",
+        run: () => openDialog("performance"),
       },
       {
         id: "shortcuts",
@@ -10902,6 +11456,13 @@ export default function App() {
         run: openNewProject,
       },
       {
+        id: "connect-vnc",
+        title: "Connect VNC / Remote Desktop…",
+        subtitle: "Open a remote desktop (Direct, TLS, macOS Screen Sharing, or SSH tunnel)",
+        icon: "plus",
+        run: () => handleNewVncForProject(activeProjectIdRef.current),
+      },
+      {
         id: "persistent-terminals",
         title: "Persistent Terminals",
         run: handleOpenPersistentSessions,
@@ -10944,12 +11505,35 @@ export default function App() {
       handleNewWorktreeForProject,
       jumpToNextAttention,
       handleNewTerminalWithShellForProject,
+      handleNewVncForProject,
       openNewProject,
       handleOpenPersistentSessions,
     ],
   );
 
+  const newCanvasTerminal = useCallback((projectId: string, placement?: Placement) => {
+    const project = projectByIdRef.current.get(projectId);
+    if (isProjectSsh(project)) {
+      void createSshSessionForProject(project!, undefined, placement).catch((err) => reportError("Failed to create SSH terminal", err));
+      return;
+    }
+    setTerminalPlacement(placement);
+    setNewOpen(true);
+  }, [projects, environments, reportError]);
+  const newCanvasVnc = useCallback((projectId: string, placement?: Placement) => {
+    setVncPlacement(placement);
+    handleNewVncForProject(projectId);
+  }, [handleNewVncForProject]);
+  const toggleCanvas = useCallback(() => {
+    if (!canvasEnabled) return openProjectCanvas(activeProjectId);
+    updateProjectCanvas(activeProjectId, (state) => ({ ...state, enabled: false }));
+  }, [activeProjectId, canvasEnabled, openProjectCanvas, updateProjectCanvas]);
+
   const activePreviewUrl = active?.temporary ? null : activeProject?.previewUrl ?? null;
+  // The main column stays the same size when the toolbar wraps.
+  const mainRef = useMemo(() => widthBreakpoints({
+    "data-toolbar-compact": 884, "data-toolbar-icons": 744, "data-toolbar-tight": 544, "data-toolbar-wrap": 454,
+  }), []);
   const topbarJsx = useMemo(() => (
     <div className="topbar">
       <div className="activeTitle">
@@ -10966,7 +11550,11 @@ export default function App() {
             <span>{active ? ` • ${active.name}` : " • No session"}</span>
           </span>
         )}
-        {activeIsSsh && !active?.temporary ? (
+        {activeIsVnc && !active?.temporary ? (
+          <span className="chip chip-vnc" title="VNC Remote Desktop">
+            <span className="chipLabel">vnc</span>
+          </span>
+        ) : activeIsSsh && !active?.temporary ? (
           <span className="chip chip-ssh" title="SSH">
             <span className="chipLabel">ssh</span>
           </span>
@@ -10983,6 +11571,15 @@ export default function App() {
         {showHealth && <SystemHealthIndicator key={healthTarget ?? ""} target={healthTarget} />}
       </div>
       <div className="topbarRight">
+        {!active?.temporary && activeProject && (
+          <button type="button" className={`iconBtn projectCanvasToggle${canvasEnabled ? " iconBtnActive" : ""}`}
+            disabled={!hydrated || Boolean(activeProject.canvas && activeProject.canvas.schemaVersion !== canvasVersion)}
+            aria-label="Canvas View" aria-pressed={canvasEnabled}
+            title={canvasEnabled ? "Return to session view" : "Canvas View · Arrange windows and link tools"}
+            onClick={toggleCanvas}>
+            <Icon name="layers" /><span>Canvas</span>
+          </button>
+        )}
         <AttentionQueueButton
           activityCenterOpen={activityCenterOpen}
           resolveSession={resolveAttentionSession}
@@ -11000,18 +11597,15 @@ export default function App() {
           <Icon name="settings" />
         </button>
 
-        {showShortcutHint && (
-          <div className="shortcutHint">
-            <kbd>{"\u2318"}K</kbd> Quick Access
-          </div>
-        )}
+        <ShortcutHint sessions={sessions} backgroundActivity={backgroundActivity} />
 
-        {(active && !activeIsSsh) || activePreviewUrl ? (
+        {(active && !activeIsSsh && !activeIsVnc) || activePreviewUrl ? (
           <div className="topbarExternalActions">
-            {active && !activeIsSsh ? (
+            {active && !activeIsSsh && !activeIsVnc ? (
               <>
                 <button
                   className="iconBtn iconBtnText"
+                  aria-label="Open in Finder"
                   onClick={() => {
                     const cwd = active.cwd ?? "";
                     if (!cwd) return;
@@ -11022,11 +11616,12 @@ export default function App() {
                   disabled={!active.cwd}
                   title={active.cwd ? `Open in Finder — ${active.cwd}` : "Open in Finder"}
                 >
-                  Open in Finder
+                  <Icon name="files" /><span>Open in Finder</span>
                 </button>
 
                 <button
                   className="iconBtn iconBtnText"
+                  aria-label="Open in VS Code"
                   onClick={() => {
                     const cwd = active.cwd ?? "";
                     if (!cwd) return;
@@ -11037,19 +11632,20 @@ export default function App() {
                   disabled={!active.cwd}
                   title={active.cwd ? `Open in VS Code — ${active.cwd}` : "Open in VS Code"}
                 >
-                  Open in VS Code
+                  <Icon name="code" /><span>Open in VS Code</span>
                 </button>
               </>
             ) : null}
             {activePreviewUrl ? (
               <button
                 className="iconBtn iconBtnText"
+                aria-label="Open in Browser"
                 onClick={(e) =>
                   openUrlInWorkspaceBrowser(activePreviewUrl, e.shiftKey ? "external" : "internal", { reuse: true })
                 }
                 title={`Open ${activePreviewUrl} in a browser tab (⇧-click: default browser)`}
               >
-                Open in Browser
+                <Icon name="globe" /><span>Open in Browser</span>
               </button>
             ) : null}
           </div>
@@ -11132,20 +11728,20 @@ export default function App() {
         )}
       </div>
       {activityCenterOpen && (
-        <ActivityCenter
-          items={activityItems}
+        <LiveActivityCenter
+          getItems={getActivityItems}
           onClose={closeActivityCenter}
           onActionError={(item, err) => reportError(`Activity action failed: ${item.title}`, err)}
         />
       )}
     </div>
   ), [
-    active, activeProject, activeIsSsh, activeSshTarget, activeWorkspaceView, hydrated,
+    active, activeProject, activeIsVnc, activeIsSsh, activeSshTarget, activeWorkspaceView, hydrated,
     activeWorkspaceIsSsh, activeWorkspaceSshTarget, activeWorkspaceFileRoot,
-    activityCenterOpen, activityItems, slidePanelOpen, agentPanelOpen, dialogs.settings,
-    uiTheme, autoCaffeinate, keepAwakeActive, showShortcutHint,
+    activityCenterOpen, getActivityItems, slidePanelOpen, agentPanelOpen, dialogs.settings,
+    uiTheme, autoCaffeinate, keepAwakeActive, backgroundActivity, sessions,
     closeActivityCenter, handleOpenSettings, reportError,
-    resolveAttentionSession, jumpToAttentionSession,
+    resolveAttentionSession, jumpToAttentionSession, canvasEnabled, toggleCanvas,
     jumpToNextAttention, attentionShortcutLabel,
     updateActiveWorkspaceView, refreshRecordings, activePreviewUrl, openUrlInWorkspaceBrowser,
   ]);
@@ -11153,7 +11749,7 @@ export default function App() {
   const workspaceRowJsx = useMemo(() => (
       <div
         ref={workspaceRowRef}
-        className={`workspaceRow ${workspaceResizeMode ? "workspaceResizing" : ""}`}
+        className="workspaceRow"
         style={
           {
             "--workspaceEditorWidthPx": `${activeWorkspaceView.editorWidth}px`,
@@ -11164,14 +11760,25 @@ export default function App() {
       >
         <div className="terminalPaneStack">
           <TerminalPane
+            selectionStart={selectionStart}
             sessions={terminalPaneSessions}
+            canvas={canvasEnabled ? projectCanvas : undefined}
+            canvasSelection={canvasSelection}
+            onCanvasUpdate={updateProjectCanvas}
+            onCanvasScreens={updateCanvasScreens}
+            onActivateSession={setActiveId}
+            onReconnectSession={handleReconnectSession}
+            onNewTerminal={newCanvasTerminal}
+            onNewVnc={newCanvasVnc}
+            canvasFiles={canvasEnabled ? canvasFiles : undefined}
+            openBrowserTab={openUrlInWorkspaceBrowser}
             activeId={activeId}
             activeProjectId={active?.temporary ? active.projectId : activeProjectId}
             uiTheme={uiTheme}
             splitPane={splitPane}
             onSplitRatioChange={handleSplitRatioChange}
             onCloseSplitPane={handleCloseSplitPane}
-            onCwdChange={onCwdChange}
+            onShellStatus={onShellStatus}
             onCommandChange={onCommandChange}
             onSessionResize={onSessionResize}
             onSessionTransportError={onSessionTransportError}
@@ -11180,10 +11787,15 @@ export default function App() {
             onTerminalNotification={handleTerminalNotification}
             onCommandFinished={handleCommandFinished}
             registry={registry}
-            pendingData={pendingData}
             onRegistryChanged={handleTerminalRegistryChanged}
             searchOpenSessions={terminalSearchSessions}
             onSearchClose={handleSearchClose}
+            vncRegistry={vncRegistry}
+            takeVncPassword={takeVncPassword}
+            onUpdateVncConfig={handleUpdateVncConfig}
+            onSaveVncCredential={handleSaveVncCredential}
+            onVncStatusChange={handleVncStatusChange}
+            onOpenSshTerminalFromVnc={handleOpenSshTerminalFromVnc}
           />
           {/* Portal target for terminal-scoped overlays (welcome pane, session
               banner) so they center over the terminal, not the whole row. */}
@@ -11194,7 +11806,7 @@ export default function App() {
           <>
             <div
               className="workspaceResize"
-              onMouseDown={beginWorkspaceResize("editor")}
+              onPointerDown={beginWorkspaceResize("editor")}
               aria-hidden="true"
             />
             <PanelErrorBoundary label="File viewer">
@@ -11217,10 +11829,9 @@ export default function App() {
                 persistedState={activeWorkspaceView.codeEditorPersistedState}
                 fsEvent={activeWorkspaceView.codeEditorFsEvent}
                 onPersistState={(state) =>
-                  updateWorkspaceViewForKey(activeWorkspaceKey, activeProjectId, (prev) => ({
-                    ...prev,
-                    codeEditorPersistedState: state,
-                  }))
+                  updateWorkspaceViewForKey(activeWorkspaceKey, activeProjectId, (prev) =>
+                    sameEditorSnapshot(prev.codeEditorPersistedState, state) ? prev : { ...prev, codeEditorPersistedState: state }
+                  )
                 }
                 onConsumeOpenFileRequest={() =>
                   updateWorkspaceViewForKey(activeWorkspaceKey, activeProjectId, (prev) => ({
@@ -11252,7 +11863,7 @@ export default function App() {
           <>
             <div
               className="workspaceResize"
-              onMouseDown={beginWorkspaceResize("tree")}
+              onPointerDown={beginWorkspaceResize("tree")}
               aria-hidden="true"
             />
             <PanelErrorBoundary label="File tree">
@@ -11274,8 +11885,11 @@ export default function App() {
               onNavigateFolder={activeWorkspaceIsSsh && active?.worktree ? undefined : navigateFileTree}
               rootDir={activeWorkspaceFileRoot}
               persistedState={activeWorkspaceView.fileExplorerPersistedState}
-              activeFilePath={activeWorkspaceView.codeEditorActiveFilePath}
-              onSelectFile={handleSelectWorkspaceFile}
+              activeFilePath={canvasFiles.activeFile}
+              onPinToCanvas={!active?.temporary && (!activeProject?.canvas || projectCanvas) ? pinCanvasFolder : undefined}
+              onSelectFile={canvasEnabled
+                ? (path, mode) => openCanvasFile(activeWorkspaceFileRoot, path, mode)
+                : handleSelectWorkspaceFile}
               onOpenTerminalAtPath={handleOpenTerminalAtPath}
               onPersistState={(state) =>
                 updateWorkspaceViewForKey(activeWorkspaceKey, activeProjectId, (prev) => {
@@ -11287,6 +11901,7 @@ export default function App() {
               }
               onPathRenamed={handleRenameWorkspacePath}
               onPathDeleted={handleDeleteWorkspacePath}
+              hasUnsavedChanges={hasUnsavedChanges}
               onPrefetchEditor={preloadCodeEditorPanel}
               onClose={() =>
                 updateWorkspaceViewForKey(activeWorkspaceKey, activeProjectId, (prev) => ({
@@ -11301,7 +11916,7 @@ export default function App() {
           <>
             <div
               className="workspaceResize"
-              onMouseDown={beginWorkspaceResize("tree")}
+              onPointerDown={beginWorkspaceResize("tree")}
               aria-hidden="true"
             />
             <aside className="fileExplorerPanel" aria-label="Files">
@@ -11343,7 +11958,7 @@ export default function App() {
           <>
             <div
               className="workspaceResize"
-              onMouseDown={beginWorkspaceResize("agent")}
+              onPointerDown={beginWorkspaceResize("agent")}
               aria-hidden="true"
             />
             <PanelErrorBoundary label="Agent panel">
@@ -11405,25 +12020,29 @@ export default function App() {
       </div>
 	  ), [
 	    terminalPaneSessions, activeId, activeProjectId, splitPane, handleSplitRatioChange, handleCloseSplitPane,
+      canvasEnabled, projectCanvas, canvasSelection, updateProjectCanvas, updateCanvasScreens, handleReconnectSession, newCanvasTerminal, newCanvasVnc,
+      pinCanvasFolder, openCanvasFile, canvasFiles, openUrlInWorkspaceBrowser,
+	    takeVncPassword, handleUpdateVncConfig, handleSaveVncCredential, handleVncStatusChange, handleOpenSshTerminalFromVnc,
 	    terminalSearchSessions, handleTerminalRegistryChanged, handleSearchClose,
 	    activeWorkspaceView, activeWorkspaceKey,
 	    activeIsSsh, activeSshTarget, activeProject, active,
 	    activeWorkspaceIsSsh, activeWorkspaceSshTarget, activeWorkspaceFileRoot,
 	    activeSshRootError, retryActiveSshRoot, navigateFileTree, activeRootSessionUnavailable, activeRootConnectionState,
-	    workspaceResizeMode, activeProjectId, agentPanelOpen, agentPanelWidth,
+	    activeProjectId, agentPanelOpen, agentPanelWidth,
 	    uiTheme,
-	    onCwdChange, onCommandChange, onSessionResize, onSessionTransportError,
+	    onShellStatus, onCommandChange, onSessionResize, onSessionTransportError,
 	    beginWorkspaceResize, updateWorkspaceViewForKey,
 	    handleSelectWorkspaceFile, handleOpenTerminalAtPath,
-	    handleRenameWorkspacePath, handleDeleteWorkspacePath, closeCodeEditor,
+	    handleRenameWorkspacePath, handleDeleteWorkspacePath, hasUnsavedChanges, closeCodeEditor,
 	    addSessionWithProjectSafeActivation, applyPendingExit, projects, environments, reportError,
 	  ]);
 
   return (
+    <VncPasswordStorage.Provider value={persistenceDisabledReason || secureStorageSettingsBusy ? null : secureStorageMode}>
     <div className="app">
       {sidebarJsx}
 
-      <main className="main">
+      <main className="main" ref={mainRef}>
         {topbarJsx}
 
         <div className="terminalArea">
@@ -11431,7 +12050,7 @@ export default function App() {
 
           {terminalOverlayHost && createPortal(
             <>
-          {active && (active.connectionState === "disconnected" || active.connectionState === "reconnecting") && !active.closing && (
+          {!canvasEnabled && active && !activeIsVnc && !active.restoreUnavailable && (active.connectionState === "disconnected" || active.connectionState === "reconnecting") && !active.closing && (
             <div className={`sessionBanner${active.connectionState === "reconnecting" ? " reconnecting" : ""}`} role="status">
               <span className="sessionBannerText">
                 {active.connectionState === "reconnecting"
@@ -11453,10 +12072,11 @@ export default function App() {
             </div>
           )}
 
-          {hydrated && !active?.temporary && !sessions.some((s) => s.projectId === activeProjectId) && (
+          {hydrated && !canvasEnabled && !active?.temporary && !sessions.some((s) => s.projectId === activeProjectId) && (
             <WelcomePane
               projectTitle={activeProject?.title ?? null}
               isSshProject={isProjectSsh(activeProject)}
+              isVncProject={isProjectVnc(activeProject)}
               agents={agentShortcutIds
                 .map((id) => getProcessEffectById(id))
                 .filter((e): e is NonNullable<typeof e> => Boolean(e))
@@ -11469,6 +12089,7 @@ export default function App() {
                 if (effect) handleQuickStartForProject(activeProjectId, effect);
               }}
               onConnectSsh={() => handleNewSshForProject(activeProjectId)}
+              onConnectVnc={() => handleNewVncForProject(activeProjectId)}
               onShowShortcuts={() => openDialog("shortcuts")}
             />
           )}
@@ -11495,13 +12116,24 @@ export default function App() {
             onSubmit={onNewSubmit}
           />}
 
+          {dialogs.performance && <WorkspacePerformance onClose={() => closeDialog("performance")} />}
           {dialogs.shortcuts && <ShortcutsModal onClose={() => closeDialog("shortcuts")} />}
 
           {dialogs.newSessionFlow && (() => {
             const pid = activeProjectId;
             const isSshProj = isProjectSsh(activeProject);
+            const isVncProj = isProjectVnc(activeProject);
             const items: NewSessionFlowItem[] = [];
-            if (isSshProj) {
+            if (isVncProj && activeProject?.vncConfig) {
+              items.push({
+                id: "vnc-project",
+                group: "start",
+                title: "Remote desktop (VNC)",
+                subtitle: formatVncTargetLabel(activeProject.vncConfig),
+                icon: "monitor",
+                onPick: () => handleNewTerminalForProject(pid),
+              });
+            } else if (isSshProj) {
               items.push({
                 id: "terminal",
                 group: "start",
@@ -11585,6 +12217,14 @@ export default function App() {
               subtitle: "Connect to a host from ~/.ssh/config",
               glyph: "ssh",
               onPick: () => setSshManagerOpen(true),
+            });
+            items.push({
+              id: "vnc",
+              group: "more",
+              title: "VNC remote desktop…",
+              subtitle: "Direct, TLS, macOS Screen Sharing, or SSH tunnel",
+              icon: "monitor",
+              onPick: () => handleNewVncForProject(pid),
             });
             if (!isSshProj) {
               items.push({
@@ -11679,6 +12319,22 @@ export default function App() {
               onConnect={onSshConnect}
               onHistoryConnect={onSshHistoryConnect}
               onHistoryRemove={removeSshHistoryEntry}
+            />
+            </React.Suspense>
+          )}
+
+          {vncManagerOpen && (
+            <React.Suspense fallback={null}>
+            <LazyVncManagerModal
+              initialSshTarget={vncManagerInitialSshTarget}
+              hosts={sshHosts}
+              hostsLoading={sshHostsLoading}
+              history={vncHistory}
+              onRefreshHosts={() => void refreshSshHosts()}
+              onClose={() => setVncManagerOpen(false)}
+              onConnect={onVncConnect}
+              onHistoryConnect={onVncHistoryConnect}
+              onHistoryRemove={removeVncHistoryEntry}
             />
             </React.Suspense>
           )}
@@ -11781,6 +12437,7 @@ export default function App() {
             initialSshRemotePath={projectModalInitialRef.current.sshRemotePath}
             initialDefaultShell={projectModalInitialRef.current.defaultShell}
             initialPreviewUrl={projectModalInitialRef.current.previewUrl}
+            initialVncConfig={projectModalInitialRef.current.vncConfig}
             initialFocus={projectModalInitialRef.current.focus}
             shells={detectedShells}
             shellsLoading={shellsLoading}
@@ -11804,16 +12461,16 @@ export default function App() {
             onSubmit={onProjectSubmit}
           />}
 
-          {confirmDeleteProjectOpen && activeProject && <ConfirmActionModal
-            isOpen={confirmDeleteProjectOpen && Boolean(activeProject)}
+          {pendingDeleteProject && <ConfirmActionModal
+            isOpen
             title="Delete project"
-            message={`Delete "${activeProject?.title ?? ""}"? All sessions in this project will be closed.`}
+            message={`Delete “${pendingDeleteProject.title}”? This closes its sessions and removes its Canvas layouts, notes and unsaved file edits. Files on disk stay in place.`}
             confirmLabel="Delete"
             confirmDanger
-            onClose={() => setConfirmDeleteProjectOpen(false)}
+            onClose={() => setDeleteProjectId(null)}
             onConfirm={() => {
-              setConfirmDeleteProjectOpen(false);
-              void deleteActiveProject();
+              setDeleteProjectId(null);
+              void deleteProjectById(pendingDeleteProject.id);
             }}
           />}
 
@@ -11920,9 +12577,9 @@ export default function App() {
             isOpen={updatesOpen}
             appName={appInfo?.name ?? "Agents UI"}
             currentVersion={appInfo?.version ?? null}
-            updateSourceLabel={updateSourceLabel}
-            checkUrl={updateCheckUrl}
-            fallbackReleaseUrl={fallbackReleaseUrl}
+            updateSourceLabel={releases.label}
+            checkUrl={releases.apiUrl}
+            fallbackReleaseUrl={releases.releaseUrl}
             state={updateCheckState}
             onClose={() => setUpdatesOpen(false)}
             onCheck={() => void checkForUpdates()}
@@ -11945,7 +12602,7 @@ export default function App() {
                 )}
 
                 <div className="hint" style={{ marginTop: 0 }}>
-                  Choose whether to encrypt environments, asset templates and new recording inputs on this Mac. Existing recordings keep their original encryption setting.
+                  Choose whether to encrypt environments, asset templates, saved VNC passwords and new recording inputs on this Mac. Existing recordings keep their original encryption setting.
                 </div>
 
                 <div className="formRow">
@@ -11975,14 +12632,15 @@ export default function App() {
                     Store unencrypted (no Keychain prompts)
                   </label>
                   <div className="hint" style={{ marginTop: 0 }}>
-                    Anyone with access to your account can read plaintext environments, asset templates and new recording inputs.
+                    Anyone with access to your account can read plaintext environments, asset templates, saved VNC passwords and new recording inputs.
                   </div>
                 </div>
 
                 {secureStorageSettingsMode !== "keychain" &&
-                  (environments.some(hasLockedContent) || assets.some(hasLockedContent)) && (
+                  (environments.some(hasLockedContent) || assets.some(hasLockedContent) ||
+                    vncCredentials.some(c => hasLockedContent({ content: c.password }))) && (
                     <div className="pathPickerError" role="alert">
-                      Unlock saved environments and assets in Activity before changing storage.
+                      Unlock saved environments, assets and VNC passwords in Activity before changing storage.
                     </div>
                   )}
 
@@ -12934,6 +13592,7 @@ export default function App() {
               </>
             ) : slidePanelTab === "timeline" ? (
               <SessionTimeline
+                key={activeId}
                 term={activeId ? registry.current.get(activeId)?.term ?? null : null}
                 shellInt={activeId ? registry.current.get(activeId)?.shellInt ?? null : null}
                 sessionName={active?.name ?? null}
@@ -13088,18 +13747,22 @@ export default function App() {
             onDismiss={dismissRecentTab}
           />
           <StatusBar
+            restoring={sessionRestoreProgress}
+            restoredCount={restoredCount}
             shellLabel={
-              active && !active.launchCommand && !activeIsSsh && !active.exited
+              active && !active.launchCommand && !activeIsSsh && !activeIsVnc && !active.exited
                 ? shellChoiceLabel(active.shellChoice ?? (active.temporary ? appDefaultShell : shellChoiceForProject(activeProject)), detectedShells)
                 : null
             }
             onShellClick={active?.temporary ? handleOpenNewSessionFlow : () => handleNewTerminalWithShellForProject(activeProjectId)}
-            cwd={active?.temporary ? shortenPathSmart(temporaryPath(active, homeDirRef.current), 44) : active?.cwd ? shortenPathSmart(active.cwd, 44) : null}
-            sshTarget={activeIsSsh ? activeSshTarget : null}
+            cwd={activeIsVnc ? null : active?.temporary ? shortenPathSmart(temporaryPath(active, homeDirRef.current), 44) : active?.cwd ? shortenPathSmart(active.cwd, 44) : null}
+            sshTarget={activeIsSsh && !activeIsVnc ? activeSshTarget : null}
+            vncTarget={activeIsVnc && active?.vncConfig ? formatVncTargetLabel(active.vncConfig) : null}
+            vncResolution={activeIsVnc ? active?.vncResolution ?? null : null}
             connectionState={active?.connectionState ?? null}
             recordingActive={Boolean(active?.recordingActive)}
             keepAwake={autoCaffeinate && keepAwakeActive}
-            updateAvailable={updateCheckState.status === "updateAvailable"}
+            availableVersion={updateCheckState.status === "updateAvailable" ? updateCheckState.latestVersion : null}
             onOpenUpdates={() => setUpdatesOpen(true)}
             version={appInfo?.version ?? null}
           />
@@ -13161,12 +13824,15 @@ export default function App() {
           provider={activeWorkspaceIsSsh ? "ssh" : "local"}
           rootDir={activeWorkspaceFileRoot}
           sshTarget={activeWorkspaceSshTarget}
-          onOpenFile={(path) => handleSelectWorkspaceFile(path, "auto")}
-          onClose={() => setWorkspaceFileSearchOpen(false)}
+          onOpenFile={(path) => canvasEnabled
+            ? openCanvasFile(activeWorkspaceFileRoot, path, "auto", canvasFilePoint)
+            : handleSelectWorkspaceFile(path, "auto")}
+          onClose={() => { setWorkspaceFileSearchOpen(false); setCanvasFilePoint(undefined); }}
         />
         </React.Suspense>
       )}
       <ToastHost />
     </div>
+    </VncPasswordStorage.Provider>
   );
 }

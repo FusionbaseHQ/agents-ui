@@ -1,3 +1,5 @@
+export type ExplorerFileMode = "auto" | "text" | "image" | "bytes" | "model" | "media";
+
 type LocalSession = {
   temporary?: { path: string };
   worktree?: { path: string } | null;
